@@ -47,7 +47,7 @@ pub struct WorkerAgent {
     activity_rx: Option<mpsc::Receiver<StreamItem>>,
     usage: Arc<std::sync::Mutex<TokenUsage>>,
     max_turns: usize,
-    context_budget: Option<crate::context_hook::ContextBudget>,
+    context_budget: Option<rig::context::Budget>,
 }
 
 pub struct WorkerRequest {
@@ -64,7 +64,7 @@ pub struct WorkerRequest {
     pub activity_tx: mpsc::Sender<StreamItem>,
     pub usage: Arc<std::sync::Mutex<TokenUsage>>,
     pub max_turns: usize,
-    pub context_budget: Option<crate::context_hook::ContextBudget>,
+    pub context_budget: Option<rig::context::Budget>,
 }
 
 impl WorkerAgent {
@@ -78,7 +78,7 @@ impl WorkerAgent {
         tools: Vec<crate::DynamicTool>,
         usage: Arc<std::sync::Mutex<TokenUsage>>,
         max_turns: usize,
-        context_budget: Option<crate::context_hook::ContextBudget>,
+        context_budget: Option<rig::context::Budget>,
     ) -> Self {
         let (activity_tx, activity_rx) = mpsc::channel(64);
         Self {

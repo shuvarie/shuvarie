@@ -3359,7 +3359,7 @@ impl CoreCtx {
         let blobs =
             crate::attachments::collect_blobs(&mut self.store, &prior, &prompt_attachments).await;
         let budget = context_budget(&self.config, catalog_provider.as_ref(), &model)
-            .map(|b| b.with_preamble_tokens(shuvarie_llm::estimate_text_tokens(&preamble)));
+            .map(|b| b.preamble(shuvarie_llm::estimate_text_tokens(&preamble)));
         // Point `worker` shell checks at this turn's model and scene: unlike a
         // decision check, whose connection the config fixes once, a worker check
         // runs on the completion path and names a worker the active scene
@@ -5345,7 +5345,14 @@ async fn persist(
     }
 }
 
-/// Build a [`ContextBudget`] for the active model from the catalog's known
+/// The configured per-result character cap in tokens, by the chars/4
+/// heuristic both this crate and rig count with. `0` disables the cap, which
+/// rig's budget spells as "no result is stubbed for size".
+fn tool_result_tokens(chars: usize) -> u64 {
+    if chars == 0 { u64::MAX } else { (chars / 4) as u64 }
+}
+
+/// Build a context budget for the active model from the catalog's known
 /// context length (or the config's fallback) and the `[context]` settings.
 /// Returns `None` when context management is disabled.
 fn context_budget(
@@ -5361,8 +5368,9 @@ fn context_budget(
         .map(|n| n.max(0) as u64)
         .unwrap_or(config.context.fallback_context_length);
     Some(
-        shuvarie_llm::ContextBudget::new(context_length, config.context.reserved)
-            .with_keep_recent_tokens(config.context.keep_recent_tokens)
-            .with_tool_output_max_chars(config.context.tool_output_max_chars),
+        shuvarie_llm::ContextBudget::new(context_length)
+            .reserved(config.context.reserved)
+            .tail(config.context.keep_recent_tokens)
+            .per_result(tool_result_tokens(config.context.tool_output_max_chars)),
     )
 }

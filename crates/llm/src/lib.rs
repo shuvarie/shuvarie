@@ -1,7 +1,7 @@
 pub mod agent;
 pub mod attachment;
 pub mod auth;
-mod context_hook;
+mod context_policy;
 mod error;
 pub mod file_change;
 pub mod flow;
@@ -18,9 +18,10 @@ pub use agent::WorkerAgent;
 pub use agent::WorkerRequest;
 pub use attachment::{Attachment, AttachmentKind, Blobs, format_size};
 pub use auth::{DeviceCodeHandler, DeviceCodePrompt};
-pub use context_hook::{
-    ContextBudget, ContextHook, OVERFLOW_REASON, UsageTracker, estimate_text_tokens,
-};
+pub use context_policy::{CompactionHook, OVERFLOW_REASON, TOOL_OUTPUT_CAP, estimate_text_tokens};
+
+/// rig's request budget, re-exported so callers of this crate need not name rig.
+pub use rig::context::Budget as ContextBudget;
 pub use error::{LlmError, Result};
 pub use file_change::{
     DiffLine, DiffLineKind, FileChange, PatchFileChange, PatchFileKind, ShellStreams,

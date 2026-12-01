@@ -734,7 +734,7 @@ impl ProviderClient {
         workers: &mut [crate::agent::WorkerAgent],
         max_turns: usize,
         tool_concurrency: usize,
-        context_budget: Option<crate::context_hook::ContextBudget>,
+        context_budget: Option<rig::context::Budget>,
         seed_usage: Option<crate::TokenUsage>,
     ) -> StreamStream {
         self.stream_controlled(
@@ -774,7 +774,7 @@ impl ProviderClient {
         workers: &mut [crate::agent::WorkerAgent],
         max_turns: usize,
         tool_concurrency: usize,
-        context_budget: Option<crate::context_hook::ContextBudget>,
+        context_budget: Option<rig::context::Budget>,
         seed_usage: Option<crate::TokenUsage>,
     ) -> ControlledStream {
         let control = FlowControl::new();
@@ -799,19 +799,6 @@ impl ProviderClient {
                 control,
             };
         };
-        let tracker = crate::context_hook::UsageTracker::new();
-        // Seed the measured compaction trigger with the previous turn's last
-        // main request, so the first call of this run is anchored on real
-        // usage instead of a chars/4 estimate. A fresh session has no seed
-        // and stays estimate-only until its first call reports usage; a
-        // zero-usage seed is ignored, and one larger than the model's window
-        // (a row written before the per-request payload, holding the whole
-        // run's aggregate) is dropped rather than arming the stop against a
-        // conversation that never existed.
-        if let (Some(seed), Some(budget)) = (seed_usage, context_budget.as_ref()) {
-            tracker.seed(seed, budget.context_length);
-        }
-        let tracker_for_hook = tracker.clone();
         let prompt_msg = crate::message::to_rig_message(prompt.clone(), blobs);
         let rig_history: Vec<rig::message::Message> = history
             .iter()
@@ -838,7 +825,7 @@ impl ProviderClient {
             preamble,
             dynamic,
             context_budget,
-            tracker_for_hook,
+            seed_usage,
             file_hook,
             prompt_msg,
             rig_history,
@@ -846,7 +833,6 @@ impl ProviderClient {
             worker_names,
             max_turns,
             tool_concurrency,
-            tracker,
             control.clone(),
         )
         .await;
@@ -946,8 +932,7 @@ async fn worker_via(
     let user_msg = rig::message::Message::user(req.task.clone());
     let activity_tx = req.activity_tx.clone();
     let usage = std::sync::Arc::clone(&req.usage);
-    let tracker = crate::context_hook::UsageTracker::new();
-    let file_hook = FileChangeHook::new().with_early_finish(
+        let file_hook = FileChangeHook::new().with_early_finish(
         std::collections::HashSet::new(),
         Some(req.name.clone()),
         Some(req.spawn),
@@ -958,7 +943,7 @@ async fn worker_via(
         Some(&req.preamble),
         req.tools.clone(),
         req.context_budget.clone(),
-        tracker,
+        None,
         file_hook.clone(),
         None,
     );
@@ -981,8 +966,8 @@ async fn stream_via(
     model: DynModel<Completion>,
     preamble: Option<&str>,
     dynamic: Vec<DynamicTool>,
-    context_budget: Option<crate::context_hook::ContextBudget>,
-    tracker_for_hook: std::sync::Arc<crate::context_hook::UsageTracker>,
+    context_budget: Option<rig::context::Budget>,
+    seed_usage: Option<crate::TokenUsage>,
     file_hook: FileChangeHook,
     user_msg: rig::message::Message,
     rig_history: Vec<rig::message::Message>,
@@ -990,7 +975,6 @@ async fn stream_via(
     worker_names: std::collections::HashSet<String>,
     max_turns: usize,
     tool_concurrency: usize,
-    tracker: std::sync::Arc<crate::context_hook::UsageTracker>,
     control: FlowControl,
 ) -> StreamStream {
     let agent = agent_with_tools(
@@ -998,7 +982,7 @@ async fn stream_via(
         preamble,
         dynamic,
         context_budget,
-        tracker_for_hook,
+        seed_usage,
         file_hook.clone(),
         Some(control.clone()),
     );
@@ -1018,7 +1002,7 @@ async fn stream_via(
         // phase the control reports is then rig's own.
         .with_cancel(control.handle())
         .stream();
-    map_agent_stream(stream, receivers, worker_names, tracker, file_hook)
+    map_agent_stream(stream, receivers, worker_names, file_hook)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1026,8 +1010,8 @@ fn agent_with_tools(
     model: DynModel<Completion>,
     preamble: Option<&str>,
     dynamic: Vec<DynamicTool>,
-    context_budget: Option<crate::context_hook::ContextBudget>,
-    tracker: std::sync::Arc<crate::context_hook::UsageTracker>,
+    context_budget: Option<rig::context::Budget>,
+    seed_usage: Option<crate::TokenUsage>,
     file_hook: FileChangeHook,
     control: Option<FlowControl>,
 ) -> rig::agent::Agent {
@@ -1037,8 +1021,27 @@ fn agent_with_tools(
         None => builder.without_preamble(),
     };
     let builder = builder.dynamic_tools(dynamic);
+    // rig trims a request to fit and stops one nothing can trim. The hook here
+    // adds this crate's two policies: the compaction trigger, which needs a
+    // summarizer only this crate has, and the cap on one tool result, which
+    // rig's trim leaves alone inside the tail.
     let builder = match context_budget {
-        Some(budget) => builder.add_hook(crate::context_hook::ContextHook::new(budget, tracker)),
+        Some(budget) => {
+            // A seeded conversation is judged by what its last request really
+            // read rather than a chars/4 guess; a fresh one starts unanchored.
+            let seeded = match seed_usage {
+                Some(seed) => rig::context::ContextHook::new(budget).anchored_from(seed),
+                None => rig::context::ContextHook::new(budget),
+            };
+            // The per-result cap is this crate's own: rig stubs an old result
+            // past the tail, and a fresh oversized one lands whole.
+            let policy = match seed_usage {
+                Some(seed) => crate::CompactionHook::new(budget.allowed(), crate::TOOL_OUTPUT_CAP)
+                    .seeded(seed, budget.window()),
+                None => crate::CompactionHook::new(budget.allowed(), crate::TOOL_OUTPUT_CAP),
+            };
+            builder.add_hook(seeded).add_hook(policy)
+        }
         None => builder,
     };
     let builder = builder.add_hook(file_hook);
@@ -1160,7 +1163,6 @@ fn map_agent_stream(
     stream: rig::agent::StreamingResult,
     receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>>,
     worker_names: std::collections::HashSet<String>,
-    tracker: std::sync::Arc<crate::context_hook::UsageTracker>,
     file_hook: FileChangeHook,
 ) -> StreamStream {
     let mut tool_called = false;
@@ -1168,7 +1170,6 @@ fn map_agent_stream(
     let mut tool_names: std::collections::HashMap<CallId, String> =
         std::collections::HashMap::new();
     let mut pending_workers: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let tracker_clone = tracker.clone();
     let main = stream.map(move |item| match item {
         Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
             rig::streaming::Item::Event(rig::streaming::StreamEvent::Text {
@@ -1271,7 +1272,6 @@ fn map_agent_stream(
             }
         }
         Ok(rig::agent::MultiTurnStreamItem::CompletionCall(call)) => {
-            tracker_clone.record(call.usage);
             StreamItem::Usage {
                 usage: call.usage,
                 worker: None,
@@ -1817,13 +1817,7 @@ mod tests {
                 .prompt(rig::message::Message::user("go"))
                 .max_turns(2)
                 .stream();
-            map_agent_stream(
-                stream,
-                vec![early_rx],
-                worker_names,
-                crate::context_hook::UsageTracker::new(),
-                file_hook,
-            )
+            map_agent_stream(stream, vec![early_rx], worker_names, file_hook)
         }
 
         #[tokio::test]
@@ -1843,13 +1837,8 @@ mod tests {
             let stream = agent
                 .prompt(rig::message::Message::user("go"))
                 .stream();
-            let mut mapped = map_agent_stream(
-                stream,
-                Vec::new(),
-                HashSet::new(),
-                crate::context_hook::UsageTracker::new(),
-                FileChangeHook::new(),
-            );
+            let mut mapped =
+                map_agent_stream(stream, Vec::new(), HashSet::new(), FileChangeHook::new());
 
             let item = mapped.next().await.expect("a terminal item");
             assert!(
