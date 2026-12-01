@@ -1285,8 +1285,15 @@ fn map_agent_stream(
             // report it as its own item so the core persists the partial turn
             // instead of scheduling a retry. rig returns `Interrupted` when its
             // cancel handle was honored at a step boundary and `Cancelled` when
-            // a hook stopped the run mid-stream.
+            // a hook stopped the run mid-stream; the kind says which stop it
+            // was, so nothing here reads the reason's prose.
             match &e {
+                // The measured trigger: the hook stopped before the call. The
+                // core compacts and continues.
+                rig::agent::completion::PromptError::Cancelled {
+                    kind: rig::error::ErrorKind::ContextOverflow,
+                    ..
+                } => StreamItem::Overflow,
                 rig::agent::completion::PromptError::Cancelled { reason, .. }
                 | rig::agent::completion::PromptError::Interrupted { reason, .. } => {
                     StreamItem::Cancelled {
@@ -1295,13 +1302,10 @@ fn map_agent_stream(
                 }
                 _ => {
                     let message = e.to_string();
-                    if message.contains(crate::context_hook::OVERFLOW_REASON)
-                        || crate::retry::is_context_length_error(&message)
-                    {
-                        // Either the hook stopped the run pre-call (the measured
-                        // trigger) or the provider itself rejected the request
-                        // as too long (a genuine overflow that slipped past the
-                        // trigger): both compact the session and auto-continue.
+                    if crate::retry::is_context_length_error(&message) {
+                        // The provider itself rejected the request as too long:
+                        // a genuine overflow that slipped past the trigger, so
+                        // it compacts too.
                         StreamItem::Overflow
                     } else {
                         // Every error from the turn retries: connection

@@ -419,7 +419,10 @@ impl AgentHook for ContextHook {
                 ContextDecision::Trim(history) => {
                     CompletionCallAction::Patch(RequestPatch::new().history(history))
                 }
-                ContextDecision::Stop => CompletionCallAction::Stop(OVERFLOW_REASON.to_string()),
+                ContextDecision::Stop => CompletionCallAction::stop_with(
+                    rig::error::ErrorKind::ContextOverflow,
+                    OVERFLOW_REASON,
+                ),
             }
         }
     }

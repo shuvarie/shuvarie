@@ -194,7 +194,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                RunStartAction::Stop(CANCEL_REASON.to_string())
+                RunStartAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 RunStartAction::Continue
             }
@@ -213,7 +213,7 @@ impl AgentHook for LedgerHook {
         async move {
             control.record_request(turn, prompt, history);
             if control.is_cancelled() {
-                CompletionCallAction::Stop(CANCEL_REASON.to_string())
+                CompletionCallAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 CompletionCallAction::Continue
             }
@@ -228,7 +228,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ModelTurnAction::Stop(CANCEL_REASON.to_string())
+                ModelTurnAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ModelTurnAction::Continue
             }
@@ -243,7 +243,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ObservationAction::Stop(CANCEL_REASON.to_string())
+                ObservationAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ObservationAction::Continue
             }
@@ -258,7 +258,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ObservationAction::Stop(CANCEL_REASON.to_string())
+                ObservationAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ObservationAction::Continue
             }
@@ -273,7 +273,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ObservationAction::Stop(CANCEL_REASON.to_string())
+                ObservationAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ObservationAction::Continue
             }
