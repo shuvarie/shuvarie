@@ -50,6 +50,19 @@ pub struct WorkerAgent {
     context_budget: Option<rig::context::Budget>,
 }
 
+/// One turn's run settings: rig's request spec plus the two context values a
+/// turn carries.
+///
+/// The spec holds every request setting and run policy rig applies, so a caller
+/// builds it once instead of threading a parameter per field through the
+/// provider path.
+#[derive(Debug, Clone)]
+pub struct TurnSettings {
+    pub spec: rig::agent::run::RunSpec,
+    pub context_budget: Option<rig::context::Budget>,
+    pub seed_usage: Option<crate::TokenUsage>,
+}
+
 pub struct WorkerRequest {
     pub client: ProviderClient,
     pub name: String,

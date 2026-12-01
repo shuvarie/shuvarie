@@ -732,26 +732,11 @@ impl ProviderClient {
         blobs: &crate::attachment::Blobs,
         tools: Vec<DynamicTool>,
         workers: &mut [crate::agent::WorkerAgent],
-        max_turns: usize,
-        tool_concurrency: usize,
-        context_budget: Option<rig::context::Budget>,
-        seed_usage: Option<crate::TokenUsage>,
+        settings: crate::agent::TurnSettings,
     ) -> StreamStream {
-        self.stream_controlled(
-            model,
-            preamble,
-            prompt,
-            history,
-            blobs,
-            tools,
-            workers,
-            max_turns,
-            tool_concurrency,
-            context_budget,
-            seed_usage,
-        )
-        .await
-        .stream
+        self.stream_controlled(model, preamble, prompt, history, blobs, tools, workers, settings)
+            .await
+            .stream
     }
 
     /// Stream a chat turn and hand back the run's control handle alongside it.
@@ -772,11 +757,13 @@ impl ProviderClient {
         blobs: &crate::attachment::Blobs,
         tools: Vec<DynamicTool>,
         workers: &mut [crate::agent::WorkerAgent],
-        max_turns: usize,
-        tool_concurrency: usize,
-        context_budget: Option<rig::context::Budget>,
-        seed_usage: Option<crate::TokenUsage>,
+        settings: crate::agent::TurnSettings,
     ) -> ControlledStream {
+        let crate::agent::TurnSettings {
+            spec,
+            context_budget,
+            seed_usage,
+        } = settings;
         let control = FlowControl::new();
         let list = match self.resolved_list().await {
             Ok(list) => list,
@@ -831,8 +818,7 @@ impl ProviderClient {
             rig_history,
             receivers,
             worker_names,
-            max_turns,
-            tool_concurrency,
+            spec.clone(),
             control.clone(),
         )
         .await;
@@ -973,8 +959,7 @@ async fn stream_via(
     rig_history: Vec<rig::message::Message>,
     receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>>,
     worker_names: std::collections::HashSet<String>,
-    max_turns: usize,
-    tool_concurrency: usize,
+    spec: rig::agent::run::RunSpec,
     control: FlowControl,
 ) -> StreamStream {
     let agent = agent_with_tools(
@@ -993,11 +978,14 @@ async fn stream_via(
     // before any of them runs, so the calls past the limit start only as earlier
     // ones settle: the core tells the two apart (its `ToolGate`) to show the
     // queued blocks as waiting rather than spinning them all.
-    let stream = agent
-        .prompt(user_msg)
-        .history(rig_history)
-        .max_turns(max_turns)
-        .tool_concurrency(tool_concurrency)
+    let runner = agent.prompt(user_msg).history(rig_history).spec(spec);
+    // The preamble is this crate's own text and outranks whatever the spec
+    // carried, so it is applied after it.
+    let runner = match preamble {
+        Some(preamble) => runner.preamble(preamble),
+        None => runner.without_preamble(),
+    };
+    let stream = runner
         // The control outlives this run, so the run adopts its handle: the
         // phase the control reports is then rig's own.
         .with_cancel(control.handle())

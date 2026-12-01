@@ -14,7 +14,7 @@ pub mod tool;
 pub mod tool_image;
 pub mod usage;
 
-pub use agent::WorkerAgent;
+pub use agent::{TurnSettings, WorkerAgent};
 pub use agent::WorkerRequest;
 pub use attachment::{Attachment, AttachmentKind, Blobs, format_size};
 pub use auth::{DeviceCodeHandler, DeviceCodePrompt};
@@ -22,6 +22,10 @@ pub use context_policy::{CompactionHook, OVERFLOW_REASON, TOOL_OUTPUT_CAP, estim
 
 /// rig's request budget, re-exported so callers of this crate need not name rig.
 pub use rig::context::Budget as ContextBudget;
+
+/// rig's run spec: every request setting and run policy one turn applies,
+/// re-exported for the same reason.
+pub use rig::agent::run::RunSpec as TurnSpec;
 pub use error::{LlmError, Result};
 pub use file_change::{
     DiffLine, DiffLineKind, FileChange, PatchFileChange, PatchFileKind, ShellStreams,

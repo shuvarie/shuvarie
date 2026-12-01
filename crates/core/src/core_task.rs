@@ -3399,6 +3399,13 @@ impl CoreCtx {
             attachments: prompt_attachments,
             ..prompt
         };
+        // This turn's request settings and run policy: rig's spec carries the
+        // turn budget and tool concurrency, so neither is threaded through the
+        // provider path as its own parameter.
+        let turn_spec = shuvarie_llm::TurnSpec {
+            max_turns: Some(self.manager_turns),
+            ..shuvarie_llm::TurnSpec::new()
+        };
         let controlled = client
             .stream_controlled(
                 &model,
@@ -3408,10 +3415,11 @@ impl CoreCtx {
                 &blobs,
                 tools,
                 &mut worker_set.workers,
-                self.manager_turns,
-                tool_concurrency,
-                budget,
-                seed_usage,
+                shuvarie_llm::TurnSettings {
+                    spec: turn_spec,
+                    context_budget: budget,
+                    seed_usage,
+                },
             )
             .await;
         // The run loop cancels cooperatively through this handle: the run
