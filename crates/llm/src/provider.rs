@@ -1059,15 +1059,10 @@ async fn run_worker_agent(
         std::collections::HashMap::new();
     while let Some(item) = stream.next().await {
         match item {
-            Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
-                rig::streaming::Item::Event(rig::streaming::StreamEvent::Text {
-                    text,
-                    ..
-                }),
-            )) => {
+            Ok(rig::agent::RunEvent::Text { text, .. }) => {
                 turn_text.push(text);
             }
-            Ok(rig::agent::MultiTurnStreamItem::ToolCall { tool_call }) => {
+            Ok(rig::agent::RunEvent::ToolCall { tool_call }) => {
                 tool_names.insert(tool_call.id.clone(), tool_call.function.name.to_string());
                 let _ = activity_tx
                     .send(StreamItem::ToolStart {
@@ -1079,7 +1074,7 @@ async fn run_worker_agent(
                     })
                     .await;
             }
-            Ok(rig::agent::MultiTurnStreamItem::ToolResult { tool_result })
+            Ok(rig::agent::RunEvent::ToolResult { tool_result })
                 if !file_hook.surfaced_early(&tool_result.call) =>
             {
                 let call_id = tool_result.call.clone();
@@ -1112,7 +1107,7 @@ async fn run_worker_agent(
                     })
                     .await;
             }
-            Ok(rig::agent::MultiTurnStreamItem::CompletionCall(call)) => {
+            Ok(rig::agent::RunEvent::Usage(call)) => {
                 let _ = activity_tx
                     .send(StreamItem::Usage {
                         usage: call.usage,
@@ -1120,7 +1115,7 @@ async fn run_worker_agent(
                     })
                     .await;
             }
-            Ok(rig::agent::MultiTurnStreamItem::FinalResponse(resp)) => {
+            Ok(rig::agent::RunEvent::Done(resp)) => {
                 usage_aggregate = resp.usage;
             }
             Ok(_) => {}
@@ -1159,19 +1154,10 @@ fn map_agent_stream(
         std::collections::HashMap::new();
     let mut pending_workers: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let main = stream.map(move |item| match item {
-        Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
-            rig::streaming::Item::Event(rig::streaming::StreamEvent::Text {
-                text, ..
-            }),
-        )) => StreamItem::Delta {
+        Ok(rig::agent::RunEvent::Text { text, .. }) => StreamItem::Delta {
             text: turn_text.push(text),
         },
-        Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
-            rig::streaming::Item::Event(rig::streaming::StreamEvent::Reasoning {
-                text,
-                ..
-            }),
-        )) => {
+        Ok(rig::agent::RunEvent::Reasoning { text, .. }) => {
             if text.is_empty() {
                 StreamItem::Delta {
                     text: String::new(),
@@ -1180,7 +1166,7 @@ fn map_agent_stream(
                 StreamItem::Reasoning { text }
             }
         }
-        Ok(rig::agent::MultiTurnStreamItem::ToolCall { tool_call }) => {
+        Ok(rig::agent::RunEvent::ToolCall { tool_call }) => {
             tool_called = true;
             turn_text.tool_called();
             let name = tool_call.function.name.to_string();
@@ -1203,14 +1189,14 @@ fn map_agent_stream(
                 }
             }
         }
-        Ok(rig::agent::MultiTurnStreamItem::ToolResult { tool_result })
+        Ok(rig::agent::RunEvent::ToolResult { tool_result })
             if file_hook.surfaced_early(&tool_result.call) =>
         {
             StreamItem::Delta {
                 text: String::new(),
             }
         }
-        Ok(rig::agent::MultiTurnStreamItem::ToolResult { tool_result }) => {
+        Ok(rig::agent::RunEvent::ToolResult { tool_result }) => {
             let call_id = tool_result.call.clone();
             let mut output = String::new();
             for content in tool_result.content.iter() {
@@ -1248,7 +1234,7 @@ fn map_agent_stream(
                 },
             }
         }
-        Ok(rig::agent::MultiTurnStreamItem::FinalResponse(resp)) => {
+        Ok(rig::agent::RunEvent::Done(resp)) => {
             let text = if turn_text.is_empty() && tool_called {
                 String::new()
             } else {
@@ -1259,7 +1245,7 @@ fn map_agent_stream(
                 usage: resp.usage,
             }
         }
-        Ok(rig::agent::MultiTurnStreamItem::CompletionCall(call)) => {
+        Ok(rig::agent::RunEvent::Usage(call)) => {
             StreamItem::Usage {
                 usage: call.usage,
                 worker: None,
