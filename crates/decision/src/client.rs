@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use rig_core::error::ProviderError;
-use rig_typesafeai::{DynamicQuery, Evaluate, JevConfig};
+use rig::error::ProviderError;
+use rig::providers::typesafeai::{DynamicQuery, Evaluate, JevConfig};
 use serde_json::Value;
 
 use crate::answer::{DecisionAnswer, DecisionOutcome};

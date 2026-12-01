@@ -3,13 +3,15 @@
 //! A run is otherwise opaque to the caller: the core sees a stream of
 //! [`StreamItem`](crate::StreamItem)s and, when that stream dies, has no handle
 //! on the conversation rig had built. [`FlowControl`] is that handle. It
-//! carries a cooperative cancel flag, the run's phase, and a [`Ledger`] of the
-//! requests the provider actually saw and the messages the run committed.
+//! carries rig's [`CancelHandle`] and a [`Ledger`] of the requests the provider
+//! actually saw and the messages the run committed.
 //!
-//! Cancellation is cooperative. [`LedgerHook`] checks the flag at rig's
-//! boundaries (`on_run_start`, `on_completion_call`, the delta observers, and
-//! `on_dispatch`) and stops the run there. The terminal error is then
-//! `PromptError::Cancelled`, which the provider bridge maps to
+//! Cancellation is cooperative, and rig owns it: [`CancelHandle`] is the stop
+//! button and [`RunPhase`] the state, both honored by rig's engine at every
+//! step boundary. The hook here re-checks the same handle at the delta
+//! observers and `on_dispatch`, which rig's engine does not: that stops a run
+//! mid-stream rather than only between steps. Either way the terminal error is
+//! `PromptError::Interrupted`, which the provider bridge maps to
 //! [`StreamItem::Cancelled`](crate::StreamItem::Cancelled) — a normal end, not
 //! a retryable provider failure. A wedged tool that never reaches a boundary
 //! still needs the caller's abort as a last resort; the handle does not pretend
@@ -22,48 +24,26 @@
 //! next phase turns that settled conversation into the store's projection
 //! instead of reconstructing it from stream items.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rig_agent::agent::hook::{CompletionCallEvent, OutcomeEvent};
-use rig_agent::agent::{
+use rig::agent::cancel::{CancelHandle, RunPhase};
+use rig::agent::hook::{CompletionCallEvent, OutcomeEvent};
+use rig::agent::{
     AgentHook, CompletionCallAction, DispatchAction, DispatchEvent, HookContext, ModelTurnAction,
     ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta, RunSettled, RunStart,
     RunStartAction, StepEventKind, TextDelta, ToolCallDelta,
 };
-use rig_core::error::{ErrorKind, ErrorReport};
-use rig_core::message::Message;
+use rig::error::{ErrorKind, ErrorReport};
+use rig::message::Message;
 use serde::{Deserialize, Serialize};
 
 /// The reason a hook stops a run. Kept in one place so the bridge can recognize
 /// a cooperative cancel without matching on prose from every call site.
 pub const CANCEL_REASON: &str = "cancelled by the user";
 
-const RUNNING: u8 = 0;
-const FINISHING: u8 = 1;
-const SETTLED: u8 = 2;
-
-/// Where a controlled run is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlowPhase {
-    /// The run is producing output and may be cancelled at the next boundary.
-    Running,
-    /// The final response has arrived (or the caller is committing); the run
-    /// must be allowed to finish rather than aborted.
-    Finishing,
-    /// The run has settled and no longer holds any work.
-    Settled,
-}
-
-impl FlowPhase {
-    fn decode(value: u8) -> Self {
-        match value {
-            FINISHING => Self::Finishing,
-            SETTLED => Self::Settled,
-            _ => Self::Running,
-        }
-    }
-}
+/// Where a controlled run is in its life: rig's own, re-exported so the rest
+/// of the crate keeps naming it.
+pub use rig::agent::cancel::RunPhase as FlowPhase;
 
 /// One request the provider was asked to complete, as the hook saw it.
 ///
@@ -114,14 +94,8 @@ pub struct Ledger {
 /// hold one while the hook holds another.
 #[derive(Clone, Default)]
 pub struct FlowControl {
-    inner: Arc<FlowInner>,
-}
-
-#[derive(Default)]
-struct FlowInner {
-    cancel: AtomicBool,
-    phase: AtomicU8,
-    ledger: Mutex<Ledger>,
+    cancel: CancelHandle,
+    ledger: Arc<Mutex<Ledger>>,
 }
 
 impl FlowControl {
@@ -132,30 +106,27 @@ impl FlowControl {
     /// Ask the run to stop at its next boundary. Idempotent and safe from any
     /// thread; a run already past its last boundary simply finishes.
     pub fn cancel(&self) {
-        self.inner.cancel.store(true, Ordering::SeqCst);
+        self.cancel.cancel(CANCEL_REASON);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancel.load(Ordering::SeqCst)
+        self.cancel.is_cancelled()
     }
 
-    pub fn phase(&self) -> FlowPhase {
-        FlowPhase::decode(self.inner.phase.load(Ordering::SeqCst))
+    /// The handle itself, for a run to adopt so the phase it reports is this
+    /// control's.
+    pub fn handle(&self) -> CancelHandle {
+        self.cancel.clone()
     }
 
-    /// Mark the run as past its cancellable work. Called when the final
-    /// response arrives, before the caller's commit sequence.
-    pub fn mark_finishing(&self) {
-        let _ = self.inner.phase.compare_exchange(
-            RUNNING,
-            FINISHING,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        );
+    /// rig's phase for this run: `Running`, `Finishing` while it commits, and
+    /// `Settled` once it has stopped, however it ended.
+    pub fn phase(&self) -> RunPhase {
+        self.cancel.phase()
     }
 
     pub fn is_settled(&self) -> bool {
-        self.phase() == FlowPhase::Settled
+        self.phase() == RunPhase::Settled
     }
 
     /// A snapshot of the ledger. Cheap enough to take at a terminal boundary.
@@ -164,8 +135,7 @@ impl FlowControl {
     }
 
     fn lock(&self) -> MutexGuard<'_, Ledger> {
-        self.inner
-            .ledger
+        self.ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -201,7 +171,6 @@ impl FlowControl {
 
     fn settle(&self, messages: Option<Vec<Arc<Message>>>) {
         self.lock().settled = messages;
-        self.inner.phase.store(SETTLED, Ordering::SeqCst);
     }
 }
 
@@ -389,20 +358,6 @@ mod tests {
     }
 
     #[test]
-    fn finishing_wins_over_running_and_settle_wins_over_both() {
-        let control = FlowControl::new();
-        control.mark_finishing();
-        assert_eq!(control.phase(), FlowPhase::Finishing);
-        control.mark_finishing();
-        assert_eq!(control.phase(), FlowPhase::Finishing);
-        control.settle(Some(Vec::new()));
-        assert_eq!(control.phase(), FlowPhase::Settled);
-        assert!(control.is_settled());
-        control.mark_finishing();
-        assert_eq!(control.phase(), FlowPhase::Settled);
-    }
-
-    #[test]
     fn snapshot_sees_requests_calls_and_settled_messages() {
         let control = FlowControl::new();
         control.record_request(1, Message::user("hello"), Vec::new());
@@ -459,8 +414,8 @@ mod tests {
         // The hook is only useful if rig actually calls it: drive a mock run
         // end to end and read the ledger back.
         use futures_util::StreamExt as _;
-        use rig_agent::agent::AgentBuilder;
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+        use rig::agent::AgentBuilder;
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
 
         let model = MockCompletionModel::from_stream_turns([vec![
             MockStreamEvent::text("hello"),
@@ -471,7 +426,10 @@ mod tests {
             .add_hook(LedgerHook::new(control.clone()))
             .build();
 
-        let mut stream = agent.prompt(Message::user("go")).stream();
+        let mut stream = agent
+            .prompt(Message::user("go"))
+            .with_cancel(control.handle())
+            .stream();
         let mut items = 0;
         while let Some(item) = stream.next().await {
             items += 1;

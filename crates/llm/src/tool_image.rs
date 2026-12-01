@@ -1,7 +1,7 @@
-use rig_core::message::{Image, ImageDetail, ImageMediaType, MimeType, Text, ToolResultContent};
-use rig_core::tool::ToolExecutionError;
+use rig::message::{Image, ImageDetail, ImageMediaType, MimeType, Text, ToolResultContent};
+use rig::tool::ToolExecutionError;
 
-pub use rig_core::message::{DocumentSourceKind, ToolResultContent as ToolResultContentAlias};
+pub use rig::message::{DocumentSourceKind, ToolResultContent as ToolResultContentAlias};
 
 /// Builds the model-visible content blocks for a tool result: a text note
 /// followed by one image. Multimodal tools return their images this way —

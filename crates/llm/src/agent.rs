@@ -20,8 +20,12 @@ use crate::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 ///
 /// A [`ContextValue`] keyed by the type name, traveling as host-only result
 /// metadata on the [`ToolContext`], which the hooks read at tool-result time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, rig_core::ContextValue)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnTag(pub u64);
+
+impl rig::tool::ContextValue for SpawnTag {
+    const KEY: &'static str = "SpawnTag";
+}
 
 /// The process-wide spawn id counter: every worker run mints one id, unique
 /// across the session — even across concurrent batches of clones of one

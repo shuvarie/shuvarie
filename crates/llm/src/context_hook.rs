@@ -30,12 +30,12 @@
 //! replaces the history for this call only — patches are non-sticky, so the
 //! next call re-expands to the full history and the hook re-trims).
 
-use rig_agent::agent::hook::{CompletionCallEvent, OutcomeEvent};
-use rig_agent::agent::{
+use rig::agent::hook::{CompletionCallEvent, OutcomeEvent};
+use rig::agent::{
     AgentHook, CompletionCallAction, HookContext, OutcomeAction, RequestPatch, StepEventKind,
 };
-use rig_core::completion::Usage;
-use rig_core::completion::message::{
+use rig::completion::Usage;
+use rig::completion::message::{
     AssistantContent, Message, Text, ToolResult, ToolResultContent,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,8 +75,8 @@ fn message_text_len(msg: &Message) -> usize {
         Message::User { content } => content
             .iter()
             .map(|c| match c {
-                rig_core::completion::message::UserContent::Text(t) => t.text.chars().count(),
-                rig_core::completion::message::UserContent::ToolResult(tr) => tool_result_len(tr),
+                rig::completion::message::UserContent::Text(t) => t.text.chars().count(),
+                rig::completion::message::UserContent::ToolResult(tr) => tool_result_len(tr),
                 _ => 0,
             })
             .sum(),
@@ -365,15 +365,15 @@ fn condense_message(msg: &Message) -> Message {
         Message::User { content } => {
             let has_tool_result = content
                 .iter()
-                .any(|c| matches!(c, rig_core::completion::message::UserContent::ToolResult(_)));
+                .any(|c| matches!(c, rig::completion::message::UserContent::ToolResult(_)));
             if !has_tool_result {
                 return msg.clone();
             }
-            let condensed: Vec<rig_core::completion::message::UserContent> = content
+            let condensed: Vec<rig::completion::message::UserContent> = content
                 .iter()
                 .map(|c| match c {
-                    rig_core::completion::message::UserContent::ToolResult(tr) => {
-                        rig_core::completion::message::UserContent::ToolResult(ToolResult {
+                    rig::completion::message::UserContent::ToolResult(tr) => {
+                        rig::completion::message::UserContent::ToolResult(ToolResult {
                             call: tr.call.clone(),
                             name: tr.name.clone(),
                             content: vec![ToolResultContent::Text(Text::new(recovery_hint(tr)))],
@@ -447,8 +447,8 @@ impl AgentHook for ContextHook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::completion::message::{Message, Text, ToolResult, UserContent};
-    use rig_core::message::{CallId, LocalCallId};
+    use rig::completion::message::{Message, Text, ToolResult, UserContent};
+    use rig::message::{CallId, LocalCallId};
 
     fn user_msg(text: &str) -> Message {
         Message::User {
@@ -466,14 +466,14 @@ mod tests {
     fn mint_call_id() -> CallId {
         // A fresh rig-issued (uuid) id per result, like the provider-free
         // results rig itself answers in a live run.
-        rig_core::message::CallId::from(LocalCallId::new())
+        rig::message::CallId::from(LocalCallId::new())
     }
 
     fn tool_result_msg(name: &str, content: &str) -> Message {
         Message::User {
             content: vec![UserContent::ToolResult(ToolResult {
                 call: mint_call_id(),
-                name: rig_core::message::ToolName::new(name).expect("non-empty"),
+                name: rig::message::ToolName::new(name).expect("non-empty"),
                 content: vec![ToolResultContent::Text(Text::new(content.to_string()))],
                 is_error: false,
             })],

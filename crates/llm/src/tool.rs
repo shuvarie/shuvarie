@@ -1,19 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use rig_agent::agent::hook::{HookContext, OutcomeEvent};
-use rig_agent::agent::{AgentHook, OutcomeAction};
-use rig_core::message::CallId;
+use rig::agent::hook::{HookContext, OutcomeEvent};
+use rig::agent::{AgentHook, OutcomeAction};
+use rig::message::CallId;
 use tokio::sync::mpsc::Sender;
 
 use crate::agent::SpawnTag;
 use crate::file_change::{FileChange, ShellStreams};
 use crate::stream::StreamItem;
 
-pub use rig_agent::tool::{DynamicTool, Tool, ToolContext, ToolSet};
-pub use rig_core::completion::ToolDefinition;
-pub use rig_core::message::ToolName;
-pub use rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
+pub use rig::agent::tool::{DynamicTool, Tool, ToolContext, ToolSet};
+pub use rig::completion::ToolDefinition;
+pub use rig::message::ToolName;
+pub use rig::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
 
 /// Build a rig [`ToolName`] from a roster, worker or MCP tool name. Names
 /// reaching this layer are non-empty by construction and rig's dynamic-tool

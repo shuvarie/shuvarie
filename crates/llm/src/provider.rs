@@ -2,10 +2,10 @@ use futures_util::StreamExt;
 use selune::{Dialect, ProviderType};
 use std::sync::Arc;
 
-use rig_core::driver::DynModel;
-use rig_core::message::CallId;
-use rig_core::operation::{Completion, Embedding};
-use rig_core::providers::{anthropic, chatgpt, cohere, copilot, gemini, ollama, openai, voyageai};
+use rig::driver::DynModel;
+use rig::message::CallId;
+use rig::operation::{Completion, Embedding};
+use rig::providers::{anthropic, chatgpt, cohere, copilot, gemini, ollama, openai, voyageai};
 
 use crate::auth::DeviceCodeHandler;
 use crate::flow::{FlowControl, LedgerHook};
@@ -60,7 +60,7 @@ fn wire_dialect(dialect: Dialect) -> &'static openai::wire::Dialect {
         Dialect::Perplexity => &openai::wire::PERPLEXITY,
         Dialect::Together => &openai::wire::TOGETHER,
         Dialect::Venice => &openai::wire::VENICE,
-        Dialect::Xai => &rig_core::providers::xai::DIALECT,
+        Dialect::Xai => &rig::providers::xai::DIALECT,
         Dialect::Xiaomimimo => &openai::wire::XIAOMIMIMO,
         Dialect::Zai => &openai::wire::ZAI,
     }
@@ -164,8 +164,8 @@ enum ListImpl {
 /// before a client exists: `Authenticator::auth_context` sends the token
 /// exchange and the refresh through it, and Copilot's catalogue has its own
 /// listing wire.
-fn shared_http() -> rig_core::http_client::DynHttpClient {
-    rig_reqwest::shared()
+fn shared_http() -> rig::http_client::DynHttpClient {
+    rig::http_client::reqwest_client::shared()
 }
 
 /// Fused text of a multi-turn agent stream. A paragraph break is inserted
@@ -261,7 +261,7 @@ fn chatgpt_builtin_models() -> Vec<crate::Model> {
         ("gpt-5.6-luna", "GPT-5.6 Luna"),
     ]
     .into_iter()
-    .map(|(id, name)| rig_core::model::ModelInfo::new(id, name))
+    .map(|(id, name)| rig::model::ModelInfo::new(id, name))
     .collect()
 }
 
@@ -813,7 +813,7 @@ impl ProviderClient {
         }
         let tracker_for_hook = tracker.clone();
         let prompt_msg = crate::message::to_rig_message(prompt.clone(), blobs);
-        let rig_history: Vec<rig_core::message::Message> = history
+        let rig_history: Vec<rig::message::Message> = history
             .iter()
             .cloned()
             .map(|msg| crate::message::to_rig_message(msg, blobs))
@@ -887,7 +887,7 @@ impl ListImpl {
     }
 
     /// The models this transport serves, every page followed.
-    async fn list_models(&self) -> std::result::Result<rig_core::model::ModelList, LlmError> {
+    async fn list_models(&self) -> std::result::Result<rig::model::ModelList, LlmError> {
         match self {
             ListImpl::OpenAi(c) => c
                 .list_models()
@@ -907,7 +907,7 @@ impl ListImpl {
                 .map_err(|e| LlmError::Model(e.to_string())),
             // Copilot's catalogue is its own wire (see [`ListImpl::Copilot`]);
             // the OpenAI client it rides on lists nothing itself.
-            ListImpl::Copilot(c) => rig_core::driver::Model::new(
+            ListImpl::Copilot(c) => rig::driver::Model::new(
                 copilot::model_listing::Models::new(c.config().clone()),
                 shared_http(),
             )
@@ -923,7 +923,7 @@ impl ListImpl {
 
 /// Embed `texts` through a rig embedding model, converting to `f32` vectors.
 async fn embed_via(model: DynModel<Embedding>, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-    use rig_core::embeddings::EmbeddingsBuilder;
+    use rig::embeddings::EmbeddingsBuilder;
 
     let embeddings = EmbeddingsBuilder::new(model)
         .documents(texts.to_vec())
@@ -943,7 +943,7 @@ async fn worker_via(
     model: DynModel<Completion>,
     req: &crate::agent::WorkerRequest,
 ) -> std::result::Result<String, String> {
-    let user_msg = rig_core::message::Message::user(req.task.clone());
+    let user_msg = rig::message::Message::user(req.task.clone());
     let activity_tx = req.activity_tx.clone();
     let usage = std::sync::Arc::clone(&req.usage);
     let tracker = crate::context_hook::UsageTracker::new();
@@ -984,8 +984,8 @@ async fn stream_via(
     context_budget: Option<crate::context_hook::ContextBudget>,
     tracker_for_hook: std::sync::Arc<crate::context_hook::UsageTracker>,
     file_hook: FileChangeHook,
-    user_msg: rig_core::message::Message,
-    rig_history: Vec<rig_core::message::Message>,
+    user_msg: rig::message::Message,
+    rig_history: Vec<rig::message::Message>,
     receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>>,
     worker_names: std::collections::HashSet<String>,
     max_turns: usize,
@@ -1014,8 +1014,11 @@ async fn stream_via(
         .history(rig_history)
         .max_turns(max_turns)
         .tool_concurrency(tool_concurrency)
+        // The control outlives this run, so the run adopts its handle: the
+        // phase the control reports is then rig's own.
+        .with_cancel(control.handle())
         .stream();
-    map_agent_stream(stream, receivers, worker_names, tracker, file_hook, control)
+    map_agent_stream(stream, receivers, worker_names, tracker, file_hook)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1027,8 +1030,8 @@ fn agent_with_tools(
     tracker: std::sync::Arc<crate::context_hook::UsageTracker>,
     file_hook: FileChangeHook,
     control: Option<FlowControl>,
-) -> rig_agent::agent::Agent {
-    let builder = rig_agent::agent::AgentBuilder::new(model);
+) -> rig::agent::Agent {
+    let builder = rig::agent::AgentBuilder::new(model);
     let builder = match preamble {
         Some(p) => builder.preamble(p),
         None => builder.without_preamble(),
@@ -1048,10 +1051,10 @@ fn agent_with_tools(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_agent(
-    agent: rig_agent::agent::Agent,
+    agent: rig::agent::Agent,
     name: &str,
     spawn: u64,
-    prompt: rig_core::message::Message,
+    prompt: rig::message::Message,
     activity_tx: tokio::sync::mpsc::Sender<StreamItem>,
     usage: std::sync::Arc<std::sync::Mutex<crate::TokenUsage>>,
     max_turns: usize,
@@ -1065,15 +1068,15 @@ async fn run_worker_agent(
         std::collections::HashMap::new();
     while let Some(item) = stream.next().await {
         match item {
-            Ok(rig_agent::agent::MultiTurnStreamItem::StreamAssistantItem(
-                rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
+            Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
+                rig::streaming::Item::Event(rig::streaming::StreamEvent::Text {
                     text,
                     ..
                 }),
             )) => {
                 turn_text.push(text);
             }
-            Ok(rig_agent::agent::MultiTurnStreamItem::ToolCall { tool_call }) => {
+            Ok(rig::agent::MultiTurnStreamItem::ToolCall { tool_call }) => {
                 tool_names.insert(tool_call.id.clone(), tool_call.function.name.to_string());
                 let _ = activity_tx
                     .send(StreamItem::ToolStart {
@@ -1085,7 +1088,7 @@ async fn run_worker_agent(
                     })
                     .await;
             }
-            Ok(rig_agent::agent::MultiTurnStreamItem::ToolResult { tool_result })
+            Ok(rig::agent::MultiTurnStreamItem::ToolResult { tool_result })
                 if !file_hook.surfaced_early(&tool_result.call) =>
             {
                 let call_id = tool_result.call.clone();
@@ -1118,7 +1121,7 @@ async fn run_worker_agent(
                     })
                     .await;
             }
-            Ok(rig_agent::agent::MultiTurnStreamItem::CompletionCall(call)) => {
+            Ok(rig::agent::MultiTurnStreamItem::CompletionCall(call)) => {
                 let _ = activity_tx
                     .send(StreamItem::Usage {
                         usage: call.usage,
@@ -1126,7 +1129,7 @@ async fn run_worker_agent(
                     })
                     .await;
             }
-            Ok(rig_agent::agent::MultiTurnStreamItem::FinalResponse(resp)) => {
+            Ok(rig::agent::MultiTurnStreamItem::FinalResponse(resp)) => {
                 usage_aggregate = resp.usage;
             }
             Ok(_) => {}
@@ -1154,12 +1157,11 @@ async fn run_worker_agent(
 /// wired, surfaces each tool result the moment its call completes; the
 /// buffered rig results of those calls are dropped here.
 fn map_agent_stream(
-    stream: rig_agent::agent::StreamingResult,
+    stream: rig::agent::StreamingResult,
     receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>>,
     worker_names: std::collections::HashSet<String>,
     tracker: std::sync::Arc<crate::context_hook::UsageTracker>,
     file_hook: FileChangeHook,
-    control: FlowControl,
 ) -> StreamStream {
     let mut tool_called = false;
     let mut turn_text = TurnText::default();
@@ -1168,15 +1170,15 @@ fn map_agent_stream(
     let mut pending_workers: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let tracker_clone = tracker.clone();
     let main = stream.map(move |item| match item {
-        Ok(rig_agent::agent::MultiTurnStreamItem::StreamAssistantItem(
-            rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
+        Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
+            rig::streaming::Item::Event(rig::streaming::StreamEvent::Text {
                 text, ..
             }),
         )) => StreamItem::Delta {
             text: turn_text.push(text),
         },
-        Ok(rig_agent::agent::MultiTurnStreamItem::StreamAssistantItem(
-            rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Reasoning {
+        Ok(rig::agent::MultiTurnStreamItem::StreamAssistantItem(
+            rig::streaming::Item::Event(rig::streaming::StreamEvent::Reasoning {
                 text,
                 ..
             }),
@@ -1189,7 +1191,7 @@ fn map_agent_stream(
                 StreamItem::Reasoning { text }
             }
         }
-        Ok(rig_agent::agent::MultiTurnStreamItem::ToolCall { tool_call }) => {
+        Ok(rig::agent::MultiTurnStreamItem::ToolCall { tool_call }) => {
             tool_called = true;
             turn_text.tool_called();
             let name = tool_call.function.name.to_string();
@@ -1212,14 +1214,14 @@ fn map_agent_stream(
                 }
             }
         }
-        Ok(rig_agent::agent::MultiTurnStreamItem::ToolResult { tool_result })
+        Ok(rig::agent::MultiTurnStreamItem::ToolResult { tool_result })
             if file_hook.surfaced_early(&tool_result.call) =>
         {
             StreamItem::Delta {
                 text: String::new(),
             }
         }
-        Ok(rig_agent::agent::MultiTurnStreamItem::ToolResult { tool_result }) => {
+        Ok(rig::agent::MultiTurnStreamItem::ToolResult { tool_result }) => {
             let call_id = tool_result.call.clone();
             let mut output = String::new();
             for content in tool_result.content.iter() {
@@ -1257,10 +1259,7 @@ fn map_agent_stream(
                 },
             }
         }
-        Ok(rig_agent::agent::MultiTurnStreamItem::FinalResponse(resp)) => {
-            // The final response is the run's last cancellable work: from here
-            // the caller commits, and a cancel must not abort that.
-            control.mark_finishing();
+        Ok(rig::agent::MultiTurnStreamItem::FinalResponse(resp)) => {
             let text = if turn_text.is_empty() && tool_called {
                 String::new()
             } else {
@@ -1271,7 +1270,7 @@ fn map_agent_stream(
                 usage: resp.usage,
             }
         }
-        Ok(rig_agent::agent::MultiTurnStreamItem::CompletionCall(call)) => {
+        Ok(rig::agent::MultiTurnStreamItem::CompletionCall(call)) => {
             tracker_clone.record(call.usage);
             StreamItem::Usage {
                 usage: call.usage,
@@ -1282,32 +1281,37 @@ fn map_agent_stream(
             text: String::new(),
         },
         Err(e) => {
-            // A cooperative cancel is a normal end, not a retryable provider
-            // failure: report it as its own item so the core persists the
-            // partial turn instead of scheduling a retry.
-            if let rig_agent::completion::PromptError::Cancelled { reason, .. } = &e {
-                control.mark_finishing();
-                StreamItem::Cancelled {
-                    reason: reason.clone(),
+            // A stopped run is a normal end, not a retryable provider failure:
+            // report it as its own item so the core persists the partial turn
+            // instead of scheduling a retry. rig returns `Interrupted` when its
+            // cancel handle was honored at a step boundary and `Cancelled` when
+            // a hook stopped the run mid-stream.
+            match &e {
+                rig::agent::completion::PromptError::Cancelled { reason, .. }
+                | rig::agent::completion::PromptError::Interrupted { reason, .. } => {
+                    StreamItem::Cancelled {
+                        reason: reason.clone(),
+                    }
                 }
-            } else {
-                let message = e.to_string();
-                if message.contains(crate::context_hook::OVERFLOW_REASON)
-                    || crate::retry::is_context_length_error(&message)
-                {
-                    // Either the hook stopped the run pre-call (the measured
-                    // trigger) or the provider itself rejected the request as
-                    // too long (a genuine overflow that slipped past the
-                    // trigger): both compact the session and auto-continue.
-                    StreamItem::Overflow
-                } else {
-                    // Every error from the turn retries: connection failures
-                    // keep their specific label, everything else falls back to
-                    // the generic one.
-                    let reason = crate::retry::classify_connection_error(&e)
-                        .map(|failure| failure.reason)
-                        .unwrap_or_else(|| "Turn error".to_string());
-                    StreamItem::Error { message, reason }
+                _ => {
+                    let message = e.to_string();
+                    if message.contains(crate::context_hook::OVERFLOW_REASON)
+                        || crate::retry::is_context_length_error(&message)
+                    {
+                        // Either the hook stopped the run pre-call (the measured
+                        // trigger) or the provider itself rejected the request
+                        // as too long (a genuine overflow that slipped past the
+                        // trigger): both compact the session and auto-continue.
+                        StreamItem::Overflow
+                    } else {
+                        // Every error from the turn retries: connection
+                        // failures keep their specific label, everything else
+                        // falls back to the generic one.
+                        let reason = crate::retry::classify_connection_error(&e)
+                            .map(|failure| failure.reason)
+                            .unwrap_or_else(|| "Turn error".to_string());
+                        StreamItem::Error { message, reason }
+                    }
                 }
             }
         }
@@ -1711,8 +1715,8 @@ mod tests {
     mod early_tool_results {
         use super::*;
         use crate::tool::{ToolContext, ToolExecutionError, ToolOutput, into_dynamic};
-        use rig_agent::agent::AgentBuilder;
-        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+        use rig::agent::AgentBuilder;
+        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
         use std::collections::HashSet;
 
         struct InstantTool;
@@ -1806,7 +1810,7 @@ mod tests {
                 .add_hook(file_hook.clone())
                 .build();
             let stream = agent
-                .prompt(rig_core::message::Message::user("go"))
+                .prompt(rig::message::Message::user("go"))
                 .max_turns(2)
                 .stream();
             map_agent_stream(
@@ -1815,7 +1819,6 @@ mod tests {
                 worker_names,
                 crate::context_hook::UsageTracker::new(),
                 file_hook,
-                FlowControl::new(),
             )
         }
 
@@ -1829,12 +1832,12 @@ mod tests {
                 MockStreamEvent::final_response_with_default_usage(),
             ]]);
             let control = FlowControl::new();
-            let agent = rig_agent::agent::AgentBuilder::new(model)
+            let agent = rig::agent::AgentBuilder::new(model)
                 .add_hook(LedgerHook::new(control.clone()))
                 .build();
             control.cancel();
             let stream = agent
-                .prompt(rig_core::message::Message::user("go"))
+                .prompt(rig::message::Message::user("go"))
                 .stream();
             let mut mapped = map_agent_stream(
                 stream,
@@ -1842,7 +1845,6 @@ mod tests {
                 HashSet::new(),
                 crate::context_hook::UsageTracker::new(),
                 FileChangeHook::new(),
-                control,
             );
 
             let item = mapped.next().await.expect("a terminal item");
@@ -2030,7 +2032,7 @@ mod tests {
                 agent,
                 "run_tests",
                 7,
-                rig_core::message::Message::user("task"),
+                rig::message::Message::user("task"),
                 activity_tx,
                 usage,
                 2,

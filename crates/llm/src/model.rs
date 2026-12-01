@@ -1,1 +1,1 @@
-pub use rig_core::model::ModelInfo as Model;
+pub use rig::model::ModelInfo as Model;
