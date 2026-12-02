@@ -84,3 +84,4 @@ mod tests {
         assert!(out.contains("2 bytes omitted"), "{out}");
     }
 }
+

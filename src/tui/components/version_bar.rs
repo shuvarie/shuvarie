@@ -117,3 +117,4 @@ mod tests {
         assert_eq!(bar.line.alignment, Some(Alignment::Left), "alignment kept");
     }
 }
+

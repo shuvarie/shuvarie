@@ -489,3 +489,4 @@ mod tests {
         assert!(connections.active.is_none());
     }
 }
+

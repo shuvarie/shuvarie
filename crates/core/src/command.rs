@@ -287,3 +287,4 @@ pub enum Command {
         registry: String,
     },
 }
+

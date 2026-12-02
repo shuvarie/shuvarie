@@ -89,3 +89,4 @@ mod tests {
         assert_eq!(preview(&json!("日本語テキスト"), 4), "日本語…");
     }
 }
+

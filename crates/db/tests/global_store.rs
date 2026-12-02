@@ -346,3 +346,4 @@ async fn local_mode_never_touches_the_data_dir() {
     // No data-dir file was created or touched by the workspace-local store.
     assert!(data.path().read_dir().unwrap().next().is_none());
 }
+

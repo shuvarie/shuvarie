@@ -29,3 +29,4 @@ fn commit_hash() -> Option<String> {
     }
     Some(hash)
 }
+

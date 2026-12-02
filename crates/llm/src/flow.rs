@@ -26,15 +26,15 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rig::agent::cancel::{CancelHandle, RunPhase};
-use rig::agent::hook::{CompletionCallEvent, OutcomeEvent};
-use rig::agent::{
+use riglite::agent::cancel::{CancelHandle, RunPhase};
+use riglite::agent::hook::{CompletionCallEvent, OutcomeEvent};
+use riglite::agent::{
     AgentHook, CompletionCallAction, DispatchAction, DispatchEvent, HookContext, ModelTurnAction,
     ModelTurnFinished, ObservationAction, OutcomeAction, ReasoningDelta, RunSettled, RunStart,
     RunStartAction, StepEventKind, TextDelta, ToolCallDelta,
 };
-use rig::error::{ErrorKind, ErrorReport};
-use rig::message::Message;
+use riglite::error::{ErrorKind, ErrorReport};
+use riglite::message::Message;
 use serde::{Deserialize, Serialize};
 
 /// The reason a hook stops a run. Kept in one place so the bridge can recognize
@@ -43,7 +43,7 @@ pub const CANCEL_REASON: &str = "cancelled by the user";
 
 /// Where a controlled run is in its life: rig's own, re-exported so the rest
 /// of the crate keeps naming it.
-pub use rig::agent::cancel::RunPhase as FlowPhase;
+pub use riglite::agent::cancel::RunPhase as FlowPhase;
 
 /// One request the provider was asked to complete, as the hook saw it.
 ///
@@ -194,7 +194,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                RunStartAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
+                RunStartAction::Stop(riglite::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 RunStartAction::Continue
             }
@@ -213,7 +213,7 @@ impl AgentHook for LedgerHook {
         async move {
             control.record_request(turn, prompt, history);
             if control.is_cancelled() {
-                CompletionCallAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
+                CompletionCallAction::Stop(riglite::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 CompletionCallAction::Continue
             }
@@ -228,7 +228,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ModelTurnAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
+                ModelTurnAction::Stop(riglite::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ModelTurnAction::Continue
             }
@@ -243,7 +243,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ObservationAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
+                ObservationAction::Stop(riglite::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ObservationAction::Continue
             }
@@ -258,7 +258,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ObservationAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
+                ObservationAction::Stop(riglite::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ObservationAction::Continue
             }
@@ -273,7 +273,7 @@ impl AgentHook for LedgerHook {
         let control = self.control.clone();
         async move {
             if control.is_cancelled() {
-                ObservationAction::Stop(rig::agent::hook::Stop::new(CANCEL_REASON))
+                ObservationAction::Stop(riglite::agent::hook::Stop::new(CANCEL_REASON))
             } else {
                 ObservationAction::Continue
             }
@@ -414,8 +414,8 @@ mod tests {
         // The hook is only useful if rig actually calls it: drive a mock run
         // end to end and read the ledger back.
         use futures_util::StreamExt as _;
-        use rig::agent::AgentBuilder;
-        use rig::test_utils::{MockCompletionModel, MockStreamEvent};
+        use riglite::agent::AgentBuilder;
+        use riglite::test_utils::{MockCompletionModel, MockStreamEvent};
 
         let model = MockCompletionModel::from_stream_turns([vec![
             MockStreamEvent::text("hello"),
@@ -447,3 +447,4 @@ mod tests {
         assert_eq!(control.phase(), FlowPhase::Settled);
     }
 }
+

@@ -23,7 +23,7 @@ use crate::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnTag(pub u64);
 
-impl rig::tool::ContextValue for SpawnTag {
+impl riglite::tool::ContextValue for SpawnTag {
     const KEY: &'static str = "SpawnTag";
 }
 
@@ -47,7 +47,7 @@ pub struct WorkerAgent {
     activity_rx: Option<mpsc::Receiver<StreamItem>>,
     usage: Arc<std::sync::Mutex<TokenUsage>>,
     max_turns: usize,
-    context_budget: Option<rig::context::Budget>,
+    context_budget: Option<riglite::context::Budget>,
 }
 
 /// One turn's run settings: rig's request spec plus the two context values a
@@ -58,8 +58,8 @@ pub struct WorkerAgent {
 /// provider path.
 #[derive(Debug, Clone)]
 pub struct TurnSettings {
-    pub spec: rig::agent::run::RunSpec,
-    pub context_budget: Option<rig::context::Budget>,
+    pub spec: riglite::agent::run::RunSpec,
+    pub context_budget: Option<riglite::context::Budget>,
     pub seed_usage: Option<crate::TokenUsage>,
 }
 
@@ -77,7 +77,7 @@ pub struct WorkerRequest {
     pub activity_tx: mpsc::Sender<StreamItem>,
     pub usage: Arc<std::sync::Mutex<TokenUsage>>,
     pub max_turns: usize,
-    pub context_budget: Option<rig::context::Budget>,
+    pub context_budget: Option<riglite::context::Budget>,
 }
 
 impl WorkerAgent {
@@ -91,7 +91,7 @@ impl WorkerAgent {
         tools: Vec<crate::DynamicTool>,
         usage: Arc<std::sync::Mutex<TokenUsage>>,
         max_turns: usize,
-        context_budget: Option<rig::context::Budget>,
+        context_budget: Option<riglite::context::Budget>,
     ) -> Self {
         let (activity_tx, activity_rx) = mpsc::channel(64);
         Self {
@@ -219,3 +219,4 @@ impl Tool for WorkerAgent {
             .map_err(ToolExecutionError::other)
     }
 }
+

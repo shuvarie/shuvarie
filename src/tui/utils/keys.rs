@@ -56,3 +56,4 @@ pub fn ctrl_alt_shift(key: &KeyEvent) -> bool {
 pub fn alt_shift(key: &KeyEvent) -> bool {
     key.modifiers.contains(Modifiers::SHIFT | Modifiers::ALT)
 }
+

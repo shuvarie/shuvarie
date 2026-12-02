@@ -608,3 +608,4 @@ impl Ctx {
 fn is_blank_line(line: &Line<'_>) -> bool {
     line.spans.iter().all(|span| span.content.is_empty())
 }
+

@@ -287,3 +287,4 @@ mod tests {
         assert!(popup.buffer.value.is_empty());
     }
 }
+

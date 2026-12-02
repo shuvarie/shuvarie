@@ -714,3 +714,4 @@ mod tests {
         assert_eq!(normalize_env_name("$"), None);
     }
 }
+

@@ -1,8 +1,8 @@
 //! The context policies this crate keeps, on top of rig's own budget hook.
 //!
-//! rig owns the mechanical part: [`rig::context::ContextHook`] forecasts each
+//! rig owns the mechanical part: [`riglite::context::ContextHook`] forecasts each
 //! request, trims old tool results and old turns to fit a
-//! [`Budget`](rig::context::Budget), and stops a request nothing can trim. Two
+//! [`Budget`](riglite::context::Budget), and stops a request nothing can trim. Two
 //! policies stay here because they are this crate's, not a library's:
 //!
 //! - **Compaction trigger.** Shuvarie summarizes a conversation when it gets
@@ -17,12 +17,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use rig::agent::hook::{CompletionCallEvent, OutcomeEvent};
-use rig::agent::{
+use riglite::agent::hook::{CompletionCallEvent, OutcomeEvent};
+use riglite::agent::{
     AgentHook, CompletionCallAction, HookContext, ModelTurnAction, ModelTurnFinished, OutcomeAction,
 };
-use rig::completion::Usage;
-use rig::error::ErrorKind;
+use riglite::completion::Usage;
+use riglite::error::ErrorKind;
 
 /// The stop reason for the measured overflow path, kept beside the typed kind
 /// so a human reading a log has a sentence.
@@ -139,3 +139,4 @@ fn truncate(text: &str, cap: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+

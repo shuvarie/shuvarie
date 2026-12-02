@@ -490,3 +490,4 @@ mod tests {
         assert_eq!(visible_titles(&picker).len(), 2);
     }
 }
+

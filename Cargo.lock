@@ -6649,7 +6649,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig"
+name = "riglite"
 version = "0.46.0"
 dependencies = [
  "async-stream",
@@ -7426,7 +7426,7 @@ version = "0.6.7"
 dependencies = [
  "http",
  "httpmock",
- "rig",
+ "riglite",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -7466,7 +7466,7 @@ dependencies = [
  "http",
  "httpmock",
  "reqwest",
- "rig",
+ "riglite",
  "selune",
  "serde",
  "serde_json",

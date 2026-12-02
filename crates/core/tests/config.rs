@@ -159,3 +159,4 @@ fn lsp_repr_converts_to_lsp_config() {
     let rust = resolved.get("rust").expect("rust builtin");
     assert_eq!(rust.command, vec!["rust-analyzer".to_string()]);
 }
+

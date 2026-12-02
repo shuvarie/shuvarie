@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use rig::error::ProviderError;
-use rig::providers::typesafeai::{DynamicQuery, Evaluate, JevConfig};
+use riglite::error::ProviderError;
+use riglite::providers::typesafeai::{DynamicQuery, Evaluate, JevConfig};
 use serde_json::Value;
 
 use crate::answer::{DecisionAnswer, DecisionOutcome};
@@ -222,3 +222,4 @@ fn truncate(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests;
+

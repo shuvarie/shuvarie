@@ -635,3 +635,4 @@ fn encrypt_markers_classify_as_encrypted() {
     let error = to_markdown(SourceFormat::Pdf, &bytes).unwrap_err();
     assert!(matches!(error, ConvertError::Encrypted), "{error:?}");
 }
+

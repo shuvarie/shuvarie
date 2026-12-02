@@ -25,3 +25,4 @@ pub enum DecisionError {
     )]
     StateTooLarge { size: usize, limit: usize },
 }
+

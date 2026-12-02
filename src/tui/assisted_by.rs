@@ -229,3 +229,4 @@ mod tests {
         assert_eq!(popup.map_event(&key(KeyCode::Char('q'))), None);
     }
 }
+

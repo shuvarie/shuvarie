@@ -37,3 +37,4 @@ impl ContextBlock {
         TurnEst::deco(self.paths.len() as u32)
     }
 }
+

@@ -444,3 +444,4 @@ mod tests {
         assert!(other.exists(), "a non-staged entry is never touched");
     }
 }
+

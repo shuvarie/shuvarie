@@ -144,3 +144,4 @@ mod tests {
         assert_eq!(rels(&dir.path().join(".config")), vec!["keys.txt"]);
     }
 }
+

@@ -4495,3 +4495,4 @@ async fn a_new_prompt_after_a_restart_on_a_compacted_session_keeps_the_tail() {
         );
     }
 }
+

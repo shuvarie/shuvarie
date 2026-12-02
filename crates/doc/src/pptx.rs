@@ -149,3 +149,4 @@ fn pptx_table(table: &xml::Elem) -> md::MdBlock {
     }
     md::MdBlock::Table { rows }
 }
+

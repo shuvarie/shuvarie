@@ -1,8 +1,8 @@
 use super::*;
-use rig::agent::AgentBuilder;
-use rig::completion::Usage;
-use rig::context::{Budget, ContextHook};
-use rig::test_utils::{MockCompletionModel, MockTurn};
+use riglite::agent::AgentBuilder;
+use riglite::completion::Usage;
+use riglite::context::{Budget, ContextHook};
+use riglite::test_utils::{MockCompletionModel, MockTurn};
 use std::sync::Arc;
 
 fn usage(input: u64) -> Usage {
@@ -54,7 +54,7 @@ async fn a_conversation_over_budget_stops_before_the_next_call() {
         .add_hook(CompactionHook::new(10, 0).seeded(usage(40), 50))
         .build();
     let error = agent.prompt("hello").run().await.expect_err("stops");
-    let rig::agent::completion::PromptError::Cancelled { kind, .. } = &error else {
+    let riglite::agent::completion::PromptError::Cancelled { kind, .. } = &error else {
         panic!("a stop carries its kind, got {error:?}");
     };
     assert_eq!(*kind, ErrorKind::ContextOverflow);
@@ -70,3 +70,4 @@ async fn a_conversation_inside_the_budget_runs() {
     assert!(!response.messages.is_empty());
     let _ = Arc::new(());
 }
+

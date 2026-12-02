@@ -581,3 +581,4 @@ mod tests {
         assert_close(channels(session_cover()), (213, 209, 202));
     }
 }
+

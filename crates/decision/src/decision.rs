@@ -227,10 +227,10 @@ impl Decision {
     }
 
     /// The protocol's representation of this decision.
-    pub(crate) fn question(&self) -> rig::providers::typesafeai::types::Question {
+    pub(crate) fn question(&self) -> riglite::providers::typesafeai::types::Question {
         let instructions = Value::String(self.instructions.clone());
         match &self.kind {
-            DecisionKind::Noul { criteria } => rig::providers::typesafeai::types::Question::Noul {
+            DecisionKind::Noul { criteria } => riglite::providers::typesafeai::types::Question::Noul {
                 instructions,
                 criteria: criteria.as_ref().map(|criteria| {
                     BTreeMap::from([
@@ -239,7 +239,7 @@ impl Decision {
                     ])
                 }),
             },
-            DecisionKind::Choice { options } => rig::providers::typesafeai::types::Question::Choice {
+            DecisionKind::Choice { options } => riglite::providers::typesafeai::types::Question::Choice {
                 instructions,
                 criteria: options
                     .iter()
@@ -251,7 +251,7 @@ impl Decision {
                     })
                     .collect(),
             },
-            DecisionKind::Score { levels } => rig::providers::typesafeai::types::Question::Score {
+            DecisionKind::Score { levels } => riglite::providers::typesafeai::types::Question::Score {
                 instructions,
                 criteria: levels
                     .iter()
@@ -264,3 +264,4 @@ impl Decision {
 
 #[cfg(test)]
 mod tests;
+

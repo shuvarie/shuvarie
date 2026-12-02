@@ -1151,3 +1151,4 @@ mod passthrough_spike {
         assert_eq!(out, b"raw");
     }
 }
+

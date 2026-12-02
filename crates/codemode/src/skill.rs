@@ -570,3 +570,4 @@ if found.contains("truncated") {
   `switch` arm; name the variable (`catch (err) { }`) or drop the statement.
 - **There is no `?.`.** Guard with `if` or `contains` before dereferencing.
 "##;
+

@@ -475,3 +475,4 @@ mod tests {
         assert!(!text.contains("after 3 attempts"), "unwanted hint: {text}");
     }
 }
+

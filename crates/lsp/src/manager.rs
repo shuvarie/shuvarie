@@ -398,3 +398,4 @@ impl ServerListStatus {
 }
 
 pub type SharedManager = Arc<Mutex<LspManager>>;
+

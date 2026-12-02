@@ -28,3 +28,4 @@ async fn main() -> anyhow::Result<()> {
     cli.parse_and_run().await?;
     Ok(())
 }
+

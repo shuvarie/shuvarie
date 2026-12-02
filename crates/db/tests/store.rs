@@ -1286,3 +1286,4 @@ async fn message_duration_and_attribution_round_trip_as_optional() {
     let loaded = store.load_session(id).await.unwrap();
     assert_eq!(loaded.messages[1].duration_ms, None, "NULL, not a real 0");
 }
+

@@ -370,3 +370,4 @@ async fn kdl_config_spawns_a_real_mcp_child_process_end_to_end() {
     assert!(result.error().is_none(), "result: {result:?}");
     assert_eq!(text(&result), "echo: hello child process");
 }
+

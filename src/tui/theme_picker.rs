@@ -333,3 +333,4 @@ mod tests {
         assert!(picker.map_event(&key(KeyCode::Char('x'))).is_none());
     }
 }
+

@@ -338,3 +338,4 @@ mod tests {
         git(dir, &["commit", "-qm", message]).unwrap();
     }
 }
+

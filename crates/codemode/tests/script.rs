@@ -716,3 +716,4 @@ async fn an_unchecked_truncated_glob_lies_about_its_count() {
 
     assert_eq!(value(&outcome), json!(100), "the count carries no warning");
 }
+

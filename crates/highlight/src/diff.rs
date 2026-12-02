@@ -26,3 +26,4 @@ pub fn highlight_diff(code_text: &str) -> Vec<Line<'static>> {
         })
         .collect()
 }
+

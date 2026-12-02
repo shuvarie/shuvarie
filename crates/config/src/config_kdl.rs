@@ -4733,3 +4733,4 @@ fn registry_entry_node(name: &str, entry: RegistryEntry) -> KdlNode {
     }
     node
 }
+

@@ -1,19 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use rig::agent::hook::{HookContext, OutcomeEvent};
-use rig::agent::{AgentHook, OutcomeAction};
-use rig::message::CallId;
+use riglite::agent::hook::{HookContext, OutcomeEvent};
+use riglite::agent::{AgentHook, OutcomeAction};
+use riglite::message::CallId;
 use tokio::sync::mpsc::Sender;
 
 use crate::agent::SpawnTag;
 use crate::file_change::{FileChange, ShellStreams};
 use crate::stream::StreamItem;
 
-pub use rig::agent::tool::{DynamicTool, Tool, ToolContext, ToolSet};
-pub use rig::completion::ToolDefinition;
-pub use rig::message::ToolName;
-pub use rig::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
+pub use riglite::agent::tool::{DynamicTool, Tool, ToolContext, ToolSet};
+pub use riglite::completion::ToolDefinition;
+pub use riglite::message::ToolName;
+pub use riglite::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
 
 /// Build a rig [`ToolName`] from a roster, worker or MCP tool name. Names
 /// reaching this layer are non-empty by construction and rig's dynamic-tool
@@ -262,3 +262,4 @@ impl AgentHook for FileChangeHook {
         }
     }
 }
+

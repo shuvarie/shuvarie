@@ -154,7 +154,7 @@ rhai = { version = "1.27", features = ["serde"] }
 # The fork: one package, so one line. `reqwest` is the bundled transport the
 # OAuth paths resolve a credential through before any client exists, and
 # `rustls` is its TLS.
-rig = { path = "../..", features = ["typesafeai"] }
+riglite = { path = "../..", features = ["typesafeai"] }
 rmcp = { version = "3.4", default-features = false }
 selune = "0.5"
 serde = { version = "1", features = ["derive"] }

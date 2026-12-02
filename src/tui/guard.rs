@@ -220,3 +220,4 @@ mod tests {
         assert!(help.contains("send anyway"), "help row: {help:?}");
     }
 }
+

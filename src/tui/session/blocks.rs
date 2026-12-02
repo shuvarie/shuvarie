@@ -334,3 +334,4 @@ mod tests {
         assert_eq!(format_duration_ms(133_000), "2m 13s");
     }
 }
+

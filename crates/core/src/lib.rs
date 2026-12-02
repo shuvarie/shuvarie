@@ -49,3 +49,4 @@ pub use shuvarie_lsp::{DiagnosticInfo, DiagnosticSeverity, LspStatus, ServerStat
 pub use shuvarie_mcp::{McpStatus, McpStatusState};
 pub use skills::{Skill, SkillWarning, Skills};
 pub use tools::todos::TodoState;
+

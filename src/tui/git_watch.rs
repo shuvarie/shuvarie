@@ -240,3 +240,4 @@ mod tests {
             .expect("a HEAD rewrite wakes the watch");
     }
 }
+

@@ -156,3 +156,4 @@ mod tests {
         assert!(table.contains("| Anvil | 1200 |"), "{table}");
     }
 }
+

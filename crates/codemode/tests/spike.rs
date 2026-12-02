@@ -1342,3 +1342,4 @@ fn container_helpers_follow_the_reference() {
         "a top-level JSON array is rejected: {err}"
     );
 }
+

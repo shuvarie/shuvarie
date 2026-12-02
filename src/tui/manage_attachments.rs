@@ -501,3 +501,4 @@ mod tests {
         assert!(!other_row.contains('▶'), "{painted}");
     }
 }
+

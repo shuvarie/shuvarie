@@ -1882,3 +1882,4 @@ mod tests {
         assert_eq!(b.selection(), None);
     }
 }
+

@@ -1,1 +1,2 @@
-pub use rig::model::ModelInfo as Model;
+pub use riglite::model::ModelInfo as Model;
+

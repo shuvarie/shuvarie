@@ -137,3 +137,4 @@ mod tests {
         assert!(high.disabled);
     }
 }
+

@@ -383,3 +383,4 @@ mod tests {
         assert_eq!(buffer[(buffer.area.width - 2, 0)].bg, theme::surface());
     }
 }
+

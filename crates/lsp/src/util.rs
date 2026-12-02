@@ -38,3 +38,4 @@ pub fn matches_filter(name: &str, language: &str, filter: &str) -> bool {
     let f = filter.to_lowercase();
     name.to_lowercase().contains(&f) || language.to_lowercase().contains(&f)
 }
+

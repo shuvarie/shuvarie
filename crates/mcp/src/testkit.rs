@@ -125,3 +125,4 @@ pub async fn shared_manager(server_name: &str) -> (SharedMcpManager, JoinHandle<
     manager.inject_connection(server_name, conn);
     (Arc::new(tokio::sync::Mutex::new(manager)), server)
 }
+

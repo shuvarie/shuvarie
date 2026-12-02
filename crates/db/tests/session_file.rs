@@ -287,3 +287,4 @@ async fn failed_import_cleans_up_the_partial_rows() {
     let live = store.load_session(id).await.unwrap();
     assert_eq!(live.messages.len(), 1, "the source session is intact");
 }
+

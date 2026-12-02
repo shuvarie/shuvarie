@@ -678,3 +678,4 @@ fn image_chip_in_table_cell_flow() {
     assert!(rows(&lines).len() > 2, "table renders");
     assert!(rows(&lines).join("\n").contains("🖼 x"));
 }
+

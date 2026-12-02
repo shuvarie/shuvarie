@@ -95,3 +95,4 @@ fn rendering_picks_up_the_swapped_palette_and_restores() {
     let dim = shuvarie_highlight::md::render_dim("plain thought");
     assert_eq!(dim[0].spans[0].style.fg, Some(Color::Rgb(169, 177, 214)));
 } // Guard droppers restore the stock palette here.
+

@@ -270,3 +270,4 @@ mod tests {
         assert_eq!(path("C:\\Users\\me\\shot.png"), "C:\\Users\\me\\shot.png");
     }
 }
+

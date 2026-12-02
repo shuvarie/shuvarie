@@ -1,5 +1,5 @@
-use rig::agent::completion::PromptError;
-use rig::error::ProviderError;
+use riglite::agent::completion::PromptError;
+use riglite::error::ProviderError;
 
 /// A transport-level failure worth retrying: the reason is a short,
 /// human-readable label for the status row (`Connection reset`,
@@ -42,8 +42,8 @@ fn classify_provider_error(err: &ProviderError) -> Option<ConnectionFailure> {
     }
 }
 
-fn classify_http_error(err: &rig::http_client::Error) -> Option<ConnectionFailure> {
-    use rig::http_client::Error as HttpError;
+fn classify_http_error(err: &riglite::http_client::Error) -> Option<ConnectionFailure> {
+    use riglite::http_client::Error as HttpError;
 
     match err {
         HttpError::InvalidStatusCodeWithDetails { status, .. } => {
@@ -185,7 +185,7 @@ mod tests {
         PromptError::MaxTurns {
             max_turns: 1,
             chat_history: Vec::new(),
-            prompt: rig::message::Message::user("x"),
+            prompt: riglite::message::Message::user("x"),
         }
     }
 
@@ -209,7 +209,7 @@ mod tests {
 
     fn status_err(status: http::StatusCode) -> PromptError {
         completion_err(ProviderError::Http(Arc::new(
-            rig::http_client::Error::InvalidStatusCodeWithDetails {
+            riglite::http_client::Error::InvalidStatusCodeWithDetails {
                 status,
                 body: String::new(),
                 headers: http::HeaderMap::new(),
@@ -219,7 +219,7 @@ mod tests {
 
     fn transport_err(inner: Box<dyn StdError + Send + Sync + 'static>) -> PromptError {
         completion_err(ProviderError::Http(Arc::new(
-            rig::http_client::Error::Transient(inner),
+            riglite::http_client::Error::Transient(inner),
         )))
     }
 
@@ -340,3 +340,4 @@ mod tests {
         assert_eq!(got.reason, "Connection lost");
     }
 }
+

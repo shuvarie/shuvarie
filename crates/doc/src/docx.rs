@@ -253,3 +253,4 @@ mod tests {
         assert!(markdown.contains("\\# not a heading"), "{markdown}");
     }
 }
+

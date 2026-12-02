@@ -230,3 +230,4 @@ mod tests {
         assert!(error.contains("legacy .doc/.ppt"), "error: {error}");
     }
 }
+

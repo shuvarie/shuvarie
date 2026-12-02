@@ -3924,3 +3924,4 @@ fn codemode_preamble_note_is_appended() {
     );
     assert!(!only.contains(CODEMODE_NOTE), "{only}");
 }
+

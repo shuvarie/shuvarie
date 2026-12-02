@@ -216,3 +216,4 @@ fn label(category: Category) -> &'static str {
         Category::Configs => "Config",
     }
 }
+

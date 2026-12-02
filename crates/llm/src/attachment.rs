@@ -146,3 +146,4 @@ mod tests {
         assert_eq!(serde_json::from_str::<Attachment>(&json).unwrap(), item);
     }
 }
+

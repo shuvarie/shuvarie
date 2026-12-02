@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rig::providers::typesafeai::types::Answer;
+use riglite::providers::typesafeai::types::Answer;
 
 use crate::TokenUsage;
 use crate::error::{DecisionError, Result};
@@ -116,3 +116,4 @@ impl DecisionOutcome {
         self.answers.get(name)
     }
 }
+

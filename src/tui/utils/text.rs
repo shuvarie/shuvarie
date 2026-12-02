@@ -250,3 +250,4 @@ mod tests {
         assert_eq!(wrap_text("a\r\nb", 10), vec!["a", "b"]);
     }
 }
+

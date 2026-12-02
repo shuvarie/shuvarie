@@ -157,10 +157,11 @@ pub struct ShellStreams {
     pub stderr: String,
 }
 
-impl rig::tool::ContextValue for FileChange {
+impl riglite::tool::ContextValue for FileChange {
     const KEY: &'static str = "FileChange";
 }
 
-impl rig::tool::ContextValue for ShellStreams {
+impl riglite::tool::ContextValue for ShellStreams {
     const KEY: &'static str = "ShellStreams";
 }
+

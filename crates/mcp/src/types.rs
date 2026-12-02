@@ -103,3 +103,4 @@ mod tests {
         assert_eq!(McpStatusState::Crashed.as_str(), "crashed");
     }
 }
+

@@ -495,3 +495,4 @@ mod tests {
         assert!(error.to_string().contains("no MCP server named"), "{error}");
     }
 }
+

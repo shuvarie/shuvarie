@@ -136,3 +136,4 @@ fn empty_instructions_and_names_are_refused() {
     let decision = Decision::noul("harm", "   ");
     assert!(decision.validate().is_err());
 }
+

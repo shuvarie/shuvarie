@@ -11,7 +11,7 @@ categories = ["artificial-intelligence", "api-bindings"]
 
 [dependencies]
 http.workspace = true
-rig.workspace = true
+riglite.workspace = true
 # The System One decision wire (also served by Ollama and Cloudflare's Clef).
 # `reqwest` is not in its default features and gates the shared-client `Jev`
 # constructors used by `client::DecisionClient`.

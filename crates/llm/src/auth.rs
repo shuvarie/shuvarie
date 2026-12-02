@@ -14,3 +14,4 @@ pub struct DeviceCodePrompt {
 /// `verification_uri` and enter `user_code`, then the provider picks the
 /// session up automatically while it polls.
 pub type DeviceCodeHandler = Arc<dyn Fn(DeviceCodePrompt) + Send + Sync>;
+

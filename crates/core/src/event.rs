@@ -458,3 +458,4 @@ pub struct LoadedAttachment {
     /// garbage collection, or the read failed).
     pub bytes: Option<Vec<u8>>,
 }
+

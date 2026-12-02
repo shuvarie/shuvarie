@@ -66,3 +66,4 @@ mod tests {
         assert_eq!(fmt_relative(secs(95 * 60 * 60)), "3d 23h");
     }
 }
+

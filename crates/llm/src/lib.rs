@@ -21,11 +21,11 @@ pub use auth::{DeviceCodeHandler, DeviceCodePrompt};
 pub use context_policy::{CompactionHook, OVERFLOW_REASON, TOOL_OUTPUT_CAP, estimate_text_tokens};
 
 /// rig's request budget, re-exported so callers of this crate need not name rig.
-pub use rig::context::Budget as ContextBudget;
+pub use riglite::context::Budget as ContextBudget;
 
 /// rig's run spec: every request setting and run policy one turn applies,
 /// re-exported for the same reason.
-pub use rig::agent::run::RunSpec as TurnSpec;
+pub use riglite::agent::run::RunSpec as TurnSpec;
 pub use error::{LlmError, Result};
 pub use file_change::{
     DiffLine, DiffLineKind, FileChange, PatchFileChange, PatchFileKind, ShellStreams,
@@ -42,3 +42,4 @@ pub use tool::*;
 pub use tool_image::DocumentSourceKind;
 pub use tool_image::{ToolResultContentAlias as ToolResultContent, tool_content_with_image};
 pub use usage::{TokenUsage, context_footprint, read_tokens};
+
