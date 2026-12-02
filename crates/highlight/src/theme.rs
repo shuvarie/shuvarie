@@ -168,4 +168,3 @@ pub fn fence() -> Style {
 pub fn fence_lang() -> Style {
     Style::new().fg(text_dim())
 }
-

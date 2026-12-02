@@ -1731,4 +1731,3 @@ mod scene_tests {
         );
     }
 }
-

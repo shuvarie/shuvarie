@@ -1160,4 +1160,3 @@ mod tests {
         drop(dir);
     }
 }
-

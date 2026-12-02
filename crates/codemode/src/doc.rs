@@ -111,4 +111,3 @@ out
 
 For the fuller reference — values and types, the methods that exist, error
 handling, and worked patterns — load the `codemode` skill."#;
-

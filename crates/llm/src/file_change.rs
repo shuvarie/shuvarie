@@ -164,4 +164,3 @@ impl riglite::tool::ContextValue for FileChange {
 impl riglite::tool::ContextValue for ShellStreams {
     const KEY: &'static str = "ShellStreams";
 }
-

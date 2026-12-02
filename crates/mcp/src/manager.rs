@@ -225,4 +225,3 @@ impl McpManager {
         self.connections.insert(name.to_string(), connection);
     }
 }
-

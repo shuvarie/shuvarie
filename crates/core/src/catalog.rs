@@ -1868,4 +1868,3 @@ mod tests {
         assert_eq!(snapshot.effective().len(), snapshot.local.len());
     }
 }
-

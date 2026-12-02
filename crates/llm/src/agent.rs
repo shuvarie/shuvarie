@@ -223,4 +223,3 @@ impl Tool for WorkerAgent {
             .map_err(ToolExecutionError::other)
     }
 }
-

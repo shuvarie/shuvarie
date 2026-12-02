@@ -641,4 +641,3 @@ mod tests {
         assert!(requests.try_recv().is_err(), "still no ask");
     }
 }
-

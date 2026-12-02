@@ -375,4 +375,3 @@ mod tests {
         assert!(width <= 20, "row is {width} cols wide");
     }
 }
-

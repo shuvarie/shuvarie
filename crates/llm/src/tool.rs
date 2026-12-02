@@ -268,4 +268,3 @@ impl AgentHook for FileChangeHook {
         }
     }
 }
-

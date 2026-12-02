@@ -35,4 +35,3 @@ pub use error::{DecisionError, Result};
 /// Token accounting, as the provider reports it. Re-exported so a
 /// [`DecisionOutcome`]'s usage is nameable without depending on `rig-core`.
 pub use riglite::completion::Usage as TokenUsage;
-

@@ -659,4 +659,3 @@ pub(crate) fn to_kdl(connections: &Connections) -> Result<String> {
     autoformat(&mut doc);
     Ok(format!("{FILE_HEADER}{doc}"))
 }
-

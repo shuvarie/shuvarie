@@ -653,4 +653,3 @@ mod tests {
         assert_eq!(state.inner.lock().unwrap().next_id, 2);
     }
 }
-

@@ -229,8 +229,7 @@ fn user_content_parts(
         match attachment.kind {
             crate::attachment::AttachmentKind::Image => match blobs.get(&attachment.sha256) {
                 Some(bytes) => {
-                    match riglite::message::ImageMediaType::from_mime_type(&attachment.media_type)
-                    {
+                    match riglite::message::ImageMediaType::from_mime_type(&attachment.media_type) {
                         Some(media_type) => parts.push(UserContent::Image(Image {
                             data: riglite::message::DocumentSourceKind::Base64(
                                 base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -324,8 +323,7 @@ mod tests {
                 );
                 match &content[1] {
                     riglite::message::UserContent::Image(image) => {
-                        let riglite::message::DocumentSourceKind::Base64(data) = &image.data
-                        else {
+                        let riglite::message::DocumentSourceKind::Base64(data) = &image.data else {
                             panic!("base64 source");
                         };
                         assert_eq!(
@@ -530,4 +528,3 @@ mod tests {
         }
     }
 }
-

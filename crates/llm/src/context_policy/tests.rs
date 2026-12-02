@@ -40,7 +40,10 @@ fn the_output_cap_names_what_it_left_out() {
     let text = "x".repeat(100);
     let cut = truncate(&text, 40).expect("oversized text is cut");
     assert!(cut.starts_with(&"x".repeat(40)));
-    assert!(cut.contains("60 chars omitted"), "the note counts the rest: {cut}");
+    assert!(
+        cut.contains("60 chars omitted"),
+        "the note counts the rest: {cut}"
+    );
 }
 
 #[tokio::test]
@@ -70,4 +73,3 @@ async fn a_conversation_inside_the_budget_runs() {
     assert!(!response.messages.is_empty());
     let _ = Arc::new(());
 }
-

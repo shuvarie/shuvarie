@@ -299,4 +299,3 @@ fn kdl_string(value: &str) -> String {
     out.push('"');
     out
 }
-

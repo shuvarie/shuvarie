@@ -600,4 +600,3 @@ mod tests {
         assert_eq!(lines_of(&cache, 80), expected);
     }
 }
-

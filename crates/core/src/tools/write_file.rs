@@ -353,4 +353,3 @@ mod tests {
         drop(dir);
     }
 }
-

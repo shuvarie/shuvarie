@@ -217,4 +217,3 @@ mod tests {
         assert_eq!(search.query, "");
     }
 }
-

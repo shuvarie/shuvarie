@@ -502,4 +502,3 @@ mod tests {
         assert!(err.to_string().contains("duplicate `skills`"), "{err}");
     }
 }
-

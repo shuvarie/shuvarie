@@ -260,4 +260,3 @@ fn a_long_provider_body_is_truncated_on_a_character_boundary() {
     assert!(cut.ends_with('…'));
     assert_eq!(cut.chars().count(), 512 / 2 + 1);
 }
-

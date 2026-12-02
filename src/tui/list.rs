@@ -179,4 +179,3 @@ mod tests {
         assert_eq!(scroll_offset_for_row(0, 1, 2, 0, 10), 0);
     }
 }
-

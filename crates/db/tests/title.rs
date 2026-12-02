@@ -47,4 +47,3 @@ async fn set_title_overwrites_the_title_unconditionally() {
     store.set_title(id, "Manual rename").await.unwrap();
     assert_eq!(store.load_session(id).await.unwrap().title, "Manual rename");
 }
-

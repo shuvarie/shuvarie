@@ -302,4 +302,3 @@ impl Default for HistorySearch {
         Self::new()
     }
 }
-

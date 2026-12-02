@@ -345,4 +345,3 @@ mod tests {
         assert!(!PLAYERS.is_empty());
     }
 }
-

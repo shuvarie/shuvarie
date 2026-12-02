@@ -615,4 +615,3 @@ mod tests {
         assert_eq!(peaks.periods, vec![period((9, 0), (12, 0))]);
     }
 }
-

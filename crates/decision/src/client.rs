@@ -222,4 +222,3 @@ fn truncate(text: &str, limit: usize) -> String {
 
 #[cfg(test)]
 mod tests;
-

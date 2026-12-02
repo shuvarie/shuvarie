@@ -69,4 +69,3 @@ async fn two_processes_coordinate_session_locks_over_multiprocess_wal() {
     let (_, latecomer) = spawn_probe(&path, "acquire", "b", session, None);
     assert_eq!(next_line(&latecomer), "Acquired");
 }
-

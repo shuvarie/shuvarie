@@ -974,4 +974,3 @@ mod tests {
         drop(dir);
     }
 }
-

@@ -2268,4 +2268,3 @@ mod tests {
         KeyEvent::new(code, mods)
     }
 }
-

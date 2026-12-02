@@ -116,4 +116,3 @@ impl DecisionOutcome {
         self.answers.get(name)
     }
 }
-

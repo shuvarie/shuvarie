@@ -376,4 +376,3 @@ mod tests {
         assert!(viewer.store.take_writes().is_empty());
     }
 }
-

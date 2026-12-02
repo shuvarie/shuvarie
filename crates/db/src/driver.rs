@@ -13,4 +13,3 @@ pub fn new_default_driver(path: impl AsRef<Path>) -> Turso {
 pub fn new_default_in_memory_driver() -> Turso {
     toasty_driver_turso::Turso::in_memory().experimental_index_method(true)
 }
-

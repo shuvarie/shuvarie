@@ -55,4 +55,3 @@ mod tests {
         assert!(markdown.contains("h1"), "{markdown}");
     }
 }
-

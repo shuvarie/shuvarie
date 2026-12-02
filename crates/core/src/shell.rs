@@ -297,4 +297,3 @@ mod tests {
     #[cfg(windows)]
     fn set_executable(_path: &Path) {}
 }
-

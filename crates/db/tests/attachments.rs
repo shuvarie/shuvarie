@@ -369,4 +369,3 @@ async fn import_drops_blob_content_that_fails_the_hash_check() {
         Some(b"goodies".to_vec())
     );
 }
-

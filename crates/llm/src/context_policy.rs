@@ -14,8 +14,8 @@
 //!   lands, so it never enters the history at full size. rig's trim stubs old
 //!   results past the tail, which leaves a fresh oversized one untouched.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use riglite::agent::hook::{CompletionCallEvent, OutcomeEvent};
 use riglite::agent::{
@@ -165,4 +165,3 @@ fn truncate(text: &str, cap: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
-

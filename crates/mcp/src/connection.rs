@@ -325,4 +325,3 @@ fn client_config() -> ClientConfig {
         Implementation::new("shuvarie", env!("CARGO_PKG_VERSION")),
     )
 }
-

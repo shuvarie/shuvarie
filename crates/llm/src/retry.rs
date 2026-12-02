@@ -340,4 +340,3 @@ mod tests {
         assert_eq!(got.reason, "Connection lost");
     }
 }
-

@@ -260,4 +260,3 @@ mod tests {
         KeyEvent::new(code, termina::event::Modifiers::empty())
     }
 }
-

@@ -329,4 +329,3 @@ mod tests {
         drop(server);
     }
 }
-

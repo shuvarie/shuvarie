@@ -589,4 +589,3 @@ mod tests {
         assert_eq!(brief("A long first line indeed", 10), "A long fi…");
     }
 }
-

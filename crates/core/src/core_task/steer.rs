@@ -59,4 +59,3 @@ impl SteerSignal {
         self.0.load(Ordering::SeqCst) == STEER_FINALIZING
     }
 }
-

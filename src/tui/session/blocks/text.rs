@@ -356,4 +356,3 @@ mod tests {
         assert_eq!(row_strings(seg, 50), row_strings(&materialized, 50));
     }
 }
-

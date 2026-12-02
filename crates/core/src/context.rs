@@ -558,4 +558,3 @@ mod tests {
         assert!(ctx.content.contains("notes"));
     }
 }
-

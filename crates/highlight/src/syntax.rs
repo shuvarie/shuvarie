@@ -243,4 +243,3 @@ pub fn highlight_code(lang: &str, code_text: &str) -> Vec<Line<'static>> {
 
     lines
 }
-

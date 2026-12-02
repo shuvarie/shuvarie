@@ -73,4 +73,3 @@ async fn stdio_end_to_end_through_child_process() {
     manager.disconnect("test");
     assert!(!manager.connected("test"));
 }
-

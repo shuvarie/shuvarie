@@ -313,4 +313,3 @@ mod tests {
         assert_eq!(rect.y, 0);
     }
 }
-

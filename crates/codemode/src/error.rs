@@ -15,4 +15,3 @@ pub fn to_runtime_error(err: impl std::fmt::Display) -> Box<EvalAltResult> {
         Position::NONE,
     ))
 }
-

@@ -734,9 +734,11 @@ impl ProviderClient {
         workers: &mut [crate::agent::WorkerAgent],
         settings: crate::agent::TurnSettings,
     ) -> StreamStream {
-        self.stream_controlled(model, preamble, prompt, history, blobs, tools, workers, settings)
-            .await
-            .stream
+        self.stream_controlled(
+            model, preamble, prompt, history, blobs, tools, workers, settings,
+        )
+        .await
+        .stream
     }
 
     /// Stream a chat turn and hand back the run's control handle alongside it.
@@ -919,7 +921,7 @@ async fn worker_via(
     let user_msg = riglite::message::Message::user(req.task.clone());
     let activity_tx = req.activity_tx.clone();
     let usage = std::sync::Arc::clone(&req.usage);
-        let file_hook = FileChangeHook::new().with_early_finish(
+    let file_hook = FileChangeHook::new().with_early_finish(
         std::collections::HashSet::new(),
         Some(req.name.clone()),
         Some(req.spawn),
@@ -1860,9 +1862,7 @@ mod tests {
                 .add_hook(LedgerHook::new(control.clone()))
                 .build();
             control.cancel();
-            let stream = agent
-                .prompt(riglite::message::Message::user("go"))
-                .stream();
+            let stream = agent.prompt(riglite::message::Message::user("go")).stream();
             let mut mapped =
                 map_agent_stream(stream, Vec::new(), HashSet::new(), FileChangeHook::new());
 
@@ -2118,4 +2118,3 @@ mod tests {
         }
     }
 }
-

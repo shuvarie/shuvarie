@@ -5357,7 +5357,11 @@ async fn persist(
 /// heuristic both this crate and rig count with. `0` disables the cap, which
 /// rig's budget spells as "no result is stubbed for size".
 fn tool_result_tokens(chars: usize) -> u64 {
-    if chars == 0 { u64::MAX } else { (chars / 4) as u64 }
+    if chars == 0 {
+        u64::MAX
+    } else {
+        (chars / 4) as u64
+    }
 }
 
 /// Build a context budget for the active model from the catalog's known
@@ -5382,4 +5386,3 @@ fn context_budget(
             .per_result(tool_result_tokens(config.context.tool_output_max_chars)),
     )
 }
-

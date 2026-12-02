@@ -587,4 +587,3 @@ mod tests {
         assert!(error.contains("office-converter"), "{error}");
     }
 }
-

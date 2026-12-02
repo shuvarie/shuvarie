@@ -108,4 +108,3 @@ pub fn keep_indent(mut line: Line<'static>) -> Line<'static> {
     line.spans = spans;
     line
 }
-

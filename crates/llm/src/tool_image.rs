@@ -31,4 +31,3 @@ pub fn tool_content_with_image(
         }),
     ])
 }
-

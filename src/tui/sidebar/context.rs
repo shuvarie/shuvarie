@@ -289,4 +289,3 @@ fn phase_color(phase: PeakPhase) -> Color {
         PeakPhase::OffPeak => theme::success(),
     }
 }
-

@@ -1035,4 +1035,3 @@ mod tests {
         assert_eq!(last, "▶ Confirm", "rows: {rows:?}");
     }
 }
-

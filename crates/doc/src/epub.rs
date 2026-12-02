@@ -165,4 +165,3 @@ mod tests {
         assert_eq!(resolve_href("OEBPS/", "/root.xhtml"), "root.xhtml");
     }
 }
-

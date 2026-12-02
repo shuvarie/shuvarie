@@ -597,4 +597,3 @@ mod tests {
         assert_eq!(editor.value(Row::Enabled), "on");
     }
 }
-

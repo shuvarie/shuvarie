@@ -1222,4 +1222,3 @@ mod tests {
         assert!(tools.allows("write_file"));
     }
 }
-

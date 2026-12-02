@@ -176,4 +176,3 @@ pub fn query_background_color() -> Osc<'static> {
         vec![ColorOrQuery::Query],
     )
 }
-

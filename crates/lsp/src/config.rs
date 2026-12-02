@@ -105,4 +105,3 @@ mod tests {
         assert!(resolved.contains_key("rust"));
     }
 }
-

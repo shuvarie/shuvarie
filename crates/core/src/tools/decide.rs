@@ -502,4 +502,3 @@ mod tests {
         assert!(error.contains("`choice`"), "{error}");
     }
 }
-

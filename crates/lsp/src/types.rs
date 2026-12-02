@@ -103,4 +103,3 @@ pub struct DiagnosticUpdate {
 }
 
 pub type DiagnosticMap = BTreeMap<String, Vec<DiagnosticInfo>>;
-

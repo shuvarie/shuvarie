@@ -30,4 +30,3 @@ impl MatchDocumentExt for str {
         )
     }
 }
-

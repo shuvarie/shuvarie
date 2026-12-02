@@ -275,4 +275,3 @@ fn attach_text(stack: &mut [Elem], text: String) {
         parent.children.push(Node::Text(text));
     }
 }
-

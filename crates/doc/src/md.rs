@@ -221,4 +221,3 @@ pub(crate) fn style_pieces(pieces: Vec<Piece>) -> String {
     }
     out
 }
-

@@ -508,4 +508,3 @@ mod tests {
         assert!(info.path.as_os_str().is_empty());
     }
 }
-

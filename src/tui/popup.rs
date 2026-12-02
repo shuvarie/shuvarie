@@ -175,4 +175,3 @@ mod tests {
         assert_eq!(buf[(4, 2)].style().add_modifier, Modifier::BOLD);
     }
 }
-

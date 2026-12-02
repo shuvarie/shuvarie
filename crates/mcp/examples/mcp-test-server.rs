@@ -88,4 +88,3 @@ async fn main() {
     // quit reason is irrelevant here.
     let _ = service.waiting().await;
 }
-

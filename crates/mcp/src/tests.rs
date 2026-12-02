@@ -207,4 +207,3 @@ async fn tool_map_uses_composite_names() {
     assert!(map.contains_key("mcp__test__fail"));
     drop(server);
 }
-

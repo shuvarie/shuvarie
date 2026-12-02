@@ -526,4 +526,3 @@ mod tests {
         assert_eq!(edit_distance("same", "same"), 0);
     }
 }
-

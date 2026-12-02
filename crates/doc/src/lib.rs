@@ -328,4 +328,3 @@ fn normalize(markdown: String) -> String {
     }
     out
 }
-

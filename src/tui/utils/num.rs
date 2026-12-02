@@ -103,4 +103,3 @@ mod tests {
         assert_eq!(fmt_cost(12.5), "$12.50");
     }
 }
-

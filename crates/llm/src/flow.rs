@@ -447,4 +447,3 @@ mod tests {
         assert_eq!(control.phase(), FlowPhase::Settled);
     }
 }
-

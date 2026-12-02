@@ -13,4 +13,3 @@ pub enum LlmError {
     #[error("embedding error: {0}")]
     Embedding(String),
 }
-

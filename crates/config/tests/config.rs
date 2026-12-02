@@ -1186,4 +1186,3 @@ fn shell_check_errors_are_reported() {
         assert!(err.to_string().contains(expected), "{kdl}: {err}");
     }
 }
-

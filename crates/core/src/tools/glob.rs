@@ -260,4 +260,3 @@ mod tests {
         drop(dir);
     }
 }
-

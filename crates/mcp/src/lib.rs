@@ -36,4 +36,3 @@ pub use manager::{DEFAULT_CALL_TIMEOUT, McpManager, SharedMcpManager};
 pub use types::{
     McpStatus, McpStatusState, McpToolInfo, McpToolMap, McpToolOutput, composite_tool_name,
 };
-

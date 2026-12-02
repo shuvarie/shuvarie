@@ -224,4 +224,3 @@ fn edge(left: char, mid: char, right: char, widths: &[usize]) -> Line<'static> {
 fn cell_width(cell: &[Span<'static>]) -> usize {
     cell.iter().map(|s| s.content.width()).sum()
 }
-
