@@ -50,17 +50,21 @@ pub struct WorkerAgent {
     context_budget: Option<riglite::context::Budget>,
 }
 
-/// One turn's run settings: rig's request spec plus the two context values a
-/// turn carries.
+/// One turn's run settings: rig's request spec plus the run policies a turn
+/// carries outside it.
 ///
 /// The spec holds every request setting and run policy rig applies, so a caller
 /// builds it once instead of threading a parameter per field through the
-/// provider path.
+/// provider path. Tool concurrency is the exception: rig keeps it on the run
+/// rather than in its serializable spec, so it travels here.
 #[derive(Debug, Clone)]
 pub struct TurnSettings {
     pub spec: riglite::agent::run::RunSpec,
     pub context_budget: Option<riglite::context::Budget>,
     pub seed_usage: Option<crate::TokenUsage>,
+    /// How many tool calls of one assistant batch may run at once: the scene's
+    /// `tool_concurrency`. Rig runs a batch sequentially when this is `1`.
+    pub tool_concurrency: usize,
 }
 
 pub struct WorkerRequest {
@@ -144,7 +148,7 @@ impl Clone for WorkerAgent {
             activity_rx: None,
             usage: Arc::clone(&self.usage),
             max_turns: self.max_turns,
-            context_budget: self.context_budget.clone(),
+            context_budget: self.context_budget,
         }
     }
 }
@@ -210,7 +214,7 @@ impl Tool for WorkerAgent {
             activity_tx: self.activity_tx.clone(),
             usage: Arc::clone(&self.usage),
             max_turns: self.max_turns,
-            context_budget: self.context_budget.clone(),
+            context_budget: self.context_budget,
         };
         self.client
             .run_worker(&request)

@@ -202,9 +202,8 @@ fn next_turn_retry(attempts_so_far: usize, max_retries: usize) -> Option<(usize,
 
 /// Whether a stream item is the attempt getting somewhere: text or reasoning it
 /// streamed, a tool call or its result, a live shell chunk, a request that
-/// completed. `Overflow`/`Error` are the attempt ending instead, and the
-/// provider bridge maps the rig items it does not handle to empty deltas, so an
-/// empty one reports nothing that happened.
+/// completed. `Overflow`/`Error` are the attempt ending instead, and an empty
+/// text or reasoning item reports nothing that happened.
 fn shows_progress(item: &shuvarie_llm::StreamItem) -> bool {
     match item {
         shuvarie_llm::StreamItem::Delta { text } | shuvarie_llm::StreamItem::Reasoning { text } => {
@@ -3376,7 +3375,7 @@ impl CoreCtx {
             self.worker_turns,
             self.max_output_chars,
             self.max_output_bytes,
-            budget.clone(),
+            budget,
             crate::tools::ShellOutputTx::new(shell_tx),
             self.shell.clone(),
             self.access.clone(),
@@ -3400,8 +3399,8 @@ impl CoreCtx {
             ..prompt
         };
         // This turn's request settings and run policy: rig's spec carries the
-        // turn budget and tool concurrency, so neither is threaded through the
-        // provider path as its own parameter.
+        // turn budget, and the run's tool concurrency (which rig keeps on the
+        // run, not in the spec) rides beside it.
         let turn_spec = shuvarie_llm::TurnSpec {
             max_turns: Some(self.manager_turns),
             ..shuvarie_llm::TurnSpec::new()
@@ -3419,6 +3418,7 @@ impl CoreCtx {
                     spec: turn_spec,
                     context_budget: budget,
                     seed_usage,
+                    tool_concurrency,
                 },
             )
             .await;

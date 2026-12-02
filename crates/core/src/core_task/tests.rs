@@ -207,9 +207,9 @@ fn next_connection_retry_caps_at_max() {
     assert_eq!(next_turn_retry(1, 1), None);
 }
 
-/// Only content counts as an attempt getting going: the bridge maps the rig
-/// items it does not handle to empty deltas, so an attempt whose sole item is one
-/// of those never got anywhere and its failure continues the chain.
+/// Only content counts as an attempt getting going: an empty text or reasoning
+/// item reports nothing that happened, so an attempt whose sole item is one of
+/// those never got anywhere and its failure continues the chain.
 #[test]
 fn progress_is_content_not_bookkeeping() {
     assert!(!shows_progress(&StreamItem::Delta {

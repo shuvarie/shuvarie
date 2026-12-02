@@ -127,7 +127,7 @@ pub fn build_workers(
                 worker_tools,
                 Arc::clone(&usage),
                 worker_max_turns,
-                context_budget.clone(),
+                context_budget,
             ));
         }
         // Extra workers: `subagents` entries keyed by anything but a built-in
@@ -179,7 +179,7 @@ pub fn build_workers(
                     worker_tools,
                     Arc::clone(&usage),
                     worker_max_turns,
-                    context_budget.clone(),
+                    context_budget,
                 ));
             }
         }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use riglite::agent::hook::{HookContext, OutcomeEvent};
-use riglite::agent::{AgentHook, OutcomeAction};
+use riglite::agent::{AgentHook, OutcomeAction, StepEventKind};
 use riglite::message::CallId;
 use tokio::sync::mpsc::Sender;
 
@@ -205,6 +205,12 @@ fn early_stream_item(
 }
 
 impl AgentHook for FileChangeHook {
+    /// Tool results only: this hook captures metadata at the tool boundary and
+    /// has nothing to say about model-turn events.
+    fn observes(&self, kind: StepEventKind) -> bool {
+        kind == StepEventKind::ToolDispatch
+    }
+
     fn on_outcome(
         &self,
         _ctx: &HookContext,

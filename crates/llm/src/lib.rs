@@ -18,7 +18,7 @@ pub use agent::{TurnSettings, WorkerAgent};
 pub use agent::WorkerRequest;
 pub use attachment::{Attachment, AttachmentKind, Blobs, format_size};
 pub use auth::{DeviceCodeHandler, DeviceCodePrompt};
-pub use context_policy::{CompactionHook, OVERFLOW_REASON, TOOL_OUTPUT_CAP, estimate_text_tokens};
+pub use context_policy::{CompactionHook, OVERFLOW_REASON, estimate_text_tokens};
 
 /// rig's request budget, re-exported so callers of this crate need not name rig.
 pub use riglite::context::Budget as ContextBudget;

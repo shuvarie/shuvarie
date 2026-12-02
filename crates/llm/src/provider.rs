@@ -763,6 +763,7 @@ impl ProviderClient {
             spec,
             context_budget,
             seed_usage,
+            tool_concurrency,
         } = settings;
         let control = FlowControl::new();
         let list = match self.resolved_list().await {
@@ -786,10 +787,9 @@ impl ProviderClient {
                 control,
             };
         };
-        let prompt_msg = crate::message::to_rig_message(prompt.clone(), blobs);
+        let prompt_msg = crate::message::to_rig_message(prompt, blobs);
         let rig_history: Vec<riglite::message::Message> = history
             .iter()
-            .cloned()
             .map(|msg| crate::message::to_rig_message(msg, blobs))
             .collect();
         let mut dynamic = tools;
@@ -819,6 +819,7 @@ impl ProviderClient {
             receivers,
             worker_names,
             spec.clone(),
+            tool_concurrency,
             control.clone(),
         )
         .await;
@@ -928,7 +929,7 @@ async fn worker_via(
         model,
         Some(&req.preamble),
         req.tools.clone(),
-        req.context_budget.clone(),
+        req.context_budget,
         None,
         file_hook.clone(),
         None,
@@ -960,6 +961,7 @@ async fn stream_via(
     receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>>,
     worker_names: std::collections::HashSet<String>,
     spec: riglite::agent::run::RunSpec,
+    tool_concurrency: usize,
     control: FlowControl,
 ) -> StreamStream {
     let agent = agent_with_tools(
@@ -978,7 +980,11 @@ async fn stream_via(
     // before any of them runs, so the calls past the limit start only as earlier
     // ones settle: the core tells the two apart (its `ToolGate`) to show the
     // queued blocks as waiting rather than spinning them all.
-    let runner = agent.prompt(user_msg).history(rig_history).spec(spec);
+    let runner = agent
+        .prompt(user_msg)
+        .history(rig_history)
+        .spec(spec)
+        .tool_concurrency(tool_concurrency);
     // The preamble is this crate's own text and outranks whatever the spec
     // carried, so it is applied after it.
     let runner = match preamble {
@@ -1023,10 +1029,12 @@ fn agent_with_tools(
             };
             // The per-result cap is this crate's own: rig stubs an old result
             // past the tail, and a fresh oversized one lands whole.
+            let cap = result_cap(&budget);
             let policy = match seed_usage {
-                Some(seed) => crate::CompactionHook::new(budget.allowed(), crate::TOOL_OUTPUT_CAP)
-                    .seeded(seed, budget.window()),
-                None => crate::CompactionHook::new(budget.allowed(), crate::TOOL_OUTPUT_CAP),
+                Some(seed) => {
+                    crate::CompactionHook::new(budget.allowed(), cap).seeded(seed, budget.window())
+                }
+                None => crate::CompactionHook::new(budget.allowed(), cap),
             };
             builder.add_hook(seeded).add_hook(policy)
         }
@@ -1038,6 +1046,18 @@ fn agent_with_tools(
         None => builder,
     };
     builder.build()
+}
+
+/// The most characters of one tool result a budget allows: the same limit rig
+/// trims old results to, counted in tokens at the chars/4 heuristic this crate
+/// and rig both use, so one `[context] tool_output_max_chars` drives both.
+/// Rig spells "no per-result limit" as `u64::MAX`; this crate spells it as a
+/// `0` cap.
+fn result_cap(budget: &riglite::context::Budget) -> usize {
+    match budget.per_result_tokens() {
+        u64::MAX => 0,
+        tokens => usize::try_from(tokens.saturating_mul(4)).unwrap_or(usize::MAX),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1154,17 +1174,11 @@ fn map_agent_stream(
         std::collections::HashMap::new();
     let mut pending_workers: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let main = stream.map(move |item| match item {
-        Ok(riglite::agent::RunEvent::Text { text, .. }) => StreamItem::Delta {
+        Ok(riglite::agent::RunEvent::Text { text, .. }) => Some(StreamItem::Delta {
             text: turn_text.push(text),
-        },
-        Ok(riglite::agent::RunEvent::Reasoning { text, .. }) => {
-            if text.is_empty() {
-                StreamItem::Delta {
-                    text: String::new(),
-                }
-            } else {
-                StreamItem::Reasoning { text }
-            }
+        }),
+        Ok(riglite::agent::RunEvent::Reasoning { text, .. }) if !text.is_empty() => {
+            Some(StreamItem::Reasoning { text })
         }
         Ok(riglite::agent::RunEvent::ToolCall { tool_call }) => {
             tool_called = true;
@@ -1173,28 +1187,26 @@ fn map_agent_stream(
             let call_id = tool_call.id.clone();
             if worker_names.contains(&name) {
                 pending_workers.push_back(name.clone());
-                StreamItem::WorkerStart {
+                Some(StreamItem::WorkerStart {
                     name,
                     args: tool_call.function.arguments_value(),
                     call_id: call_id.to_string(),
-                }
+                })
             } else {
                 tool_names.insert(call_id.clone(), name.clone());
-                StreamItem::ToolStart {
+                Some(StreamItem::ToolStart {
                     name,
                     args: tool_call.function.arguments_value(),
                     worker: None,
                     spawn: None,
                     call_id: call_id.to_string(),
-                }
+                })
             }
         }
         Ok(riglite::agent::RunEvent::ToolResult { tool_result })
             if file_hook.surfaced_early(&tool_result.call) =>
         {
-            StreamItem::Delta {
-                text: String::new(),
-            }
+            None
         }
         Ok(riglite::agent::RunEvent::ToolResult { tool_result }) => {
             let call_id = tool_result.call.clone();
@@ -1215,7 +1227,7 @@ fn map_agent_stream(
             }
             let name = tool_names.remove(&call_id);
             match name {
-                Some(name) => StreamItem::ToolResult {
+                Some(name) => Some(StreamItem::ToolResult {
                     name,
                     output,
                     ok,
@@ -1224,14 +1236,14 @@ fn map_agent_stream(
                     file_change: captured.file_change,
                     streams: captured.shell,
                     call_id: call_id.to_string(),
-                },
-                None => StreamItem::WorkerResult {
+                }),
+                None => Some(StreamItem::WorkerResult {
                     name: pending_workers.pop_front().unwrap_or_default(),
                     output,
                     ok,
                     spawn: captured.spawn,
                     call_id: call_id.to_string(),
-                },
+                }),
             }
         }
         Ok(riglite::agent::RunEvent::Done(resp)) => {
@@ -1240,20 +1252,21 @@ fn map_agent_stream(
             } else {
                 turn_text.take()
             };
-            StreamItem::Done {
+            Some(StreamItem::Done {
                 text,
                 usage: resp.usage,
-            }
+            })
         }
-        Ok(riglite::agent::RunEvent::Usage(call)) => {
-            StreamItem::Usage {
-                usage: call.usage,
-                worker: None,
-            }
-        }
-        Ok(_) => StreamItem::Delta {
-            text: String::new(),
-        },
+        Ok(riglite::agent::RunEvent::Usage(call)) => Some(StreamItem::Usage {
+            usage: call.usage,
+            worker: None,
+        }),
+        // Argument fragments, part boundaries, retried turns and provider
+        // payloads the bridge does not model have no consumer here, and a
+        // result the early-finish hook already surfaced is delivered on its
+        // own channel. Dropping them costs the core's loop nothing, where an
+        // empty delta would be polled, matched and ignored.
+        Ok(_) => None,
         Err(e) => {
             // A stopped run is a normal end, not a retryable provider failure:
             // report it as its own item so the core persists the partial turn
@@ -1267,12 +1280,12 @@ fn map_agent_stream(
                 riglite::agent::completion::PromptError::Cancelled {
                     kind: riglite::error::ErrorKind::ContextOverflow,
                     ..
-                } => StreamItem::Overflow,
+                } => Some(StreamItem::Overflow),
                 riglite::agent::completion::PromptError::Cancelled { reason, .. }
                 | riglite::agent::completion::PromptError::Interrupted { reason, .. } => {
-                    StreamItem::Cancelled {
+                    Some(StreamItem::Cancelled {
                         reason: reason.clone(),
-                    }
+                    })
                 }
                 _ => {
                     let message = e.to_string();
@@ -1280,7 +1293,7 @@ fn map_agent_stream(
                         // The provider itself rejected the request as too long:
                         // a genuine overflow that slipped past the trigger, so
                         // it compacts too.
-                        StreamItem::Overflow
+                        Some(StreamItem::Overflow)
                     } else {
                         // Every error from the turn retries: connection
                         // failures keep their specific label, everything else
@@ -1288,12 +1301,15 @@ fn map_agent_stream(
                         let reason = crate::retry::classify_connection_error(&e)
                             .map(|failure| failure.reason)
                             .unwrap_or_else(|| "Turn error".to_string());
-                        StreamItem::Error { message, reason }
+                        Some(StreamItem::Error { message, reason })
                     }
                 }
             }
         }
     });
+    // `futures`' `filter_map` takes a future per item; `ready` makes the
+    // drop of unhandled items synchronous and allocation-free.
+    let main = main.filter_map(std::future::ready);
     Box::pin(merge_streams(main, receivers))
 }
 
@@ -1379,6 +1395,42 @@ mod tests {
         turn.tool_called();
         turn.push("c".into());
         assert_eq!(turn.take(), "a\n\nb\n\nc");
+    }
+
+    #[test]
+    fn result_cap_follows_the_budget_per_result_limit() {
+        // `[context] tool_output_max_chars` reaches rig as a token count at
+        // the chars/4 heuristic; the fresh-result cap reads the same limit
+        // back in characters.
+        let budget = riglite::context::Budget::new(200_000).per_result(4_000);
+        assert_eq!(result_cap(&budget), 16_000);
+        let uncapped = riglite::context::Budget::new(200_000).per_result(u64::MAX);
+        assert_eq!(result_cap(&uncapped), 0, "rig's no-limit spelling");
+    }
+
+    /// The run reports argument fragments and part boundaries the bridge has no
+    /// consumer for: they are dropped from the stream the core polls, not
+    /// forwarded as empty deltas.
+    #[tokio::test]
+    async fn unmapped_run_events_are_dropped() {
+        let stream: riglite::agent::StreamingResult = Box::pin(futures_util::stream::iter([
+            Ok(riglite::agent::RunEvent::ToolCallDelta {
+                part: riglite::streaming::Part::new(0),
+                json: "{\"path\"".into(),
+            }),
+            Ok(riglite::agent::RunEvent::PartStarted {
+                part: riglite::streaming::Part::new(0),
+                kind: riglite::streaming::PartKind::ToolCall,
+                name: None,
+            }),
+        ]));
+        let mut mapped = map_agent_stream(
+            stream,
+            Vec::new(),
+            std::collections::HashSet::new(),
+            FileChangeHook::new(),
+        );
+        assert!(mapped.next().await.is_none());
     }
 
     #[tokio::test]

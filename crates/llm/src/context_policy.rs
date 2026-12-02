@@ -19,18 +19,16 @@ use std::sync::Arc;
 
 use riglite::agent::hook::{CompletionCallEvent, OutcomeEvent};
 use riglite::agent::{
-    AgentHook, CompletionCallAction, HookContext, ModelTurnAction, ModelTurnFinished, OutcomeAction,
+    AgentHook, CompletionCallAction, HookContext, ModelTurnAction, ModelTurnFinished,
+    OutcomeAction, StepEventKind,
 };
 use riglite::completion::Usage;
 use riglite::error::ErrorKind;
+use riglite::tool::ToolOutput;
 
 /// The stop reason for the measured overflow path, kept beside the typed kind
 /// so a human reading a log has a sentence.
 pub const OVERFLOW_REASON: &str = "context overflow";
-
-/// The most characters of one tool result the model sees, unless a host asks
-/// for another cap.
-pub const TOOL_OUTPUT_CAP: usize = 16_000;
 
 const CHARS_PER_TOKEN: usize = 4;
 
@@ -87,6 +85,18 @@ impl CompactionHook {
 }
 
 impl AgentHook for CompactionHook {
+    /// Only the boundaries this hook acts on. A streamed fragment would
+    /// otherwise pay for a boxed hook dispatch per delta to find out it is
+    /// not a boundary.
+    fn observes(&self, kind: StepEventKind) -> bool {
+        matches!(
+            kind,
+            StepEventKind::CompletionCall
+                | StepEventKind::ModelTurnFinished
+                | StepEventKind::ToolDispatch
+        )
+    }
+
     async fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,
@@ -113,11 +123,27 @@ impl AgentHook for CompactionHook {
         let Some(result) = event.tool_result() else {
             return OutcomeAction::Proceed;
         };
-        match truncate(&result.output().render(), self.cap) {
+        match cap_output(result.output(), self.cap) {
             Some(text) => OutcomeAction::rewrite_tool_result(&event, text),
             None => OutcomeAction::Proceed,
         }
     }
+}
+
+/// `output` cut to `cap` characters with a note naming what was left out, or
+/// `None` when the cap is off or the output fits.
+///
+/// A single text block — what nearly every tool reports — is measured where it
+/// already lives, so an output under the cap is never rendered into a copy
+/// only to be found short.
+fn cap_output(output: &ToolOutput, cap: usize) -> Option<String> {
+    if cap == 0 {
+        return None;
+    }
+    if let Some(text) = output.as_text() {
+        return truncate(text, cap);
+    }
+    truncate(&output.render(), cap)
 }
 
 /// `text` cut to `cap` characters with a note naming what was left out, or
