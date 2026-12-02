@@ -114,7 +114,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/frameplay", "vendor/selune"]
+exclude = ["vendor/frameplay", "vendor/selune", "vendor/riglite"]
 
 [workspace.package]
 version = "0.6.7"
