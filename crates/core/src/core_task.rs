@@ -202,9 +202,8 @@ fn next_turn_retry(attempts_so_far: usize, max_retries: usize) -> Option<(usize,
 
 /// Whether a stream item is the attempt getting somewhere: text or reasoning it
 /// streamed, a tool call or its result, a live shell chunk, a request that
-/// completed. `Overflow`/`Error` are the attempt ending instead, and the
-/// provider bridge maps the rig items it does not handle to empty deltas, so an
-/// empty one reports nothing that happened.
+/// completed. `Overflow`/`Error` are the attempt ending instead, and an empty
+/// text or reasoning item reports nothing that happened.
 fn shows_progress(item: &shuvarie_llm::StreamItem) -> bool {
     match item {
         shuvarie_llm::StreamItem::Delta { text } | shuvarie_llm::StreamItem::Reasoning { text } => {
@@ -3359,7 +3358,7 @@ impl CoreCtx {
         let blobs =
             crate::attachments::collect_blobs(&mut self.store, &prior, &prompt_attachments).await;
         let budget = context_budget(&self.config, catalog_provider.as_ref(), &model)
-            .map(|b| b.with_preamble_tokens(shuvarie_llm::estimate_text_tokens(&preamble)));
+            .map(|b| b.preamble(shuvarie_llm::estimate_text_tokens(&preamble)));
         // Point `worker` shell checks at this turn's model and scene: unlike a
         // decision check, whose connection the config fixes once, a worker check
         // runs on the completion path and names a worker the active scene
@@ -3376,7 +3375,7 @@ impl CoreCtx {
             self.worker_turns,
             self.max_output_chars,
             self.max_output_bytes,
-            budget.clone(),
+            budget,
             crate::tools::ShellOutputTx::new(shell_tx),
             self.shell.clone(),
             self.access.clone(),
@@ -3399,6 +3398,13 @@ impl CoreCtx {
             attachments: prompt_attachments,
             ..prompt
         };
+        // This turn's request settings and run policy: rig's spec carries the
+        // turn budget, and the run's tool concurrency (which rig keeps on the
+        // run, not in the spec) rides beside it.
+        let turn_spec = shuvarie_llm::TurnSpec {
+            max_turns: Some(self.manager_turns),
+            ..shuvarie_llm::TurnSpec::new()
+        };
         let controlled = client
             .stream_controlled(
                 &model,
@@ -3408,10 +3414,12 @@ impl CoreCtx {
                 &blobs,
                 tools,
                 &mut worker_set.workers,
-                self.manager_turns,
-                tool_concurrency,
-                budget,
-                seed_usage,
+                shuvarie_llm::TurnSettings {
+                    spec: turn_spec,
+                    context_budget: budget,
+                    seed_usage,
+                    tool_concurrency,
+                },
             )
             .await;
         // The run loop cancels cooperatively through this handle: the run
@@ -5345,7 +5353,18 @@ async fn persist(
     }
 }
 
-/// Build a [`ContextBudget`] for the active model from the catalog's known
+/// The configured per-result character cap in tokens, by the chars/4
+/// heuristic both this crate and rig count with. `0` disables the cap, which
+/// rig's budget spells as "no result is stubbed for size".
+fn tool_result_tokens(chars: usize) -> u64 {
+    if chars == 0 {
+        u64::MAX
+    } else {
+        (chars / 4) as u64
+    }
+}
+
+/// Build a context budget for the active model from the catalog's known
 /// context length (or the config's fallback) and the `[context]` settings.
 /// Returns `None` when context management is disabled.
 fn context_budget(
@@ -5361,8 +5380,9 @@ fn context_budget(
         .map(|n| n.max(0) as u64)
         .unwrap_or(config.context.fallback_context_length);
     Some(
-        shuvarie_llm::ContextBudget::new(context_length, config.context.reserved)
-            .with_keep_recent_tokens(config.context.keep_recent_tokens)
-            .with_tool_output_max_chars(config.context.tool_output_max_chars),
+        shuvarie_llm::ContextBudget::new(context_length)
+            .reserved(config.context.reserved)
+            .tail(config.context.keep_recent_tokens)
+            .per_result(tool_result_tokens(config.context.tool_output_max_chars)),
     )
 }

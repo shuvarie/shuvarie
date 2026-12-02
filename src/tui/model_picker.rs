@@ -661,6 +661,7 @@ mod tests {
             created_at: None,
             owned_by: None,
             max_output_tokens: None,
+            supports_tool_calls: None,
         }
     }
 

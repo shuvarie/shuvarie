@@ -227,37 +227,43 @@ impl Decision {
     }
 
     /// The protocol's representation of this decision.
-    pub(crate) fn question(&self) -> rig_typesafeai::types::Question {
+    pub(crate) fn question(&self) -> riglite::providers::typesafeai::types::Question {
         let instructions = Value::String(self.instructions.clone());
         match &self.kind {
-            DecisionKind::Noul { criteria } => rig_typesafeai::types::Question::Noul {
-                instructions,
-                criteria: criteria.as_ref().map(|criteria| {
-                    BTreeMap::from([
-                        ("false".to_string(), Value::String(criteria.no.clone())),
-                        ("true".to_string(), Value::String(criteria.yes.clone())),
-                    ])
-                }),
-            },
-            DecisionKind::Choice { options } => rig_typesafeai::types::Question::Choice {
-                instructions,
-                criteria: options
-                    .iter()
-                    .map(|option| {
-                        (
-                            option.label.clone(),
-                            option.description.clone().map(Value::String),
-                        )
-                    })
-                    .collect(),
-            },
-            DecisionKind::Score { levels } => rig_typesafeai::types::Question::Score {
-                instructions,
-                criteria: levels
-                    .iter()
-                    .map(|level| Value::String(level.description.clone()))
-                    .collect(),
-            },
+            DecisionKind::Noul { criteria } => {
+                riglite::providers::typesafeai::types::Question::Noul {
+                    instructions,
+                    criteria: criteria.as_ref().map(|criteria| {
+                        BTreeMap::from([
+                            ("false".to_string(), Value::String(criteria.no.clone())),
+                            ("true".to_string(), Value::String(criteria.yes.clone())),
+                        ])
+                    }),
+                }
+            }
+            DecisionKind::Choice { options } => {
+                riglite::providers::typesafeai::types::Question::Choice {
+                    instructions,
+                    criteria: options
+                        .iter()
+                        .map(|option| {
+                            (
+                                option.label.clone(),
+                                option.description.clone().map(Value::String),
+                            )
+                        })
+                        .collect(),
+                }
+            }
+            DecisionKind::Score { levels } => {
+                riglite::providers::typesafeai::types::Question::Score {
+                    instructions,
+                    criteria: levels
+                        .iter()
+                        .map(|level| Value::String(level.description.clone()))
+                        .collect(),
+                }
+            }
         }
     }
 }

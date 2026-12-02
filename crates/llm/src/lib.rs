@@ -1,7 +1,7 @@
 pub mod agent;
 pub mod attachment;
 pub mod auth;
-mod context_hook;
+mod context_policy;
 mod error;
 pub mod file_change;
 pub mod flow;
@@ -14,13 +14,15 @@ pub mod tool;
 pub mod tool_image;
 pub mod usage;
 
-pub use agent::WorkerAgent;
 pub use agent::WorkerRequest;
+pub use agent::{TurnSettings, WorkerAgent};
 pub use attachment::{Attachment, AttachmentKind, Blobs, format_size};
 pub use auth::{DeviceCodeHandler, DeviceCodePrompt};
-pub use context_hook::{
-    ContextBudget, ContextHook, OVERFLOW_REASON, UsageTracker, estimate_text_tokens,
-};
+pub use context_policy::{CompactionHook, OVERFLOW_REASON, estimate_text_tokens};
+
+/// rig's request budget, re-exported so callers of this crate need not name rig.
+pub use riglite::context::Budget as ContextBudget;
+
 pub use error::{LlmError, Result};
 pub use file_change::{
     DiffLine, DiffLineKind, FileChange, PatchFileChange, PatchFileKind, ShellStreams,
@@ -32,6 +34,9 @@ pub use message::{ChatMsg, ChatToolCall, ChatToolResult, Role, to_rig_message};
 pub use model::Model;
 pub use provider::{ControlledStream, ProviderClient, ProviderKind};
 pub use retry::{ConnectionFailure, classify_connection_error};
+/// rig's run spec: every request setting and run policy one turn applies,
+/// re-exported for the same reason.
+pub use riglite::agent::run::RunSpec as TurnSpec;
 pub use stream::{StreamItem, StreamStream};
 pub use tool::*;
 pub use tool_image::DocumentSourceKind;

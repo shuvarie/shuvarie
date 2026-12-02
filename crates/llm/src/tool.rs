@@ -1,19 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use rig_agent::agent::hook::{HookContext, OutcomeEvent};
-use rig_agent::agent::{AgentHook, OutcomeAction};
-use rig_core::message::CallId;
+use riglite::agent::hook::{HookContext, OutcomeEvent};
+use riglite::agent::{AgentHook, OutcomeAction, StepEventKind};
+use riglite::message::CallId;
 use tokio::sync::mpsc::Sender;
 
 use crate::agent::SpawnTag;
 use crate::file_change::{FileChange, ShellStreams};
 use crate::stream::StreamItem;
 
-pub use rig_agent::tool::{DynamicTool, Tool, ToolContext, ToolSet};
-pub use rig_core::completion::ToolDefinition;
-pub use rig_core::message::ToolName;
-pub use rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
+pub use riglite::agent::tool::{DynamicTool, Tool, ToolContext, ToolSet};
+pub use riglite::completion::ToolDefinition;
+pub use riglite::message::ToolName;
+pub use riglite::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
 
 /// Build a rig [`ToolName`] from a roster, worker or MCP tool name. Names
 /// reaching this layer are non-empty by construction and rig's dynamic-tool
@@ -205,6 +205,12 @@ fn early_stream_item(
 }
 
 impl AgentHook for FileChangeHook {
+    /// Tool results only: this hook captures metadata at the tool boundary and
+    /// has nothing to say about model-turn events.
+    fn observes(&self, kind: StepEventKind) -> bool {
+        kind == StepEventKind::ToolDispatch
+    }
+
     fn on_outcome(
         &self,
         _ctx: &HookContext,

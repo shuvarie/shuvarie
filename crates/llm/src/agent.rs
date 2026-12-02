@@ -20,8 +20,12 @@ use crate::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 ///
 /// A [`ContextValue`] keyed by the type name, traveling as host-only result
 /// metadata on the [`ToolContext`], which the hooks read at tool-result time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, rig_core::ContextValue)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnTag(pub u64);
+
+impl riglite::tool::ContextValue for SpawnTag {
+    const KEY: &'static str = "SpawnTag";
+}
 
 /// The process-wide spawn id counter: every worker run mints one id, unique
 /// across the session — even across concurrent batches of clones of one
@@ -43,7 +47,24 @@ pub struct WorkerAgent {
     activity_rx: Option<mpsc::Receiver<StreamItem>>,
     usage: Arc<std::sync::Mutex<TokenUsage>>,
     max_turns: usize,
-    context_budget: Option<crate::context_hook::ContextBudget>,
+    context_budget: Option<riglite::context::Budget>,
+}
+
+/// One turn's run settings: rig's request spec plus the run policies a turn
+/// carries outside it.
+///
+/// The spec holds every request setting and run policy rig applies, so a caller
+/// builds it once instead of threading a parameter per field through the
+/// provider path. Tool concurrency is the exception: rig keeps it on the run
+/// rather than in its serializable spec, so it travels here.
+#[derive(Debug, Clone)]
+pub struct TurnSettings {
+    pub spec: riglite::agent::run::RunSpec,
+    pub context_budget: Option<riglite::context::Budget>,
+    pub seed_usage: Option<crate::TokenUsage>,
+    /// How many tool calls of one assistant batch may run at once: the scene's
+    /// `tool_concurrency`. Rig runs a batch sequentially when this is `1`.
+    pub tool_concurrency: usize,
 }
 
 pub struct WorkerRequest {
@@ -60,7 +81,7 @@ pub struct WorkerRequest {
     pub activity_tx: mpsc::Sender<StreamItem>,
     pub usage: Arc<std::sync::Mutex<TokenUsage>>,
     pub max_turns: usize,
-    pub context_budget: Option<crate::context_hook::ContextBudget>,
+    pub context_budget: Option<riglite::context::Budget>,
 }
 
 impl WorkerAgent {
@@ -74,7 +95,7 @@ impl WorkerAgent {
         tools: Vec<crate::DynamicTool>,
         usage: Arc<std::sync::Mutex<TokenUsage>>,
         max_turns: usize,
-        context_budget: Option<crate::context_hook::ContextBudget>,
+        context_budget: Option<riglite::context::Budget>,
     ) -> Self {
         let (activity_tx, activity_rx) = mpsc::channel(64);
         Self {
@@ -127,7 +148,7 @@ impl Clone for WorkerAgent {
             activity_rx: None,
             usage: Arc::clone(&self.usage),
             max_turns: self.max_turns,
-            context_budget: self.context_budget.clone(),
+            context_budget: self.context_budget,
         }
     }
 }
@@ -193,7 +214,7 @@ impl Tool for WorkerAgent {
             activity_tx: self.activity_tx.clone(),
             usage: Arc::clone(&self.usage),
             max_turns: self.max_turns,
-            context_budget: self.context_budget.clone(),
+            context_budget: self.context_budget,
         };
         self.client
             .run_worker(&request)

@@ -114,7 +114,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/frameplay", "vendor/selune"]
+exclude = ["vendor/frameplay", "vendor/selune", "vendor/riglite"]
 
 [workspace.package]
 version = "0.6.7"
@@ -151,21 +151,10 @@ kdl = "6.7"
 regex = "1"
 reqwest = "0.13"
 rhai = { version = "1.27", features = ["serde"] }
-# Do NOT include `rig`. It has too many implicit dependencies: the facade
-# declares every vector-store and embedding integration as an optional
-# dependency, and Cargo.lock records the whole resolve graph whether or not a
-# feature is on. Measured on 0.46, the one line adds ~194 lock entries (lancedb
-# -> lance -> datafusion -> arrow, fastembed -> ort/tokenizers, plus helixdb,
-# milvus, vectorize and cassette) and 20 duplicate crate versions, while
-# compiling nothing extra. `rig::…` is only a re-export of the `rig-core` and
-# `rig-agent` we name directly.
-rig-agent = "0.46"
-rig-core = { version = "0.46", features = ["reqwest"] }
-# The bundled reqwest transport rig's clients send through by default (already
-# in the tree through rig-core's `reqwest` feature). Named directly only for
-# the OAuth paths, which resolve a credential through a transport before any
-# client exists. TLS stays rig-core's `rustls` feature.
-rig-reqwest = { version = "0.46", default-features = false }
+# The fork: one package, so one line. `reqwest` is the bundled transport the
+# OAuth paths resolve a credential through before any client exists, and
+# `rustls` is its TLS.
+riglite = { path = "vendor/riglite", features = ["typesafeai"] }
 rmcp = { version = "3.4", default-features = false }
 selune = "0.5"
 serde = { version = "1", features = ["derive"] }

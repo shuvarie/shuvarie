@@ -124,21 +124,21 @@ impl ChatMsg {
 /// assistant turn of its text plus one block per tool call, and a user message
 /// of the tool results answering the preceding turn's calls.
 pub fn to_rig_message(
-    msg: ChatMsg,
+    msg: &ChatMsg,
     blobs: &crate::attachment::Blobs,
-) -> rig_core::message::Message {
+) -> riglite::message::Message {
     match msg.role {
-        Role::System => rig_core::message::Message::System {
-            content: msg.content,
+        Role::System => riglite::message::Message::System {
+            content: msg.content.clone(),
         },
-        Role::User if msg.tool_results.is_empty() => rig_core::message::Message::User {
-            content: user_content_parts(&msg, blobs),
+        Role::User if msg.tool_results.is_empty() => riglite::message::Message::User {
+            content: user_content_parts(msg, blobs),
         },
-        Role::User => rig_core::message::Message::User {
-            content: tool_result_parts(&msg),
+        Role::User => riglite::message::Message::User {
+            content: tool_result_parts(msg),
         },
-        Role::Assistant => rig_core::message::Message::Assistant(
-            rig_core::message::AssistantMessage::new(assistant_parts(&msg)),
+        Role::Assistant => riglite::message::Message::Assistant(
+            riglite::message::AssistantMessage::new(assistant_parts(msg)),
         ),
     }
 }
@@ -146,8 +146,8 @@ pub fn to_rig_message(
 /// The blocks of one assistant message: its text, then one call per replayed
 /// tool call. A message with neither still sends a blank text block, so a row
 /// with no content keeps the shape it had before tool replay existed.
-fn assistant_parts(msg: &ChatMsg) -> Vec<rig_core::message::AssistantContent> {
-    use rig_core::message::AssistantContent;
+fn assistant_parts(msg: &ChatMsg) -> Vec<riglite::message::AssistantContent> {
+    use riglite::message::AssistantContent;
 
     let mut parts = Vec::with_capacity(1 + msg.tool_calls.len());
     if !msg.content.is_empty() {
@@ -169,8 +169,8 @@ fn assistant_parts(msg: &ChatMsg) -> Vec<rig_core::message::AssistantContent> {
 /// The parts of one user message carrying replayed tool results: the results
 /// first (Anthropic requires them directly after the calling turn), then any
 /// text the message holds.
-fn tool_result_parts(msg: &ChatMsg) -> Vec<rig_core::message::UserContent> {
-    use rig_core::message::{CallId, ToolResult, ToolResultContent, UserContent};
+fn tool_result_parts(msg: &ChatMsg) -> Vec<riglite::message::UserContent> {
+    use riglite::message::{CallId, ToolResult, ToolResultContent, UserContent};
 
     let mut parts = Vec::with_capacity(msg.tool_results.len() + 1);
     for result in &msg.tool_results {
@@ -187,12 +187,12 @@ fn tool_result_parts(msg: &ChatMsg) -> Vec<rig_core::message::UserContent> {
     parts
 }
 
-/// A recorded tool name as rig's [`ToolName`](rig_core::message::ToolName). A
+/// A recorded tool name as rig's [`ToolName`](riglite::message::ToolName). A
 /// blank or unusable name degrades to a placeholder: a replayed turn must
 /// never fail the request it rides in.
-fn tool_name(name: &str) -> rig_core::message::ToolName {
-    rig_core::message::ToolName::new(name)
-        .unwrap_or_else(|_| rig_core::message::ToolName::new("unknown").expect("non-empty"))
+fn tool_name(name: &str) -> riglite::message::ToolName {
+    riglite::message::ToolName::new(name)
+        .unwrap_or_else(|_| riglite::message::ToolName::new("unknown").expect("non-empty"))
 }
 
 /// A call's recorded JSON arguments as rig expects them. Malformed or missing
@@ -202,12 +202,12 @@ fn arguments_value(args_json: &str) -> serde_json::Value {
     serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null)
 }
 
-impl From<ChatMsg> for rig_core::message::Message {
+impl From<ChatMsg> for riglite::message::Message {
     /// Same conversion with no blob content available: every image and
     /// document attachment degrades to a content-unavailable text note, so
     /// callers without blob access never lose the attachment context.
     fn from(msg: ChatMsg) -> Self {
-        to_rig_message(msg, &crate::attachment::Blobs::new())
+        to_rig_message(&msg, &crate::attachment::Blobs::new())
     }
 }
 
@@ -216,23 +216,22 @@ impl From<ChatMsg> for rig_core::message::Message {
 fn user_content_parts(
     msg: &ChatMsg,
     blobs: &crate::attachment::Blobs,
-) -> Vec<rig_core::message::UserContent> {
+) -> Vec<riglite::message::UserContent> {
     use base64::Engine as _;
-    use rig_core::message::MimeType;
-    use rig_core::message::{Image, ImageDetail, UserContent};
+    use riglite::message::MimeType;
+    use riglite::message::{Image, ImageDetail, UserContent};
 
     let mut parts = Vec::with_capacity(1 + msg.attachments.len());
     if !msg.content.is_empty() || msg.attachments.is_empty() {
-        parts.push(rig_core::message::UserContent::text(msg.content.clone()));
+        parts.push(riglite::message::UserContent::text(msg.content.clone()));
     }
     for attachment in &msg.attachments {
         match attachment.kind {
             crate::attachment::AttachmentKind::Image => match blobs.get(&attachment.sha256) {
                 Some(bytes) => {
-                    match rig_core::message::ImageMediaType::from_mime_type(&attachment.media_type)
-                    {
+                    match riglite::message::ImageMediaType::from_mime_type(&attachment.media_type) {
                         Some(media_type) => parts.push(UserContent::Image(Image {
-                            data: rig_core::message::DocumentSourceKind::Base64(
+                            data: riglite::message::DocumentSourceKind::Base64(
                                 base64::engine::general_purpose::STANDARD.encode(bytes),
                             ),
                             media_type: Some(media_type),
@@ -253,8 +252,8 @@ fn user_content_parts(
                         .ok()
                         .filter(|text| !text.is_empty())
                 }) {
-                    Some(text) => parts.push(rig_core::message::UserContent::Text(
-                        rig_core::message::Text::new(format!(
+                    Some(text) => parts.push(riglite::message::UserContent::Text(
+                        riglite::message::Text::new(format!(
                             "<document name=\"{}\">\n{text}\n</document>",
                             attachment.name
                         )),
@@ -271,8 +270,8 @@ fn user_content_parts(
 fn unavailable_note(
     attachment: &crate::attachment::Attachment,
     reason: &str,
-) -> rig_core::message::UserContent {
-    rig_core::message::UserContent::text(format!(
+) -> riglite::message::UserContent {
+    riglite::message::UserContent::text(format!(
         "[{} {:?} — {}]",
         attachment.kind, attachment.name, reason
     ))
@@ -314,18 +313,17 @@ mod tests {
             sha256: "ab".into(),
         }];
         let blobs = crate::attachment::Blobs::from([("ab".to_string(), b"png bytes".to_vec())]);
-        let rig_msg = crate::message::to_rig_message(msg, &blobs);
+        let rig_msg = crate::message::to_rig_message(&msg, &blobs);
         match rig_msg {
-            rig_core::message::Message::User { content } => {
+            riglite::message::Message::User { content } => {
                 assert_eq!(content.len(), 2, "text + image");
                 assert_eq!(
                     content[0],
-                    rig_core::message::UserContent::text("what is this?")
+                    riglite::message::UserContent::text("what is this?")
                 );
                 match &content[1] {
-                    rig_core::message::UserContent::Image(image) => {
-                        let rig_core::message::DocumentSourceKind::Base64(data) = &image.data
-                        else {
+                    riglite::message::UserContent::Image(image) => {
+                        let riglite::message::DocumentSourceKind::Base64(data) = &image.data else {
                             panic!("base64 source");
                         };
                         assert_eq!(
@@ -333,14 +331,14 @@ mod tests {
                             base64::engine::general_purpose::STANDARD.encode(b"png bytes")
                         );
                         use base64::Engine as _;
-                        use rig_core::message::MimeType;
+                        use riglite::message::MimeType;
                         assert_eq!(
                             image.media_type.as_ref().map(|mt| mt.to_mime_type()),
                             Some("image/png")
                         );
                         assert!(matches!(
                             image.detail,
-                            Some(rig_core::message::ImageDetail::Auto)
+                            Some(riglite::message::ImageDetail::Auto)
                         ));
                     }
                     other => panic!("expected image part, got {other:?}"),
@@ -364,11 +362,11 @@ mod tests {
             ("cd".to_string(), b"# Report\nbody".to_vec()),
             ("zz".to_string(), b"ignored".to_vec()),
         ]);
-        match crate::message::to_rig_message(msg, &blobs) {
-            rig_core::message::Message::User { content } => {
+        match crate::message::to_rig_message(&msg, &blobs) {
+            riglite::message::Message::User { content } => {
                 assert_eq!(content.len(), 2, "text + document");
                 match &content[1] {
-                    rig_core::message::UserContent::Text(text) => {
+                    riglite::message::UserContent::Text(text) => {
                         assert_eq!(
                             text.text,
                             "<document name=\"spec.pdf\">\n# Report\nbody\n</document>"
@@ -401,18 +399,18 @@ mod tests {
             },
         ];
         let blobs = crate::attachment::Blobs::from([("zz".to_string(), b"bytes".to_vec())]);
-        match crate::message::to_rig_message(msg, &blobs) {
-            rig_core::message::Message::User { content } => {
+        match crate::message::to_rig_message(&msg, &blobs) {
+            riglite::message::Message::User { content } => {
                 assert_eq!(content.len(), 3, "text + two notes (no image parts)");
                 assert_eq!(
                     content[1],
-                    rig_core::message::UserContent::text(
+                    riglite::message::UserContent::text(
                         "[image \"shot.png\" \u{2014} content unavailable]"
                     )
                 );
                 assert_eq!(
                     content[2],
-                    rig_core::message::UserContent::text(
+                    riglite::message::UserContent::text(
                         "[image \"odd.png\" \u{2014} unrecognized media type]"
                     )
                 );
@@ -423,7 +421,7 @@ mod tests {
 
     #[test]
     fn replayed_tool_calls_and_results_render_as_rig_structures() {
-        use rig_core::message::{AssistantContent, UserContent};
+        use riglite::message::{AssistantContent, UserContent};
 
         let mut call = crate::message::ChatMsg::assistant_with(
             "reading it",
@@ -435,8 +433,8 @@ mod tests {
         );
         call.attachments = Vec::new();
         let blobs = crate::attachment::Blobs::new();
-        match crate::message::to_rig_message(call, &blobs) {
-            rig_core::message::Message::Assistant(turn) => {
+        match crate::message::to_rig_message(&call, &blobs) {
+            riglite::message::Message::Assistant(turn) => {
                 assert_eq!(turn.content.len(), 2, "text + call");
                 assert_eq!(turn.content[0], AssistantContent::text("reading it"));
                 match &turn.content[1] {
@@ -465,8 +463,8 @@ mod tests {
                 is_error: true,
             },
         ]);
-        match crate::message::to_rig_message(results, &blobs) {
-            rig_core::message::Message::User { content } => {
+        match crate::message::to_rig_message(&results, &blobs) {
+            riglite::message::Message::User { content } => {
                 assert_eq!(content.len(), 2, "one part per result");
                 let UserContent::ToolResult(first) = &content[0] else {
                     panic!("expected a tool result, got {:?}", content[0]);
@@ -496,9 +494,9 @@ mod tests {
                 args_json: "{not json".into(),
             }],
         );
-        match crate::message::to_rig_message(msg, &crate::attachment::Blobs::new()) {
-            rig_core::message::Message::Assistant(turn) => match &turn.content[0] {
-                rig_core::message::AssistantContent::ToolCall(tc) => {
+        match crate::message::to_rig_message(&msg, &crate::attachment::Blobs::new()) {
+            riglite::message::Message::Assistant(turn) => match &turn.content[0] {
+                riglite::message::AssistantContent::ToolCall(tc) => {
                     assert!(tc.function.arguments.is_empty(), "{}", tc.function.name);
                 }
                 other => panic!("expected a tool call, got {other:?}"),
@@ -518,12 +516,12 @@ mod tests {
             sha256: "ab".into(),
         }];
         let blobs = crate::attachment::Blobs::from([("ab".to_string(), b"png".to_vec())]);
-        match crate::message::to_rig_message(msg, &blobs) {
-            rig_core::message::Message::User { content } => {
+        match crate::message::to_rig_message(&msg, &blobs) {
+            riglite::message::Message::User { content } => {
                 assert_eq!(content.len(), 1, "just the image");
                 assert!(matches!(
                     content[0],
-                    rig_core::message::UserContent::Image(_)
+                    riglite::message::UserContent::Image(_)
                 ));
             }
             other => panic!("unexpected message: {other:?}"),

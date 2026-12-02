@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// A [`ContextValue`] keyed by the type name: files tools attach the change
 /// they made as host-only result metadata, which the [`FileChangeHook`](crate::FileChangeHook)
 /// captures at tool-result time.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, rig_core::ContextValue)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum FileChange {
     Edit {
@@ -151,8 +151,16 @@ pub struct DiffLine {
 /// tool result via `ToolContext::insert_result` and captured alongside
 /// [`FileChange`] by the same hook. The model-facing output stays combined.
 /// A [`ContextValue`] keyed by the type name.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, rig_core::ContextValue)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShellStreams {
     pub stdout: String,
     pub stderr: String,
+}
+
+impl riglite::tool::ContextValue for FileChange {
+    const KEY: &'static str = "FileChange";
+}
+
+impl riglite::tool::ContextValue for ShellStreams {
+    const KEY: &'static str = "ShellStreams";
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use rig_typesafeai::types::Answer;
+use riglite::providers::typesafeai::types::Answer;
 
 use crate::TokenUsage;
 use crate::error::{DecisionError, Result};
