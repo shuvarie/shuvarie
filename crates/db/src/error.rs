@@ -10,11 +10,11 @@ pub enum DbError {
     Query(String),
     #[error("search query failed: {0}")]
     Search(String),
-    #[error("session file: {0}")]
-    SessionFile(String),
-    #[error("session-dir map: {0}")]
-    Map(String),
-    #[error("session {id} not found")]
+    #[error("channel file: {0}")]
+    ChannelFile(String),
+    #[error("legacy session-dir map: {0}")]
+    LegacyDirMap(String),
+    #[error("channel {id} not found")]
     NotFound { id: uuid::Uuid },
 }
 

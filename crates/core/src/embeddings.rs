@@ -149,7 +149,7 @@ pub async fn backfill(store: &mut Store, setup: &EmbeddingSetup) {
             };
             idx += 1;
             let _ = store
-                .upsert_embedding(m.id, m.session_id, m.seq, &m.content, f32_blob(vec))
+                .upsert_embedding(m.id, m.channel_id, m.seq, &m.content, f32_blob(vec))
                 .await;
         }
     }
@@ -196,11 +196,11 @@ mod tests {
     fn rrf_merges_and_boosts_common_hits() {
         let hit = |id: u64| shuvarie_db::SearchHit {
             message_id: id,
-            session_id: uuid::Uuid::from_u128(1),
+            channel_id: uuid::Uuid::from_u128(1),
             seq: 0,
             role: shuvarie_db::MsgRole::User,
             content: "x".into(),
-            session_title: "t".into(),
+            channel_title: "t".into(),
             score: 0.0,
             source: shuvarie_db::SearchSource::Fts,
         };
@@ -215,11 +215,11 @@ mod tests {
     fn rrf_limit_applies() {
         let hit = |id: u64| shuvarie_db::SearchHit {
             message_id: id,
-            session_id: uuid::Uuid::from_u128(1),
+            channel_id: uuid::Uuid::from_u128(1),
             seq: 0,
             role: shuvarie_db::MsgRole::User,
             content: "x".into(),
-            session_title: "t".into(),
+            channel_title: "t".into(),
             score: 0.0,
             source: shuvarie_db::SearchSource::Fts,
         };

@@ -1,4 +1,4 @@
-use shuvarie_db::SessionSummary;
+use shuvarie_db::ChannelSummary;
 use shuvarie_llm::FileChange;
 use shuvarie_llm::{Attachment, Model, ShellStreams, TokenUsage};
 
@@ -279,7 +279,7 @@ pub enum Event {
         cost: f64,
     },
     SessionsLoaded {
-        sessions: Vec<SessionSummary>,
+        sessions: Vec<ChannelSummary>,
     },
     SessionLoaded {
         id: uuid::Uuid,

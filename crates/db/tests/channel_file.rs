@@ -1,11 +1,11 @@
 use shuvarie_db::{
-    DbError, FileMessage, ReasoningSegment, SessionFile, Store, StoredScroll, TextSegment,
+    ChannelFile, DbError, FileMessage, ReasoningSegment, Store, StoredScroll, TextSegment,
 };
 use shuvarie_llm::{Role, TokenUsage};
 
-async fn build_source_session(store: &mut Store) -> shuvarie_db::StoredSession {
+async fn build_source_channel(store: &mut Store) -> shuvarie_db::StoredChannel {
     let id = store
-        .create_session("exported", Some("ollama"), Some("model-x"), Some("Plan"))
+        .create_channel("exported", Some("ollama"), Some("model-x"), Some("Plan"))
         .await
         .unwrap();
     let user = store
@@ -89,20 +89,20 @@ async fn build_source_session(store: &mut Store) -> shuvarie_db::StoredSession {
         )
         .await
         .unwrap();
-    store.load_session(id).await.unwrap()
+    store.load_channel(id).await.unwrap()
 }
 
 #[tokio::test]
 async fn export_import_round_trips_between_stores() {
     let mut source = Store::open_in_memory().await.unwrap();
-    let stored = build_source_session(&mut source).await;
-    let file = SessionFile::from_stored(&stored);
+    let stored = build_source_channel(&mut source).await;
+    let file = ChannelFile::from_stored(&stored);
 
     let mut target = Store::open_in_memory().await.unwrap();
-    let imported_id = target.import_session(&file).await.unwrap();
+    let imported_id = target.import_channel(&file).await.unwrap();
 
-    let loaded = target.load_session(imported_id).await.unwrap();
-    assert_eq!(loaded.id, file.session.id, "id kept when free");
+    let loaded = target.load_channel(imported_id).await.unwrap();
+    assert_eq!(loaded.id, file.channel.id, "id kept when free");
     assert_eq!(loaded.title, "exported");
     assert_eq!(loaded.provider.as_deref(), Some("ollama"));
     assert_eq!(loaded.model.as_deref(), Some("model-x"));
@@ -154,29 +154,29 @@ async fn export_import_round_trips_between_stores() {
 #[tokio::test]
 async fn export_import_round_trips_the_active_path() {
     let mut source = Store::open_in_memory().await.unwrap();
-    let stored = build_source_session(&mut source).await;
-    let file = SessionFile::from_stored(&stored);
+    let stored = build_source_channel(&mut source).await;
+    let file = ChannelFile::from_stored(&stored);
 
     let mut target = Store::open_in_memory().await.unwrap();
-    let id = target.import_session(&file).await.unwrap();
-    let loaded = target.load_session(id).await.unwrap();
+    let id = target.import_channel(&file).await.unwrap();
+    let loaded = target.load_channel(id).await.unwrap();
 
     assert_eq!(loaded.leaf_id, Some(loaded.messages[1].id), "leaf remapped");
     assert_eq!(loaded.messages[1].parent_id, Some(loaded.messages[0].id));
 }
 
 #[tokio::test]
-async fn import_into_the_same_store_mints_a_new_session_id() {
+async fn import_into_the_same_store_mints_a_new_channel_id() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let stored = build_source_session(&mut store).await;
-    let file = SessionFile::from_stored(&stored);
+    let stored = build_source_channel(&mut store).await;
+    let file = ChannelFile::from_stored(&stored);
 
-    let reimported = store.import_session(&file).await.unwrap();
+    let reimported = store.import_channel(&file).await.unwrap();
     assert_ne!(reimported, stored.id);
 
-    let list = store.list_sessions().await.unwrap();
+    let list = store.list_channels().await.unwrap();
     assert_eq!(list.len(), 2);
-    let loaded = store.load_session(reimported).await.unwrap();
+    let loaded = store.load_channel(reimported).await.unwrap();
     assert_eq!(loaded.messages.len(), 2);
     assert_eq!(loaded.leaf_id, Some(loaded.messages[1].id));
     assert_ne!(
@@ -188,9 +188,9 @@ async fn import_into_the_same_store_mints_a_new_session_id() {
 #[tokio::test]
 async fn import_of_a_file_without_a_leaf_falls_back_to_none() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let file = SessionFile {
-        format: shuvarie_db::session_file::FILE_FORMAT,
-        session: shuvarie_db::FileSession {
+    let file = ChannelFile {
+        format: shuvarie_db::channel_file::FILE_FORMAT,
+        channel: shuvarie_db::FileChannel {
             id: uuid::Uuid::now_v7(),
             title: "empty".to_string(),
             provider: None,
@@ -226,8 +226,8 @@ async fn import_of_a_file_without_a_leaf_falls_back_to_none() {
         scroll: StoredScroll::default(),
     };
 
-    let id = store.import_session(&file).await.unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let id = store.import_channel(&file).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(
         loaded.leaf_id, None,
         "the stored leaf stays unset; the reload path falls back to the newest message"
@@ -238,7 +238,7 @@ async fn import_of_a_file_without_a_leaf_falls_back_to_none() {
 async fn export_import_round_trips_a_cleared_leaf() {
     let mut source = Store::open_in_memory().await.unwrap();
     let id = source
-        .create_session("cleared", None, None, None)
+        .create_channel("cleared", None, None, None)
         .await
         .unwrap();
     source
@@ -246,13 +246,13 @@ async fn export_import_round_trips_a_cleared_leaf() {
         .await
         .unwrap();
     source.set_active_leaf(id, None).await.unwrap();
-    let stored = source.load_session(id).await.unwrap();
+    let stored = source.load_channel(id).await.unwrap();
     assert_eq!(stored.leaf_id, Some(shuvarie_db::EMPTY_LEAF));
-    let file = SessionFile::from_stored(&stored);
+    let file = ChannelFile::from_stored(&stored);
 
     let mut target = Store::open_in_memory().await.unwrap();
-    let imported = target.import_session(&file).await.unwrap();
-    let loaded = target.load_session(imported).await.unwrap();
+    let imported = target.import_channel(&file).await.unwrap();
+    let loaded = target.load_channel(imported).await.unwrap();
     assert_eq!(
         loaded.leaf_id,
         Some(shuvarie_db::EMPTY_LEAF),
@@ -264,7 +264,7 @@ async fn export_import_round_trips_a_cleared_leaf() {
 async fn failed_import_cleans_up_the_partial_rows() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("live", None, None, None)
+        .create_channel("live", None, None, None)
         .await
         .unwrap();
     store
@@ -272,18 +272,18 @@ async fn failed_import_cleans_up_the_partial_rows() {
         .await
         .unwrap();
 
-    let mut file = SessionFile::from_stored(&store.load_session(id).await.unwrap());
+    let mut file = ChannelFile::from_stored(&store.load_channel(id).await.unwrap());
     // A NaN cost cannot be stored (SQLite folds NaN to NULL, which violates
     // the NOT NULL constraint), so the first message insert fails mid-import.
     file.messages[0].cost = f64::NAN;
 
-    let err = store.import_session(&file).await.unwrap_err();
+    let err = store.import_channel(&file).await.unwrap_err();
     assert!(matches!(err, DbError::Query(_)), "unexpected error: {err}");
     assert_eq!(
-        store.list_sessions().await.unwrap().len(),
+        store.list_channels().await.unwrap().len(),
         1,
-        "the half-imported session row was removed"
+        "the half-imported channel row was removed"
     );
-    let live = store.load_session(id).await.unwrap();
-    assert_eq!(live.messages.len(), 1, "the source session is intact");
+    let live = store.load_channel(id).await.unwrap();
+    assert_eq!(live.messages.len(), 1, "the source channel is intact");
 }

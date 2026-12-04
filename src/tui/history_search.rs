@@ -176,7 +176,7 @@ impl HistorySearch {
                     return None;
                 }
                 if let Some(hit) = self.hits.get(self.selected) {
-                    let id = hit.session_id;
+                    let id = hit.channel_id;
                     self.close();
                     Some(HistorySearchEffect::LoadSession { id })
                 } else {
@@ -273,7 +273,7 @@ impl HistorySearch {
                         shuvarie_core::SearchSource::Fts => "",
                     };
                     let line = Line::from(vec![
-                        Span::raw(format!("{} · ", hit.session_title)).fg(theme::accent()),
+                        Span::raw(format!("{} · ", hit.channel_title)).fg(theme::accent()),
                         Span::raw(role_tag).fg(theme::text_muted()),
                         Span::raw("  "),
                         Span::raw(source_tag).fg(theme::accent()),

@@ -3,12 +3,12 @@
 //! interchange-format attachment round trip.
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use shuvarie_db::{FileAttachment, FileMessage, SessionFile, Store, StoredMessage, sha256_hex};
+use shuvarie_db::{ChannelFile, FileAttachment, FileMessage, Store, StoredMessage, sha256_hex};
 use shuvarie_llm::{Attachment, AttachmentKind, Role, TokenUsage};
 
 async fn user_message(store: &mut Store, content: &str) -> (uuid::Uuid, StoredMessage) {
     let id = store
-        .create_session("attachments", None, None, None)
+        .create_channel("attachments", None, None, None)
         .await
         .unwrap();
     let message = store
@@ -53,7 +53,7 @@ async fn attach_round_trips_metadata_and_content_through_reload() {
         .await
         .unwrap();
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     let loaded_msg = &loaded.messages[0];
     let expected: Vec<Attachment> = items.iter().map(|(a, _)| a.clone()).collect();
     assert_eq!(loaded_msg.attachments, expected, "metadata in order");
@@ -94,7 +94,7 @@ async fn blobs_survive_while_any_message_still_references_them() {
         .attach_message_content(second.id, id, &[item])
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(
         loaded.messages[0].attachments[0].sha256, loaded.messages[1].attachments[0].sha256,
         "same content → same address"
@@ -107,7 +107,7 @@ async fn blobs_survive_while_any_message_still_references_them() {
         Some(image.clone()),
         "blob kept while referenced"
     );
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(
         loaded.messages[0].attachments.len(),
         1,
@@ -151,7 +151,7 @@ async fn attach_replaces_a_messages_previous_rows() {
         .await
         .unwrap();
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     let atts = &loaded.messages[0].attachments;
     assert_eq!(atts.len(), 1, "old rows replaced");
     assert_eq!(atts[0].name, "b.png");
@@ -206,14 +206,14 @@ async fn export_import_round_trips_attachments() {
         .await
         .unwrap();
 
-    let stored = source.load_session(id).await.unwrap();
-    let mut file = SessionFile::from_stored(&stored);
+    let stored = source.load_channel(id).await.unwrap();
+    let mut file = ChannelFile::from_stored(&stored);
     source.hydrate_attachment_blobs(&mut file).await.unwrap();
     file.to_json().unwrap(); // serializable
 
     let mut target = Store::open_in_memory().await.unwrap();
-    let imported = target.import_session(&file).await.unwrap();
-    let loaded = target.load_session(imported).await.unwrap();
+    let imported = target.import_channel(&file).await.unwrap();
+    let loaded = target.load_channel(imported).await.unwrap();
     let atts = &loaded.messages[0].attachments;
     assert_eq!(atts.len(), 2);
     assert_eq!(atts[0].name, "photo.png");
@@ -232,9 +232,9 @@ async fn export_import_round_trips_attachments() {
 #[tokio::test]
 async fn metadata_only_import_attaches_without_a_blob() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let file = SessionFile {
-        format: shuvarie_db::session_file::FILE_FORMAT,
-        session: shuvarie_db::FileSession {
+    let file = ChannelFile {
+        format: shuvarie_db::channel_file::FILE_FORMAT,
+        channel: shuvarie_db::FileChannel {
             id: uuid::Uuid::now_v7(),
             title: "metadata only".to_string(),
             provider: None,
@@ -278,8 +278,8 @@ async fn metadata_only_import_attaches_without_a_blob() {
         scroll: shuvarie_db::StoredScroll::default(),
     };
 
-    let imported = store.import_session(&file).await.unwrap();
-    let loaded = store.load_session(imported).await.unwrap();
+    let imported = store.import_channel(&file).await.unwrap();
+    let loaded = store.load_channel(imported).await.unwrap();
     let atts = &loaded.messages[0].attachments;
     assert_eq!(atts.len(), 1, "metadata attached");
     assert!(
@@ -297,9 +297,9 @@ async fn metadata_only_import_attaches_without_a_blob() {
 #[tokio::test]
 async fn import_drops_blob_content_that_fails_the_hash_check() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let file = SessionFile {
-        format: shuvarie_db::session_file::FILE_FORMAT,
-        session: shuvarie_db::FileSession {
+    let file = ChannelFile {
+        format: shuvarie_db::channel_file::FILE_FORMAT,
+        channel: shuvarie_db::FileChannel {
             id: uuid::Uuid::now_v7(),
             title: "corrupt".to_string(),
             provider: None,
@@ -354,8 +354,8 @@ async fn import_drops_blob_content_that_fails_the_hash_check() {
         scroll: shuvarie_db::StoredScroll::default(),
     };
 
-    let imported = store.import_session(&file).await.unwrap();
-    let loaded = store.load_session(imported).await.unwrap();
+    let imported = store.import_channel(&file).await.unwrap();
+    let loaded = store.load_channel(imported).await.unwrap();
     let atts = &loaded.messages[0].attachments;
     assert!(
         store

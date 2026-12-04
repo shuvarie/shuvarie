@@ -19,3 +19,8 @@ snapshot_name = "20261002_084046_snapshot.toml"
 id = 6338662329438534151
 name = "20261008_113627_message_duration.sql"
 snapshot_name = "20261008_113627_snapshot.toml"
+
+[[migrations]]
+id = 8233417205518841721
+name = "0001_channels.sql"
+snapshot_name = "0001_channels_snapshot.toml"

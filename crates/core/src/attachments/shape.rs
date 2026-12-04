@@ -372,7 +372,7 @@ mod tests {
     #[tokio::test]
     async fn collect_blobs_round_trips_the_persisted_content() {
         let mut store = shuvarie_db::Store::open_in_memory().await.unwrap();
-        let id = store.create_session("t", None, None, None).await.unwrap();
+        let id = store.create_channel("t", None, None, None).await.unwrap();
         let message = store
             .append_message(id, None, shuvarie_llm::Role::User, "p")
             .await

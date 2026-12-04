@@ -3366,15 +3366,34 @@ pub struct LspServerSpecRepr {
     pub root_markers: Vec<String>,
 }
 
-/// `db { … }` — where session data lives: the default per-workspace store
-/// (`<WORKSPACE_DIR_NAME>/data.db`) or the shared global one.
+/// `db { … }` — where channel data lives. The default (neither key set) is the
+/// shared store in the platform data dir; the section only exists to move that
+/// file or to opt out.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DbConfig {
-    /// `global-store` — keep sessions in the data dir's shared `data.db`
-    /// (one store for every workspace) instead of a per-workspace DB, with
-    /// the directory-session map (`session-dir.kdl`) deciding which sessions
-    /// belong to which workspace.
+    /// `path` — the store file to use instead of the default
+    /// `<data_dir>/data.db`. A relative path resolves against the data dir, so
+    /// `path "data.db"` is the default and `path "work.db"` is a second,
+    /// separate store.
+    pub path: Option<String>,
+    /// `global-store` — **deprecated**; the global store is the only one now, so
+    /// this key changes nothing. It is still parsed (and warned about) so an
+    /// existing `shuvarie.kdl` keeps loading, and so the warning can point at
+    /// the section that set it. See [`DbConfig::deprecation_warning`].
     pub global_store: bool,
+}
+
+impl DbConfig {
+    /// The note to show once at startup when this section still carries the
+    /// deprecated key, or `None` when there is nothing to say.
+    pub fn deprecation_warning(&self) -> Option<String> {
+        self.global_store.then(|| {
+            "`db { global-store }` is deprecated and no longer changes anything: every workspace \
+             shares the one store in the data dir. Remove the key; use `db { path \"…\" }` to move \
+             that file instead."
+                .to_string()
+        })
+    }
 }
 
 pub fn config_dir() -> Result<PathBuf> {
@@ -3391,6 +3410,19 @@ pub fn config_dir() -> Result<PathBuf> {
 /// `~/.local/share/shuvarie` on Linux), holding the shared global store DB
 /// (`data.db`) and the directory-session map (`session-dir.kdl`).
 pub fn data_dir() -> Result<PathBuf> {
+    data_dir_from(std::env::var_os(DATA_DIR_ENV))
+}
+
+/// The environment variable that relocates the whole data dir. Set it to keep a
+/// throwaway run — or a test — off the real store.
+pub const DATA_DIR_ENV: &str = "SHUVARIE_DATA_DIR";
+
+/// [`data_dir`] with the override passed in rather than read from the
+/// environment, so the resolution is testable without mutating process state.
+pub fn data_dir_from(override_dir: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
     let dir = dirs::data_dir().ok_or_else(|| {
         ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -3951,6 +3983,61 @@ mod tests {
         assert!(!parsed.db.global_store);
 
         assert!(config_kdl::from_kdl("db { global-store \"yes\" }").is_err());
+    }
+
+    #[test]
+    fn db_path_parses_and_round_trips() {
+        let parsed = config_kdl::from_kdl("db { path \"work.db\" }").unwrap();
+        assert_eq!(parsed.db.path.as_deref(), Some("work.db"));
+
+        let text = config_kdl::to_kdl(&parsed).unwrap();
+        // Bare identifiers serialize unquoted, like every other string value.
+        assert!(text.contains("path work.db"), "must serialize: {text}");
+        assert_eq!(config_kdl::from_kdl(&text).unwrap(), parsed);
+
+        // Both keys are independent. A `;` separates the nodes: without one, a
+        // bare identifier is an entry value of the *same* node, not a new node.
+        let parsed = config_kdl::from_kdl("db { path \"a.db\"; global-store #true }").unwrap();
+        assert_eq!(parsed.db.path.as_deref(), Some("a.db"));
+        assert!(parsed.db.global_store);
+
+        assert!(config_kdl::from_kdl("db { path \"a.db\"; path \"b.db\" }").is_err());
+        assert!(
+            config_kdl::from_kdl("db { path }").is_ok(),
+            "an empty path is the default"
+        );
+        assert!(config_kdl::from_kdl("db { bogus \"x\" }").is_err());
+    }
+
+    #[test]
+    fn db_global_store_warns_once_about_its_deprecation() {
+        assert!(DbConfig::default().deprecation_warning().is_none());
+        let deprecated = DbConfig {
+            global_store: true,
+            ..DbConfig::default()
+        };
+        let warning = deprecated.deprecation_warning().expect("a warning");
+        assert!(warning.contains("global-store"), "{warning}");
+        assert!(warning.contains("deprecated"), "{warning}");
+    }
+
+    #[test]
+    fn the_data_dir_can_be_relocated_by_the_environment() {
+        assert_eq!(
+            data_dir_from(Some(std::ffi::OsString::from("/tmp/elsewhere"))).unwrap(),
+            PathBuf::from("/tmp/elsewhere")
+        );
+        // An empty value is "unset", not "the current directory".
+        assert_eq!(
+            data_dir_from(Some(std::ffi::OsString::new())).unwrap(),
+            data_dir().unwrap()
+        );
+        // Unset falls back to the platform data dir, which ends in the app name.
+        assert_eq!(data_dir_from(None).unwrap(), data_dir().unwrap());
+        assert!(
+            data_dir().unwrap().ends_with(DATA_DIR_NAME),
+            "the platform dir is namespaced"
+        );
     }
 
     #[test]

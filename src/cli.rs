@@ -10,10 +10,13 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 mod mcp;
+mod migrate;
 mod provider;
 
 pub use self::mcp::run as run_mcp;
 pub use self::mcp::*;
+pub use self::migrate::MigrateArgs;
+pub use self::migrate::run as run_migrate;
 pub use self::provider::ProviderArgs;
 pub use self::provider::run as run_provider;
 
@@ -65,6 +68,8 @@ pub enum CliSubcommand {
     Mcp(McpArgs),
     /// Register the LLM providers this environment holds API keys for
     Provider(ProviderArgs),
+    /// Fold this install's per-workspace databases into the global store
+    Migrate(MigrateArgs),
 }
 
 /// Arguments for the headless `run` subcommand.
@@ -181,11 +186,10 @@ pub fn show_resume_hint(session_id: Uuid) {
     }
 }
 
-/// Opens the store the CLI subcommands act on: the config's `db.global-store`
-/// decides between the shared global store and the workspace-local one. The
-/// config loads non-interactively — no trust prompt runs here — from the
+/// Opens the store a CLI subcommand acts on, scoped to the current workspace.
+/// The config loads non-interactively — no trust prompt runs here — from the
 /// explicit file when given, else from the usual chain.
-async fn open_session_store(
+async fn open_channel_store(
     config_path: Option<&PathBuf>,
 ) -> color_eyre::Result<shuvarie_db::Store> {
     let config = match config_path {
@@ -193,45 +197,47 @@ async fn open_session_store(
         None => shuvarie_core::Config::load()?,
     };
     let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Ok(shuvarie_db::Store::for_workspace(&root, config.db.global_store).await?)
+    Ok(shuvarie_db::Store::for_workspace(&root, &config.db).await?)
 }
 
-pub async fn import_session(
+pub async fn import_channel(
     path: &std::path::Path,
     config_path: Option<&PathBuf>,
 ) -> color_eyre::Result<()> {
-    let mut store = open_session_store(config_path).await?;
+    let mut store = open_channel_store(config_path).await?;
 
     let json = std::fs::read_to_string(path)
         .map_err(|e| color_eyre::eyre::eyre!("read {}: {e}", path.display()))?;
-    let file = shuvarie_db::SessionFile::from_json(&json)?;
-    let id = store.import_session(&file).await?;
-    println!("Imported session \"{}\"", file.session.title);
+    let file = shuvarie_db::ChannelFile::from_json(&json)?;
+    let id = store.import_channel(&file).await?;
+    println!("Imported channel \"{}\"", file.channel.title);
     show_resume_hint(id);
     Ok(())
 }
 
-pub async fn export_session(
+pub async fn export_channel(
     dest: &str,
     session: Option<Uuid>,
     config_path: Option<&PathBuf>,
 ) -> color_eyre::Result<()> {
-    let mut store = open_session_store(config_path).await?;
+    let mut store = open_channel_store(config_path).await?;
 
     let stored = match session {
-        Some(id) => Some(store.load_session(id).await?),
-        None => store.most_recent_session().await?,
+        Some(id) => Some(store.load_channel(id).await?),
+        None => store.most_recent_channel().await?,
     };
     let Some(stored) = stored else {
-        return Err(color_eyre::eyre::eyre!("no sessions to export"));
+        return Err(color_eyre::eyre::eyre!(
+            "no channels to export in this workspace"
+        ));
     };
     let explicit = (!dest.is_empty()).then(|| PathBuf::from(dest));
-    let path = shuvarie_db::session_file::resolve_export_path(explicit.as_deref(), stored.id);
-    let mut file = shuvarie_db::SessionFile::from_stored(&stored);
+    let path = shuvarie_db::channel_file::resolve_export_path(explicit.as_deref(), stored.id);
+    let mut file = shuvarie_db::ChannelFile::from_stored(&stored);
     store.hydrate_attachment_blobs(&mut file).await?;
     file.write_json(&path)?;
     println!(
-        "Session \"{}\" exported to {}",
+        "Channel \"{}\" exported to {}",
         stored.title,
         path.display()
     );

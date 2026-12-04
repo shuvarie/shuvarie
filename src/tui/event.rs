@@ -1,4 +1,4 @@
-use super::tabs::TabId;
+use super::tabs::ChannelId;
 
 /// Enumeration of all possible events that the Shuvarie TUI might be handling.
 ///
@@ -12,7 +12,7 @@ pub enum Event {
     /// call, a session — and those must land there even while another tab is
     /// on screen.
     Core {
-        tab: TabId,
+        tab: ChannelId,
         event: shuvarie_core::Event,
     },
 }

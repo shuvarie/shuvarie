@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use shuvarie_db::{ReasoningSegment, StoredMessage, StoredScroll, StoredSession, TextSegment};
+use shuvarie_db::{ReasoningSegment, StoredChannel, StoredMessage, StoredScroll, TextSegment};
 use shuvarie_llm::{ChatMsg, ChatToolCall, ChatToolResult};
 use shuvarie_llm::{Role, TokenUsage};
 
@@ -292,7 +292,7 @@ impl Session {
         Self::default()
     }
 
-    pub fn from_stored(stored: StoredSession) -> Self {
+    pub fn from_stored(stored: StoredChannel) -> Self {
         let mut nodes: Vec<TreeNode> = stored
             .messages
             .iter()
@@ -855,8 +855,8 @@ mod tests {
         }
     }
 
-    fn stored_session(messages: Vec<shuvarie_db::StoredMessage>) -> shuvarie_db::StoredSession {
-        shuvarie_db::StoredSession {
+    fn stored_session(messages: Vec<shuvarie_db::StoredMessage>) -> shuvarie_db::StoredChannel {
+        shuvarie_db::StoredChannel {
             scene: None,
             id: uuid::Uuid::now_v7(),
             title: "t".into(),
@@ -1137,7 +1137,7 @@ mod tests {
         shuvarie_db::StoredToolCall {
             id: 9,
             message_id,
-            session_id: uuid::Uuid::nil(),
+            channel_id: uuid::Uuid::nil(),
             seq: 0,
             name: "read_file".into(),
             args_json: "{}".into(),
@@ -1231,7 +1231,7 @@ mod tests {
         shuvarie_db::StoredToolCall {
             id: 100 + seq,
             message_id,
-            session_id: uuid::Uuid::nil(),
+            channel_id: uuid::Uuid::nil(),
             seq,
             name: name.into(),
             args_json: format!(r#"{{"path":"{name}"}}"#),

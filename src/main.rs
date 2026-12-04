@@ -30,10 +30,10 @@ async fn main() -> color_eyre::Result<()> {
     let run_args = match args.command.take() {
         Some(cli::CliSubcommand::Run(run)) => Some(run),
         Some(cli::CliSubcommand::Import { file }) => {
-            return cli::import_session(&file, args.config.as_ref()).await;
+            return cli::import_channel(&file, args.config.as_ref()).await;
         }
         Some(cli::CliSubcommand::Export { dest }) => {
-            return cli::export_session(&dest, args.session, args.config.as_ref()).await;
+            return cli::export_channel(&dest, args.session, args.config.as_ref()).await;
         }
         Some(cli::CliSubcommand::Update) => return update::run().await,
         Some(cli::CliSubcommand::Mcp(mcp)) => {
@@ -41,6 +41,9 @@ async fn main() -> color_eyre::Result<()> {
         }
         Some(cli::CliSubcommand::Provider(provider)) => {
             return cli::run_provider(provider, args.config.as_ref());
+        }
+        Some(cli::CliSubcommand::Migrate(migrate)) => {
+            return cli::run_migrate(migrate, args.config.as_ref()).await;
         }
         None => None,
     };
@@ -78,6 +81,12 @@ async fn main() -> color_eyre::Result<()> {
         return Ok(());
     };
 
+    // An upgrade note, printed before the terminal is taken over so it survives
+    // on the scrollback.
+    if let Some(warning) = config.db.deprecation_warning() {
+        eprintln!("warning: {warning}");
+    }
+
     // The process-wide inputs are settled, so the core is spawned through the
     // same path a later tab takes: the store choice (`db { global-store }`), the
     // permission rules, and the config chain are resolved against a workspace
@@ -87,11 +96,11 @@ async fn main() -> color_eyre::Result<()> {
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let spawner = CoreSpawner::new(args.config.clone(), grants.clone(), transient);
     let startup = if let Some(id) = args.session {
-        shuvarie_core::StartupSession::Session(id)
+        shuvarie_core::StartupChannel::Channel(id)
     } else if args.current {
-        shuvarie_core::StartupSession::MostRecent
+        shuvarie_core::StartupChannel::MostRecent
     } else {
-        shuvarie_core::StartupSession::None
+        shuvarie_core::StartupChannel::None
     };
     let core = spawner
         .spawn(&workspace_root, startup)

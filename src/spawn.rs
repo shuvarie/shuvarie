@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use shuvarie_core::permissions::Permissions;
 use shuvarie_core::{
-    Command, Config, Connections, Event as CoreEvent, StartupSession, TrustFile, TrustGrants,
+    Command, Config, Connections, Event as CoreEvent, StartupChannel, TrustFile, TrustGrants,
 };
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
@@ -128,10 +128,10 @@ impl CoreSpawner {
     /// Starts a core task whose workspace is `root`.
     ///
     /// `startup` is the session to resume; a new tab passes
-    /// [`StartupSession::None`] and starts on an empty transcript. The error is
+    /// [`StartupChannel::None`] and starts on an empty transcript. The error is
     /// the user-facing reason the tab could not start (an unreadable directory,
     /// an unparseable config), which the TUI shows instead of opening the tab.
-    pub async fn spawn(&self, root: &Path, startup: StartupSession) -> Result<CoreHandle, String> {
+    pub async fn spawn(&self, root: &Path, startup: StartupChannel) -> Result<CoreHandle, String> {
         let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
         if !root.is_dir() {
             return Err(format!("{} is not a directory", root.display()));
@@ -150,7 +150,7 @@ impl CoreSpawner {
         let store = if self.transient {
             shuvarie_db::Store::open_in_memory().await
         } else {
-            shuvarie_db::Store::for_workspace(&root, config.db.global_store).await
+            shuvarie_db::Store::for_workspace(&root, &config.db).await
         }
         .map_err(|e| format!("store: {e}"))?;
         let connections = Connections::load().map_err(|e| format!("connections: {e}"))?;
@@ -223,10 +223,12 @@ mod tests {
     }
 
     /// A spawner reading an explicit empty config, so a test never picks up the
-    /// user's config chain, registries, or skills.
-    fn spawner(dir: &Path) -> CoreSpawner {
+    /// user's config chain, registries, or skills. The store is pinned into
+    /// `data` so the test never writes to (or reads from) the real data dir.
+    fn spawner(dir: &Path, data: &Path) -> CoreSpawner {
         let config = dir.join("config.kdl");
-        std::fs::write(&config, "").unwrap();
+        let store = data.join("data.db");
+        std::fs::write(&config, format!("db {{ path \"{}\" }}\n", store.display())).unwrap();
         CoreSpawner::new(Some(config), TrustGrants::all(), false)
     }
 
@@ -250,16 +252,17 @@ mod tests {
         let alpha = tempfile::TempDir::new().unwrap();
         let beta = tempfile::TempDir::new().unwrap();
         let config_dir = tempfile::TempDir::new().unwrap();
+        let data_dir = tempfile::TempDir::new().unwrap();
         seed_command(alpha.path(), "alpha-only");
         seed_command(beta.path(), "beta-only");
-        let spawner = spawner(config_dir.path());
+        let spawner = spawner(config_dir.path(), data_dir.path());
 
         let mut a = spawner
-            .spawn(alpha.path(), StartupSession::None)
+            .spawn(alpha.path(), StartupChannel::None)
             .await
             .unwrap();
         let mut b = spawner
-            .spawn(beta.path(), StartupSession::None)
+            .spawn(beta.path(), StartupChannel::None)
             .await
             .unwrap();
 
@@ -280,17 +283,18 @@ mod tests {
     #[tokio::test]
     async fn a_workspace_that_is_not_a_directory_is_rejected() {
         let dir = tempfile::TempDir::new().unwrap();
-        let spawner = spawner(dir.path());
+        let data_dir = tempfile::TempDir::new().unwrap();
+        let spawner = spawner(dir.path(), data_dir.path());
 
         let missing = dir.path().join("no-such-project");
-        let Err(error) = spawner.spawn(&missing, StartupSession::None).await else {
+        let Err(error) = spawner.spawn(&missing, StartupChannel::None).await else {
             panic!("a missing directory must not spawn a core");
         };
         assert!(error.contains("no-such-project"), "{error}");
 
         let file = dir.path().join("a-file");
         std::fs::write(&file, "x").unwrap();
-        let Err(error) = spawner.spawn(&file, StartupSession::None).await else {
+        let Err(error) = spawner.spawn(&file, StartupChannel::None).await else {
             panic!("a file must not spawn a core");
         };
         assert!(error.contains("is not a directory"), "{error}");

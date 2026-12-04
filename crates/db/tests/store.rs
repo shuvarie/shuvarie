@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use shuvarie_db::{
-    LockAcquire, ReasoningSegment, SESSION_LOCK_TTL_MS, Store, StoredScroll, StoredSession,
+    CHANNEL_LOCK_TTL_MS, LockAcquire, ReasoningSegment, Store, StoredChannel, StoredScroll,
     WORKSPACE_DIR_NAME,
 };
 use shuvarie_llm::Role;
@@ -92,14 +92,14 @@ async fn open_recovers_from_truncated_wal() {
     // The recovery ladder must restore an openable, usable store.
     let mut store = Store::open(&path).await.unwrap();
     let id = store
-        .create_session("after recovery", None, None, None)
+        .create_channel("after recovery", None, None, None)
         .await
         .unwrap();
     store
         .append_message(id, None, Role::User, "hello again")
         .await
         .unwrap();
-    let list = store.list_sessions().await.unwrap();
+    let list = store.list_channels().await.unwrap();
     assert!(list.iter().any(|s| s.title == "after recovery"));
 
     // Steady state: a subsequent reopen must succeed without further fuss.
@@ -132,18 +132,18 @@ async fn open_seeds_gitignore_when_creating_workspace_dir() {
 }
 
 #[tokio::test]
-async fn create_and_list_sessions_most_recent_first() {
+async fn create_and_list_channels_most_recent_first() {
     let mut store = Store::open_in_memory().await.unwrap();
     let s1 = store
-        .create_session("first", None, None, None)
+        .create_channel("first", None, None, None)
         .await
         .unwrap();
     let s2 = store
-        .create_session("second", Some("ollama"), Some("model-x"), None)
+        .create_channel("second", Some("ollama"), Some("model-x"), None)
         .await
         .unwrap();
 
-    let list = store.list_sessions().await.unwrap();
+    let list = store.list_channels().await.unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].id, s2, "most recently updated first");
     assert_eq!(list[1].id, s1);
@@ -152,29 +152,29 @@ async fn create_and_list_sessions_most_recent_first() {
 }
 
 #[tokio::test]
-async fn worker_sessions_are_hidden_from_list_and_most_recent() {
+async fn worker_channels_are_hidden_from_list_and_most_recent() {
     let mut store = Store::open_in_memory().await.unwrap();
     let main = store
-        .create_session("main", None, None, None)
+        .create_channel("main", None, None, None)
         .await
         .unwrap();
     store
-        .create_worker_session("explore_workspace", Some("ollama"), Some("model-x"), main)
+        .create_worker_channel("explore_workspace", Some("ollama"), Some("model-x"), main)
         .await
         .unwrap();
 
-    let list = store.list_sessions().await.unwrap();
-    assert_eq!(list.len(), 1, "worker sessions must not appear in the list");
+    let list = store.list_channels().await.unwrap();
+    assert_eq!(list.len(), 1, "worker channels must not appear in the list");
     assert_eq!(list[0].id, main);
 
-    let recent = store.most_recent_session().await.unwrap().unwrap();
-    assert_eq!(recent.id, main, "worker sessions must not be auto-resumed");
+    let recent = store.most_recent_channel().await.unwrap().unwrap();
+    assert_eq!(recent.id, main, "worker channels must not be auto-resumed");
 }
 
 #[tokio::test]
 async fn append_and_load_messages_in_order() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
 
     store
         .append_message(id, None, Role::User, "hello")
@@ -210,7 +210,7 @@ async fn append_and_load_messages_in_order() {
         .await
         .unwrap();
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages.len(), 3);
     assert_eq!(loaded.messages[0].content, "hello");
     assert_eq!(loaded.messages[0].seq, 0);
@@ -233,7 +233,7 @@ async fn append_and_load_messages_in_order() {
 async fn role_round_trip() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("roles", None, None, None)
+        .create_channel("roles", None, None, None)
         .await
         .unwrap();
     store
@@ -249,24 +249,24 @@ async fn role_round_trip() {
         .await
         .unwrap();
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     let roles: Vec<Role> = loaded.messages.iter().map(|m| m.role.into()).collect();
     assert_eq!(roles, vec![Role::System, Role::User, Role::Assistant]);
 }
 
 #[tokio::test]
-async fn most_recent_session_is_last_updated() {
+async fn most_recent_channel_is_last_updated() {
     let mut store = Store::open_in_memory().await.unwrap();
-    assert!(store.most_recent_session().await.unwrap().is_none());
+    assert!(store.most_recent_channel().await.unwrap().is_none());
 
-    let old = store.create_session("old", None, None, None).await.unwrap();
-    let new = store.create_session("new", None, None, None).await.unwrap();
+    let old = store.create_channel("old", None, None, None).await.unwrap();
+    let new = store.create_channel("new", None, None, None).await.unwrap();
     store
         .append_message(old, None, Role::User, "touching old")
         .await
         .unwrap();
 
-    let recent = store.most_recent_session().await.unwrap().unwrap();
+    let recent = store.most_recent_channel().await.unwrap().unwrap();
     assert_eq!(recent.id, old, "old was updated last");
     assert_eq!(recent.title, "old");
 
@@ -274,7 +274,7 @@ async fn most_recent_session_is_last_updated() {
         .append_message(new, None, Role::User, "touching new")
         .await
         .unwrap();
-    let recent = store.most_recent_session().await.unwrap().unwrap();
+    let recent = store.most_recent_channel().await.unwrap().unwrap();
     assert_eq!(recent.id, new);
 }
 
@@ -282,7 +282,7 @@ async fn most_recent_session_is_last_updated() {
 async fn reasoning_segments_round_trip_with_positions() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("think", None, None, None)
+        .create_channel("think", None, None, None)
         .await
         .unwrap();
     store
@@ -320,7 +320,7 @@ async fn reasoning_segments_round_trip_with_positions() {
         .unwrap();
     assert_eq!(msg.reasoning, segments);
 
-    let loaded: StoredSession = store.load_session(id).await.unwrap();
+    let loaded: StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].reasoning, segments);
 
     store
@@ -338,7 +338,7 @@ async fn reasoning_segments_round_trip_with_positions() {
         )
         .await
         .unwrap();
-    let loaded: StoredSession = store.load_session(id).await.unwrap();
+    let loaded: StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].reasoning, segments);
 }
 
@@ -346,7 +346,7 @@ async fn reasoning_segments_round_trip_with_positions() {
 async fn text_segments_round_trip_with_positions() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("runs", None, None, None)
+        .create_channel("runs", None, None, None)
         .await
         .unwrap();
     store
@@ -382,7 +382,7 @@ async fn text_segments_round_trip_with_positions() {
         .unwrap();
     assert_eq!(msg.text_segments, segments);
 
-    let loaded: StoredSession = store.load_session(id).await.unwrap();
+    let loaded: StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].text_segments, segments);
 
     store
@@ -400,15 +400,15 @@ async fn text_segments_round_trip_with_positions() {
         )
         .await
         .unwrap();
-    let loaded: StoredSession = store.load_session(id).await.unwrap();
+    let loaded: StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].text_segments, segments);
 }
 
 #[tokio::test]
-async fn delete_session_removes_messages() {
+async fn delete_channel_removes_messages() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("gone", None, None, None)
+        .create_channel("gone", None, None, None)
         .await
         .unwrap();
     store
@@ -416,16 +416,16 @@ async fn delete_session_removes_messages() {
         .await
         .unwrap();
 
-    store.delete_session(id).await.unwrap();
-    assert!(store.load_session(id).await.is_err());
-    assert!(store.list_sessions().await.unwrap().is_empty());
+    store.delete_channel(id).await.unwrap();
+    assert!(store.load_channel(id).await.is_err());
+    assert!(store.list_channels().await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn load_missing_session_errors() {
+async fn load_missing_channel_errors() {
     let mut store = Store::open_in_memory().await.unwrap();
     let missing = uuid::Uuid::nil();
-    let err = store.load_session(missing).await.unwrap_err();
+    let err = store.load_channel(missing).await.unwrap_err();
     assert!(matches!(err, shuvarie_db::DbError::NotFound { id } if id == missing));
 }
 
@@ -437,7 +437,7 @@ async fn reopen_applies_migrations_and_preserves_data() {
     let id = {
         let mut store = Store::open(&path).await.unwrap();
         let id = store
-            .create_session("persisted", Some("ollama"), Some("m1"), None)
+            .create_channel("persisted", Some("ollama"), Some("m1"), None)
             .await
             .unwrap();
         store
@@ -448,7 +448,7 @@ async fn reopen_applies_migrations_and_preserves_data() {
     };
 
     let mut store = Store::open(&path).await.unwrap();
-    let loaded: StoredSession = store.load_session(id).await.unwrap();
+    let loaded: StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.title, "persisted");
     assert_eq!(loaded.provider.as_deref(), Some("ollama"));
     assert_eq!(loaded.model.as_deref(), Some("m1"));
@@ -459,12 +459,12 @@ async fn reopen_applies_migrations_and_preserves_data() {
 #[tokio::test]
 async fn set_scroll_persists_and_loads_without_touching_updated_at() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     store
         .append_message(id, None, Role::User, "hello")
         .await
         .unwrap();
-    let before = store.list_sessions().await.unwrap()[0].updated_at_epoch_ms;
+    let before = store.list_channels().await.unwrap()[0].updated_at_epoch_ms;
 
     store
         .set_scroll(
@@ -476,7 +476,7 @@ async fn set_scroll_persists_and_loads_without_touching_updated_at() {
         )
         .await
         .unwrap();
-    let loaded: StoredSession = store.load_session(id).await.unwrap();
+    let loaded: StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(
         loaded.scroll,
         StoredScroll {
@@ -485,13 +485,13 @@ async fn set_scroll_persists_and_loads_without_touching_updated_at() {
         }
     );
     assert_eq!(
-        store.list_sessions().await.unwrap()[0].updated_at_epoch_ms,
+        store.list_channels().await.unwrap()[0].updated_at_epoch_ms,
         before,
-        "a scroll write must not reorder the session list"
+        "a scroll write must not reorder the channel list"
     );
 
     store.set_scroll(id, StoredScroll::default()).await.unwrap();
-    let loaded: StoredSession = store.load_session(id).await.unwrap();
+    let loaded: StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.scroll, StoredScroll::default());
 }
 
@@ -499,11 +499,11 @@ async fn set_scroll_persists_and_loads_without_touching_updated_at() {
 async fn set_title_renames_without_touching_updated_at() {
     let mut store = Store::open_in_memory().await.unwrap();
     let first = store
-        .create_session("first", None, None, None)
+        .create_channel("first", None, None, None)
         .await
         .unwrap();
     let second = store
-        .create_session("second", None, None, None)
+        .create_channel("second", None, None, None)
         .await
         .unwrap();
     store
@@ -511,7 +511,7 @@ async fn set_title_renames_without_touching_updated_at() {
         .await
         .unwrap();
     let second_before = store
-        .list_sessions()
+        .list_channels()
         .await
         .unwrap()
         .iter()
@@ -520,15 +520,15 @@ async fn set_title_renames_without_touching_updated_at() {
         .updated_at_epoch_ms;
 
     store.set_title(second, "renamed").await.unwrap();
-    let loaded = store.load_session(second).await.unwrap();
+    let loaded = store.load_channel(second).await.unwrap();
     assert_eq!(loaded.title, "renamed");
 
-    let list = store.list_sessions().await.unwrap();
+    let list = store.list_channels().await.unwrap();
     let entry = list.iter().find(|s| s.id == second).unwrap();
     assert_eq!(entry.title, "renamed");
     assert_eq!(
         entry.updated_at_epoch_ms, second_before,
-        "a rename must not reorder the session list"
+        "a rename must not reorder the channel list"
     );
     assert_eq!(list[0].id, first, "order unchanged by the rename");
 }
@@ -537,15 +537,15 @@ async fn set_title_renames_without_touching_updated_at() {
 async fn set_title_if_swaps_only_when_title_is_unchanged() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("provisional", None, None, None)
+        .create_channel("provisional", None, None, None)
         .await
         .unwrap();
     let other = store
-        .create_session("other", None, None, None)
+        .create_channel("other", None, None, None)
         .await
         .unwrap();
 
-    // A mismatched expectation (including the wrong session's title) is a
+    // A mismatched expectation (including the wrong channel's title) is a
     // no-op that reports `false`.
     assert!(
         !store
@@ -559,7 +559,7 @@ async fn set_title_if_swaps_only_when_title_is_unchanged() {
             .await
             .unwrap()
     );
-    assert_eq!(store.load_session(id).await.unwrap().title, "provisional");
+    assert_eq!(store.load_channel(id).await.unwrap().title, "provisional");
 
     // The matching expectation swaps the title.
     assert!(
@@ -568,7 +568,7 @@ async fn set_title_if_swaps_only_when_title_is_unchanged() {
             .await
             .unwrap()
     );
-    assert_eq!(store.load_session(id).await.unwrap().title, "generated");
+    assert_eq!(store.load_channel(id).await.unwrap().title, "generated");
 
     // After the swap the old expectation no longer matches, so a repeated
     // (racing) write cannot clobber a manual rename in between.
@@ -579,17 +579,17 @@ async fn set_title_if_swaps_only_when_title_is_unchanged() {
             .await
             .unwrap()
     );
-    assert_eq!(store.load_session(id).await.unwrap().title, "manual rename");
+    assert_eq!(store.load_channel(id).await.unwrap().title, "manual rename");
 }
 
 #[tokio::test]
-async fn search_finds_messages_across_sessions_ranked() {
+async fn search_finds_messages_across_channels_ranked() {
     let mut store = Store::open_in_memory().await.unwrap();
     let s1 = store
-        .create_session("rust", None, None, None)
+        .create_channel("rust", None, None, None)
         .await
         .unwrap();
-    let s2 = store.create_session("sql", None, None, None).await.unwrap();
+    let s2 = store.create_channel("sql", None, None, None).await.unwrap();
 
     store
         .append_message(s1, None, Role::User, "how does tokio spawn tasks?")
@@ -618,13 +618,13 @@ async fn search_finds_messages_across_sessions_ranked() {
 
     let hits = store.search_messages("tokio", 10).await.unwrap();
     assert_eq!(hits.len(), 2, "both tokio messages match");
-    assert!(hits.iter().all(|h| h.session_id == s1));
+    assert!(hits.iter().all(|h| h.channel_id == s1));
     assert!(hits[0].score >= hits[1].score, "ranked by relevance");
 
     let hits = store.search_messages("sqlite", 10).await.unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].session_id, s2);
-    assert_eq!(hits[0].session_title, "sql");
+    assert_eq!(hits[0].channel_id, s2);
+    assert_eq!(hits[0].channel_title, "sql");
     assert_eq!(hits[0].content, "how does sqlite index rows?");
     assert_eq!(hits[0].seq, 0);
     assert!(matches!(hits[0].role, shuvarie_db::MsgRole::User));
@@ -633,7 +633,7 @@ async fn search_finds_messages_across_sessions_ranked() {
 #[tokio::test]
 async fn search_is_case_insensitive_and_empty_query_no_match() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     store
         .append_message(id, None, Role::User, "Rust borrow checker")
         .await
@@ -650,7 +650,7 @@ async fn search_is_case_insensitive_and_empty_query_no_match() {
 #[tokio::test]
 async fn search_respects_limit_and_delete() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     for i in 0..5 {
         store
             .append_message(id, None, Role::User, &format!("request number {i}"))
@@ -661,9 +661,9 @@ async fn search_respects_limit_and_delete() {
     let hits = store.search_messages("request", 3).await.unwrap();
     assert_eq!(hits.len(), 3);
 
-    store.delete_session(id).await.unwrap();
+    store.delete_channel(id).await.unwrap();
     let hits = store.search_messages("request", 10).await.unwrap();
-    assert!(hits.is_empty(), "deleted sessions leave no hits");
+    assert!(hits.is_empty(), "deleted channels leave no hits");
 }
 
 fn vec_bytes(values: &[f32]) -> Vec<u8> {
@@ -677,12 +677,12 @@ fn vec_bytes(values: &[f32]) -> Vec<u8> {
 #[tokio::test]
 async fn upsert_embedding_roundtrip_and_upsert() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     store
         .append_message(id, None, Role::User, "how do I parse json?")
         .await
         .unwrap();
-    let msg = store.load_session(id).await.unwrap();
+    let msg = store.load_channel(id).await.unwrap();
     let mid = msg.messages[0].id;
 
     store
@@ -701,7 +701,7 @@ async fn upsert_embedding_roundtrip_and_upsert() {
 #[tokio::test]
 async fn missing_embeddings_lists_only_unembedded() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     store
         .append_message(id, None, Role::User, "a")
         .await
@@ -710,7 +710,7 @@ async fn missing_embeddings_lists_only_unembedded() {
         .append_message(id, None, Role::User, "b")
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
 
     store
         .upsert_embedding(loaded.messages[0].id, id, 0, "a", vec_bytes(&[0.5]))
@@ -730,7 +730,7 @@ async fn missing_embeddings_lists_only_unembedded() {
 async fn semantic_search_ranks_by_cosine() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("rust", None, None, None)
+        .create_channel("rust", None, None, None)
         .await
         .unwrap();
     store
@@ -741,7 +741,7 @@ async fn semantic_search_ranks_by_cosine() {
         .append_message(id, None, Role::User, "sqlite index")
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
 
     store
         .upsert_embedding(
@@ -767,7 +767,7 @@ async fn semantic_search_ranks_by_cosine() {
     let hits = store.semantic_search(vec![0.9, 0.1], 10).await.unwrap();
     assert_eq!(hits.len(), 2);
     assert_eq!(hits[0].content, "tokio spawn", "closest vector first");
-    assert_eq!(hits[0].session_title, "rust");
+    assert_eq!(hits[0].channel_title, "rust");
     assert_eq!(hits[0].seq, 0);
     assert!(hits[0].score <= hits[1].score, "distance ascending");
 }
@@ -775,7 +775,7 @@ async fn semantic_search_ranks_by_cosine() {
 #[tokio::test]
 async fn semantic_search_respects_limit_and_delete() {
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     store
         .append_message(id, None, Role::User, "alpha")
         .await
@@ -784,7 +784,7 @@ async fn semantic_search_respects_limit_and_delete() {
         .append_message(id, None, Role::User, "beta")
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     for (i, m) in loaded.messages.iter().enumerate() {
         store
             .upsert_embedding(m.id, id, i as u64, &m.content, vec_bytes(&[i as f32]))
@@ -794,14 +794,14 @@ async fn semantic_search_respects_limit_and_delete() {
 
     assert_eq!(store.semantic_search(vec![0.0], 1).await.unwrap().len(), 1);
 
-    store.delete_session(id).await.unwrap();
+    store.delete_channel(id).await.unwrap();
     assert!(
         store
             .semantic_search(vec![0.0], 10)
             .await
             .unwrap()
             .is_empty(),
-        "deleted session leaves no embeddings"
+        "deleted channel leaves no embeddings"
     );
 }
 
@@ -813,52 +813,52 @@ fn now_ms() -> i64 {
 }
 
 #[tokio::test]
-async fn session_lock_acquire_refresh_and_release() {
+async fn channel_lock_acquire_refresh_and_release() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(&dir.path().join("data.db"))
         .await
         .unwrap()
         .with_client_id("a");
     let id = store
-        .create_session("locked", None, None, None)
+        .create_channel("locked", None, None, None)
         .await
         .unwrap();
     let base = now_ms();
 
     assert_eq!(
-        store.acquire_session_lock(id, base).await.unwrap(),
+        store.acquire_channel_lock(id, base).await.unwrap(),
         LockAcquire::Acquired
     );
     assert_eq!(
-        store.acquire_session_lock(id, base + 5_000).await.unwrap(),
+        store.acquire_channel_lock(id, base + 5_000).await.unwrap(),
         LockAcquire::Ours
     );
 
-    store.release_session_lock(id).await.unwrap();
+    store.release_channel_lock(id).await.unwrap();
     assert_eq!(
-        store.acquire_session_lock(id, base + 6_000).await.unwrap(),
+        store.acquire_channel_lock(id, base + 6_000).await.unwrap(),
         LockAcquire::Acquired
     );
 }
 
 #[tokio::test]
-async fn session_lock_held_until_ttl_then_takeover() {
+async fn channel_lock_held_until_ttl_then_takeover() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data.db");
     let id = {
         let mut a = Store::open(&path).await.unwrap().with_client_id("a");
-        let id = a.create_session("held", None, None, None).await.unwrap();
-        a.acquire_session_lock(id, now_ms()).await.unwrap();
+        let id = a.create_channel("held", None, None, None).await.unwrap();
+        a.acquire_channel_lock(id, now_ms()).await.unwrap();
         id
     };
 
     let mut b = Store::open(&path).await.unwrap().with_client_id("b");
     assert_eq!(
-        b.acquire_session_lock(id, now_ms()).await.unwrap(),
+        b.acquire_channel_lock(id, now_ms()).await.unwrap(),
         LockAcquire::Held
     );
     assert_eq!(
-        b.acquire_session_lock(id, now_ms() + SESSION_LOCK_TTL_MS + 1)
+        b.acquire_channel_lock(id, now_ms() + CHANNEL_LOCK_TTL_MS + 1)
             .await
             .unwrap(),
         LockAcquire::Acquired,
@@ -867,23 +867,23 @@ async fn session_lock_held_until_ttl_then_takeover() {
 }
 
 #[tokio::test]
-async fn touch_session_lock_reports_lost_lock() {
+async fn touch_channel_lock_reports_lost_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data.db");
     let id = {
         let mut a = Store::open(&path).await.unwrap().with_client_id("a");
-        let id = a.create_session("stale", None, None, None).await.unwrap();
-        a.acquire_session_lock(id, now_ms() - SESSION_LOCK_TTL_MS - 1)
+        let id = a.create_channel("stale", None, None, None).await.unwrap();
+        a.acquire_channel_lock(id, now_ms() - CHANNEL_LOCK_TTL_MS - 1)
             .await
             .unwrap();
         id
     };
 
     let mut b = Store::open(&path).await.unwrap().with_client_id("b");
-    b.acquire_session_lock(id, now_ms()).await.unwrap();
+    b.acquire_channel_lock(id, now_ms()).await.unwrap();
 
     let mut a = Store::open(&path).await.unwrap().with_client_id("a");
-    assert!(!a.touch_session_lock(id, now_ms()).await.unwrap());
+    assert!(!a.touch_channel_lock(id, now_ms()).await.unwrap());
 }
 
 #[tokio::test]
@@ -893,24 +893,24 @@ async fn locked_by_other_reflects_holder_and_ttl() {
     let base = now_ms();
     let id = {
         let mut a = Store::open(&path).await.unwrap().with_client_id("a");
-        let id = a.create_session("held", None, None, None).await.unwrap();
-        a.acquire_session_lock(id, base).await.unwrap();
+        let id = a.create_channel("held", None, None, None).await.unwrap();
+        a.acquire_channel_lock(id, base).await.unwrap();
         id
     };
 
     let mut b = Store::open(&path).await.unwrap().with_client_id("b");
     assert!(b.locked_by_other(id, base + 1_000).await.unwrap());
     assert!(
-        !b.locked_by_other(id, base + SESSION_LOCK_TTL_MS + 1)
+        !b.locked_by_other(id, base + CHANNEL_LOCK_TTL_MS + 1)
             .await
             .unwrap()
     );
 
-    b.acquire_session_lock(id, base + SESSION_LOCK_TTL_MS + 2)
+    b.acquire_channel_lock(id, base + CHANNEL_LOCK_TTL_MS + 2)
         .await
         .unwrap();
     assert!(
-        !b.locked_by_other(id, base + SESSION_LOCK_TTL_MS + 2)
+        !b.locked_by_other(id, base + CHANNEL_LOCK_TTL_MS + 2)
             .await
             .unwrap(),
         "own lock"
@@ -919,52 +919,52 @@ async fn locked_by_other_reflects_holder_and_ttl() {
     let mut anonymous = Store::open(&path).await.unwrap();
     assert!(
         anonymous
-            .locked_by_other(id, base + SESSION_LOCK_TTL_MS + 3)
+            .locked_by_other(id, base + CHANNEL_LOCK_TTL_MS + 3)
             .await
             .unwrap()
     );
 }
 
 #[tokio::test]
-async fn list_sessions_reports_in_use_for_other_clients() {
+async fn list_channels_reports_in_use_for_other_clients() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data.db");
     let (s1, s2) = {
         let mut a = Store::open(&path).await.unwrap().with_client_id("a");
-        let s1 = a.create_session("a", None, None, None).await.unwrap();
-        let s2 = a.create_session("b", None, None, None).await.unwrap();
-        a.acquire_session_lock(s1, now_ms()).await.unwrap();
+        let s1 = a.create_channel("a", None, None, None).await.unwrap();
+        let s2 = a.create_channel("b", None, None, None).await.unwrap();
+        a.acquire_channel_lock(s1, now_ms()).await.unwrap();
         (s1, s2)
     };
 
     let mut b = Store::open(&path).await.unwrap().with_client_id("b");
-    b.acquire_session_lock(s2, now_ms()).await.unwrap();
-    let list = b.list_sessions().await.unwrap();
-    let in_use = |list: &[shuvarie_db::SessionSummary], id: uuid::Uuid| {
+    b.acquire_channel_lock(s2, now_ms()).await.unwrap();
+    let list = b.list_channels().await.unwrap();
+    let in_use = |list: &[shuvarie_db::ChannelSummary], id: uuid::Uuid| {
         list.iter().find(|s| s.id == id).unwrap().in_use
     };
     assert!(in_use(&list, s1), "other client's lock shows as in use");
     assert!(!in_use(&list, s2), "own lock never shows as in use");
 
     let mut anonymous = Store::open(&path).await.unwrap();
-    let list = anonymous.list_sessions().await.unwrap();
+    let list = anonymous.list_channels().await.unwrap();
     assert!(in_use(&list, s1));
     assert!(in_use(&list, s2));
 }
 
 #[tokio::test]
-async fn delete_session_clears_lock() {
+async fn delete_channel_clears_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data.db");
     let id = {
         let mut a = Store::open(&path).await.unwrap().with_client_id("a");
-        let id = a.create_session("doomed", None, None, None).await.unwrap();
-        a.acquire_session_lock(id, now_ms()).await.unwrap();
+        let id = a.create_channel("doomed", None, None, None).await.unwrap();
+        a.acquire_channel_lock(id, now_ms()).await.unwrap();
         id
     };
 
     let mut b = Store::open(&path).await.unwrap().with_client_id("b");
-    b.delete_session(id).await.unwrap();
+    b.delete_channel(id).await.unwrap();
     assert!(!b.locked_by_other(id, now_ms()).await.unwrap());
 }
 
@@ -972,7 +972,7 @@ async fn delete_session_clears_lock() {
 async fn tree_messages_round_trip_with_parents_and_leaf() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("tree", None, None, None)
+        .create_channel("tree", None, None, None)
         .await
         .unwrap();
 
@@ -998,7 +998,7 @@ async fn tree_messages_round_trip_with_parents_and_leaf() {
         .unwrap();
     store.set_active_leaf(id, Some(assistant.id)).await.unwrap();
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.leaf_id, Some(assistant.id));
     assert_eq!(loaded.messages[0].parent_id, None);
     assert_eq!(loaded.messages[1].parent_id, Some(user.id));
@@ -1008,7 +1008,7 @@ async fn tree_messages_round_trip_with_parents_and_leaf() {
 async fn set_message_parent_reparents_and_persists() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("fork", None, None, None)
+        .create_channel("fork", None, None, None)
         .await
         .unwrap();
     let first = store
@@ -1028,7 +1028,7 @@ async fn set_message_parent_reparents_and_persists() {
         .await
         .unwrap();
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].parent_id, Some(summary.id));
     assert!(loaded.messages[2].summary);
     assert_eq!(loaded.messages[0].parent_id, None);
@@ -1038,7 +1038,7 @@ async fn set_message_parent_reparents_and_persists() {
 async fn delete_branch_removes_subtree_with_tool_calls() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("branch", None, None, None)
+        .create_channel("branch", None, None, None)
         .await
         .unwrap();
     let root = store
@@ -1105,7 +1105,7 @@ async fn delete_branch_removes_subtree_with_tool_calls() {
     let removed = store.delete_branch(id, forked.id).await.unwrap();
     assert_eq!(removed, vec![forked.id, forked_assistant.id]);
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages.len(), 2, "kept root + kept assistant");
     assert_eq!(loaded.leaf_id, Some(kept.id));
     assert!(loaded.tool_calls.is_empty(), "subtree tool calls removed");
@@ -1115,7 +1115,7 @@ async fn delete_branch_removes_subtree_with_tool_calls() {
 async fn set_active_leaf_is_clearable() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("leaf", None, None, None)
+        .create_channel("leaf", None, None, None)
         .await
         .unwrap();
     let user = store
@@ -1124,18 +1124,18 @@ async fn set_active_leaf_is_clearable() {
         .unwrap();
     store.set_active_leaf(id, Some(user.id)).await.unwrap();
     store.set_active_leaf(id, None).await.unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(
         loaded.leaf_id,
         Some(shuvarie_db::EMPTY_LEAF),
         "a cleared leaf stores the EMPTY_LEAF sentinel"
     );
-    let before = store.list_sessions().await.unwrap()[0].updated_at_epoch_ms;
+    let before = store.list_channels().await.unwrap()[0].updated_at_epoch_ms;
     store.set_active_leaf(id, Some(user.id)).await.unwrap();
     assert_eq!(
-        store.list_sessions().await.unwrap()[0].updated_at_epoch_ms,
+        store.list_channels().await.unwrap()[0].updated_at_epoch_ms,
         before,
-        "leaf writes must not reorder the session list"
+        "leaf writes must not reorder the channel list"
     );
 }
 
@@ -1143,7 +1143,7 @@ async fn set_active_leaf_is_clearable() {
 async fn appends_advance_the_active_leaf() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("leaf", None, None, None)
+        .create_channel("leaf", None, None, None)
         .await
         .unwrap();
 
@@ -1151,7 +1151,7 @@ async fn appends_advance_the_active_leaf() {
         .append_message(id, None, Role::User, "hi")
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.leaf_id, Some(user.id), "an append becomes the tip");
 
     store.set_active_leaf(id, None).await.unwrap();
@@ -1175,7 +1175,7 @@ async fn appends_advance_the_active_leaf() {
         .append_summary(id, Some(assistant.id), "so far")
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(
         loaded.leaf_id,
         Some(summary.id),
@@ -1187,15 +1187,15 @@ async fn appends_advance_the_active_leaf() {
 async fn set_scene_persists_and_clears() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("scenes", Some("ollama"), Some("m"), Some("Plan"))
+        .create_channel("scenes", Some("ollama"), Some("m"), Some("Plan"))
         .await
         .unwrap();
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.scene.as_deref(), Some("Plan"));
 
     store.set_scene(id, None).await.unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.scene, None, "the built-in default stores NULL");
 }
 
@@ -1206,7 +1206,7 @@ async fn set_scene_persists_and_clears() {
 async fn message_duration_and_attribution_round_trip_as_optional() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("timing", None, None, None)
+        .create_channel("timing", None, None, None)
         .await
         .unwrap();
     let user = store
@@ -1240,7 +1240,7 @@ async fn message_duration_and_attribution_round_trip_as_optional() {
     assert_eq!(reply.model_code.as_deref(), Some("acme/model-x"));
     assert_eq!(reply.scene.as_deref(), Some("Plan"));
 
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].duration_ms, Some(12_400));
     assert_eq!(
         loaded.messages[1].model_code.as_deref(),
@@ -1264,7 +1264,7 @@ async fn message_duration_and_attribution_round_trip_as_optional() {
         )
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].duration_ms, Some(900));
     assert_eq!(loaded.messages[1].model_code, None);
 
@@ -1283,6 +1283,6 @@ async fn message_duration_and_attribution_round_trip_as_optional() {
         )
         .await
         .unwrap();
-    let loaded = store.load_session(id).await.unwrap();
+    let loaded = store.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].duration_ms, None, "NULL, not a real 0");
 }

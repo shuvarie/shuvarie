@@ -7,7 +7,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 
-use shuvarie_db::{LockAcquire, SESSION_LOCK_HEARTBEAT_MS, Store};
+use shuvarie_db::{CHANNEL_LOCK_HEARTBEAT_MS, LockAcquire, Store};
 use shuvarie_llm::{ChatMsg, DeviceCodeHandler, FileChange, ProviderClient, TokenUsage};
 
 use crate::command::Command;
@@ -224,13 +224,13 @@ fn shows_progress(item: &shuvarie_llm::StreamItem) -> bool {
 
 /// Which session (if any) to load when the core task starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StartupSession {
+pub enum StartupChannel {
     #[default]
     None,
     /// Resume the most recently updated session (`-c` / `--current`).
     MostRecent,
-    /// Resume the session with the given UUID (`-s` / `--session`).
-    Session(uuid::Uuid),
+    /// Resume the channel with the given UUID (`-s` / `--session`).
+    Channel(uuid::Uuid),
 }
 
 /// Shared state owned by the core task's run loop, threaded through the
@@ -300,7 +300,7 @@ pub async fn run(
     config: Config,
     connections: Connections,
     store: Store,
-    startup: StartupSession,
+    startup: StartupChannel,
     config_path: Option<PathBuf>,
     connections_path: Option<PathBuf>,
     permissions: Arc<crate::permissions::Permissions>,
@@ -428,7 +428,7 @@ pub async fn run(
     lsp_pump_tick.reset();
 
     let mut lock_beat =
-        tokio::time::interval(std::time::Duration::from_millis(SESSION_LOCK_HEARTBEAT_MS));
+        tokio::time::interval(std::time::Duration::from_millis(CHANNEL_LOCK_HEARTBEAT_MS));
     lock_beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     lock_beat.reset();
 
@@ -1031,7 +1031,7 @@ pub async fn run(
                             }
                         }
                     }
-                    Command::ListSessions => match ctx.store.list_sessions().await {
+                    Command::ListSessions => match ctx.store.list_channels().await {
                         Ok(sessions) => {
                             let _ = ctx.event_tx.send(Event::SessionsLoaded { sessions }).await;
                         }
@@ -1160,7 +1160,7 @@ pub async fn run(
                         }
                         pending_retry = None;
                         turn_retries = 0;
-                        match ctx.store.acquire_session_lock(id, now_ms()).await {
+                        match ctx.store.acquire_channel_lock(id, now_ms()).await {
                             Ok(LockAcquire::Held) => {
                                 let _ = ctx.event_tx.send(Event::SessionLocked { id }).await;
                                 continue;
@@ -1176,7 +1176,7 @@ pub async fn run(
                         clear_steered(&mut steered, &ctx.steer, &ctx.event_tx).await;
                         dismiss_pending_questions(&mut pending_questions);
                         dismiss_pending_permissions(&mut pending_permissions);
-                        match ctx.store.load_session(id).await {
+                        match ctx.store.load_channel(id).await {
                             Ok(stored) => {
                                 let loaded = Session::from_stored(stored);
                                 ctx.session = Some(Arc::new(Mutex::new(loaded.clone())));
@@ -1301,7 +1301,7 @@ pub async fn run(
                         pending_retry = None;
                         turn_retries = 0;
                         clear_steered(&mut steered, &ctx.steer, &ctx.event_tx).await;
-                        match ctx.store.delete_session(id).await {
+                        match ctx.store.delete_channel(id).await {
                             Ok(()) => {
                                 if ctx.locked_session == Some(id) {
                                     ctx.locked_session = None;
@@ -1465,7 +1465,7 @@ pub async fn run(
                                 continue;
                             }
                         };
-                        match ctx.store.load_session(sid).await {
+                        match ctx.store.load_channel(sid).await {
                             Ok(stored) => {
                                 let session = Session::from_stored(stored);
                                 if rewound {
@@ -1501,7 +1501,7 @@ pub async fn run(
                     Command::OpenTree => {
                         let Some(s) = &ctx.session else { continue; };
                         let Some(sid) = s.lock().await.id else { continue; };
-                        match ctx.store.load_session(sid).await {
+                        match ctx.store.load_channel(sid).await {
                             Ok(stored) => {
                                 let _ = ctx
                                     .event_tx
@@ -1809,7 +1809,7 @@ pub async fn run(
             }
             _ = lock_beat.tick() => {
                 if let Some(id) = ctx.locked_session {
-                    match ctx.store.touch_session_lock(id, now_ms()).await {
+                    match ctx.store.touch_channel_lock(id, now_ms()).await {
                         Ok(true) => {}
                         Ok(false) => {
                             ctx.locked_session = None;
@@ -2006,7 +2006,7 @@ fn now_ms() -> i64 {
 
 async fn release_active_lock(ctx: &mut CoreCtx) {
     if let Some(id) = ctx.locked_session.take() {
-        let _ = ctx.store.release_session_lock(id).await;
+        let _ = ctx.store.release_channel_lock(id).await;
     }
 }
 
@@ -2427,7 +2427,7 @@ fn spawn_title_draft(
 /// stored leaf, with [`shuvarie_db::EMPTY_LEAF`] meaning a cleared path (an
 /// empty chain) and the newest message as a fallback for legacy unset or
 /// dangling leaves. The `seen` guard makes a corrupt parent cycle terminate.
-fn chain_of(stored: &shuvarie_db::StoredSession) -> Vec<u64> {
+fn chain_of(stored: &shuvarie_db::StoredChannel) -> Vec<u64> {
     let by_id: std::collections::HashMap<u64, Option<u64>> = stored
         .messages
         .iter()
@@ -2455,7 +2455,7 @@ fn chain_of(stored: &shuvarie_db::StoredSession) -> Vec<u64> {
 /// Whether `needle` (usually the active leaf) lies in the subtree rooted at
 /// `root_id`.
 fn subtree_contains(
-    stored: &shuvarie_db::StoredSession,
+    stored: &shuvarie_db::StoredChannel,
     root_id: u64,
     needle: Option<u64>,
 ) -> bool {
@@ -2492,7 +2492,7 @@ async fn delete_branch(
     node: u64,
 ) -> Result<Option<bool>, String> {
     let stored = store
-        .load_session(session_id)
+        .load_channel(session_id)
         .await
         .map_err(|e| e.to_string())?;
     let Some(parent) = stored
@@ -2538,7 +2538,7 @@ async fn fork_session(
     event_tx: &Sender<Event>,
 ) -> Result<Option<String>, String> {
     let stored = store
-        .load_session(session_id)
+        .load_channel(session_id)
         .await
         .map_err(|e| e.to_string())?;
     let by_id: HashMap<u64, &shuvarie_db::StoredMessage> =
@@ -2696,7 +2696,7 @@ async fn compact_active_path(
     events: Option<&Sender<Event>>,
 ) -> Result<bool, String> {
     let stored = store
-        .load_session(session_id)
+        .load_channel(session_id)
         .await
         .map_err(|e| e.to_string())?;
     let chain = chain_of(&stored);
@@ -2751,7 +2751,7 @@ async fn compact_active_path(
 async fn reload_session(ctx: &mut CoreCtx, session_id: uuid::Uuid) -> Result<Session, String> {
     let stored = ctx
         .store
-        .load_session(session_id)
+        .load_channel(session_id)
         .await
         .map_err(|e| e.to_string())?;
     let loaded = Session::from_stored(stored);
@@ -2867,7 +2867,7 @@ impl CoreCtx {
                 let scene = guard.scene.take().or_else(|| self.scenes.default.clone());
                 match self
                     .store
-                    .create_session(
+                    .create_channel(
                         &title,
                         self.connections
                             .active
@@ -2889,7 +2889,7 @@ impl CoreCtx {
                         // announced: the first request injects no interlude
                         // for it.
                         guard.announced_scene = scene.clone();
-                        match self.store.acquire_session_lock(id, now_ms()).await {
+                        match self.store.acquire_channel_lock(id, now_ms()).await {
                             Ok(LockAcquire::Acquired | LockAcquire::Ours) => {
                                 self.locked_session = Some(id);
                             }
@@ -3206,7 +3206,7 @@ impl CoreCtx {
                     }
                 },
                 // No row yet (a pre-picked scene before its first turn):
-                // the first turn's `create_session` records the scene, so
+                // the first turn's `create_channel` records the scene, so
                 // the mirror simply follows.
                 None => s.lock().await.announced_scene = stored_scene.clone(),
             }
@@ -3529,7 +3529,7 @@ impl CoreCtx {
         let Some(sid) = s.lock().await.id else {
             return;
         };
-        let loaded = match self.store.load_session(sid).await {
+        let loaded = match self.store.load_channel(sid).await {
             Ok(stored) => Session::from_stored(stored),
             Err(_) => return,
         };
@@ -3608,11 +3608,11 @@ async fn load_startup_session(
     session: &mut Option<Arc<Mutex<Session>>>,
     locked: &mut Option<uuid::Uuid>,
     event_tx: &Sender<Event>,
-    startup: StartupSession,
+    startup: StartupChannel,
 ) {
     let stored = match startup {
-        StartupSession::None => return,
-        StartupSession::MostRecent => match store.most_recent_session().await {
+        StartupChannel::None => return,
+        StartupChannel::MostRecent => match store.most_recent_channel().await {
             Ok(stored) => stored,
             Err(e) => {
                 let _ = event_tx
@@ -3623,7 +3623,7 @@ async fn load_startup_session(
                 return;
             }
         },
-        StartupSession::Session(id) => match store.load_session(id).await {
+        StartupChannel::Channel(id) => match store.load_channel(id).await {
             Ok(stored) => Some(stored),
             Err(e) => {
                 let _ = event_tx
@@ -3637,7 +3637,7 @@ async fn load_startup_session(
     };
     let Some(stored) = stored else { return };
     let id = stored.id;
-    match store.acquire_session_lock(id, now_ms()).await {
+    match store.acquire_channel_lock(id, now_ms()).await {
         Ok(LockAcquire::Held) => {
             let _ = event_tx.send(Event::SessionLocked { id }).await;
             return;
@@ -4760,7 +4760,7 @@ async fn stream_stream_to_events(
 /// message indices matching the walked path slice so the transcript
 /// serializer can attach them to their messages.
 fn span_tool_records(
-    stored: &shuvarie_db::StoredSession,
+    stored: &shuvarie_db::StoredChannel,
     chain_index: &std::collections::HashMap<u64, usize>,
     span: std::ops::Range<usize>,
 ) -> Vec<crate::tool_record::ToolRecord> {
@@ -5081,10 +5081,10 @@ async fn export_session(
     session_id: uuid::Uuid,
     path: Option<&std::path::Path>,
 ) -> shuvarie_db::Result<std::path::PathBuf> {
-    let stored = store.load_session(session_id).await?;
-    let mut file = shuvarie_db::SessionFile::from_stored(&stored);
+    let stored = store.load_channel(session_id).await?;
+    let mut file = shuvarie_db::ChannelFile::from_stored(&stored);
     store.hydrate_attachment_blobs(&mut file).await?;
-    let path = shuvarie_db::session_file::resolve_export_path(path, session_id);
+    let path = shuvarie_db::channel_file::resolve_export_path(path, session_id);
     file.write_json(&path)?;
     Ok(path)
 }

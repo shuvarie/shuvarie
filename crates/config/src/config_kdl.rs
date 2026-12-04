@@ -603,13 +603,28 @@ fn parse_sidebar(input: &str, node: &KdlNode) -> Result<Option<SidebarPref>> {
 }
 
 fn parse_db(node: &KdlNode, input: &str) -> Result<DbConfig> {
+    let mut path = None;
     let mut global_store = None;
     for child in child_nodes(node) {
-        if child.name().value() == "global-store" {
-            set_once(input, child, &mut global_store, scalar_bool(input, child))?;
+        match child.name().value() {
+            "path" => set_once(input, child, &mut path, scalar_string(input, child))?,
+            "global-store" => {
+                set_once(input, child, &mut global_store, scalar_bool(input, child))?;
+            }
+            other => {
+                return Err(node_error(
+                    input,
+                    child,
+                    format!("unknown node `{other}` in `db` (expected `path` or `global-store`)"),
+                    None,
+                ));
+            }
         }
     }
     let mut config = DbConfig::default();
+    if let Some(value) = path {
+        config.path = Some(value);
+    }
     if let Some(value) = global_store {
         config.global_store = value;
     }
@@ -3822,6 +3837,11 @@ fn attachments_node(cfg: &AttachmentsConfig) -> Option<KdlNode> {
 fn db_node(cfg: &DbConfig) -> Option<KdlNode> {
     let defaults = DbConfig::default();
     let mut children = Vec::new();
+    if cfg.path != defaults.path
+        && let Some(path) = &cfg.path
+    {
+        children.push(value_node("path", path.as_str()));
+    }
     if cfg.global_store != defaults.global_store {
         children.push(value_node("global-store", cfg.global_store));
     }

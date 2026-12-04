@@ -51,7 +51,7 @@ use super::session::{
 use super::session_picker::{SessionPicker, SessionPickerEffect, SessionPickerMessage};
 use super::sidebar::SidebarMessage;
 use super::spinner::SpinnerKind;
-use super::tabs::{self, Staged, Tab, TabBarEntry, TabId};
+use super::tabs::{self, ChannelId, Staged, Tab, TabBarEntry};
 use super::theme;
 use super::theme_picker::{ThemePicker, ThemePickerEffect, ThemePickerMessage};
 use super::title::{TitleEffect, TitleMessage, TitlePopup};
@@ -121,7 +121,7 @@ pub enum AppMessage {
     /// to that tab even while another is on screen (see [`App::apply_to_tab`]).
     /// Boxed: the session messages are far larger than any other variant.
     Tab {
-        tab: TabId,
+        tab: ChannelId,
         msg: Box<AppMessage>,
     },
     /// Move to the next (`Alt+Right`) or previous (`Alt+Left`) tab, wrapping at
@@ -162,7 +162,7 @@ pub enum AppMessage {
     },
     /// Drop a closed tab from the strip (the loop has already stopped its core).
     TabClosed {
-        id: TabId,
+        id: ChannelId,
     },
     Tree(TreeMessage),
     Scene(scene::SceneMessage),
@@ -217,7 +217,7 @@ pub enum AppMessage {
         error: String,
     },
     SessionsLoaded {
-        sessions: Vec<shuvarie_core::SessionSummary>,
+        sessions: Vec<shuvarie_core::ChannelSummary>,
     },
     /// The freshly loaded session tree for the `/tree` popup.
     SessionTree {
@@ -291,7 +291,7 @@ pub enum AppMessage {
 
 impl AppMessage {
     /// [`AppMessage::Tab`], boxed.
-    fn for_tab(tab: TabId, msg: AppMessage) -> Self {
+    fn for_tab(tab: ChannelId, msg: AppMessage) -> Self {
         Self::Tab {
             tab,
             msg: Box::new(msg),
@@ -312,7 +312,7 @@ pub enum AppEffect {
     /// Stop a tab's agent and drop the tab. The render loop removes the App's
     /// sender first, then drops its own and waits for the core to finish.
     CloseTab {
-        id: TabId,
+        id: ChannelId,
     },
     /// Launch the OAuth verification URL in the platform browser.
     OpenBrowser(String),
@@ -339,7 +339,7 @@ pub struct App {
     /// staged into `session`.
     pub tabs: Vec<Tab>,
     /// The tab whose screen is staged into `session`.
-    active: TabId,
+    active: ChannelId,
     /// The next id to hand out. Ids are never reused, so a message still in
     /// flight for a closed tab can never land in its successor.
     next_tab_id: usize,
@@ -347,7 +347,7 @@ pub struct App {
     /// staged into the working slots, so `active` no longer describes what is
     /// there. Handlers that would act on app-wide UI — a picker, a popup — check
     /// this before doing so.
-    staged_tab: Option<TabId>,
+    staged_tab: Option<ChannelId>,
     /// The `[ui]` prefs a newly opened tab's screen is built from, so a second
     /// tab looks exactly like the first.
     ui: UiPrefs,
@@ -423,7 +423,7 @@ pub struct App {
     /// so it can register that tab's core. An outbox rather than a return value
     /// because `update` hands back one effect slot, which the switch may already
     /// be using.
-    opened_tab: Option<TabId>,
+    opened_tab: Option<ChannelId>,
     quit: bool,
 }
 
@@ -696,7 +696,7 @@ impl App {
         let notify = ui.notify.clone();
         // The first tab: the workspace the process was started in, driven by the
         // core `main` already spawned.
-        let first_tab = TabId::new(0);
+        let first_tab = ChannelId::new(0);
         let root = workspace.path.clone();
         let screen = build_screen(
             &ui,
@@ -815,7 +815,7 @@ impl App {
     /// switching parks the outgoing tab's screen (with its scene, and with its
     /// core's sender going to `ctx`) back into the strip while staging the
     /// incoming one. Pure — the caller persists any scroll position first.
-    fn set_active(&mut self, id: TabId) {
+    fn set_active(&mut self, id: ChannelId) {
         if id == self.active {
             return;
         }
@@ -907,7 +907,7 @@ impl App {
     /// *its* chat pane, its session row lands in *its* screen, and the commands
     /// its handlers send go to *its* core. A message for a tab that has since
     /// been closed is dropped — a turn in flight is not an error.
-    fn apply_to_tab(&mut self, tab: TabId, msg: AppMessage) -> Option<AppEffect> {
+    fn apply_to_tab(&mut self, tab: ChannelId, msg: AppMessage) -> Option<AppEffect> {
         if tab == self.active {
             return self.update(msg);
         }
@@ -923,14 +923,14 @@ impl App {
     /// The tab whose core the process spawned at startup. A tab opened later
     /// reports through its own receiver; this one's events are the only ones the
     /// render loop reads, so they are tagged with this id.
-    pub fn first_tab(&self) -> TabId {
+    pub fn first_tab(&self) -> ChannelId {
         self.tabs.first().map_or(self.active, |tab| tab.id)
     }
 
     /// The scene a tab starts its sessions under, read from whichever copy is
     /// authoritative: the working slot for the active tab, the parked tab
     /// otherwise.
-    fn tab_scene_default(&self, tab: TabId) -> Option<String> {
+    fn tab_scene_default(&self, tab: ChannelId) -> Option<String> {
         if tab == self.active {
             return self.scene_default.clone();
         }
@@ -949,8 +949,8 @@ impl App {
         &mut self,
         root: PathBuf,
         cmd_tx: Sender<shuvarie_core::Command>,
-    ) -> TabId {
-        let id = TabId::new(self.next_tab_id);
+    ) -> ChannelId {
+        let id = ChannelId::new(self.next_tab_id);
         self.next_tab_id += 1;
         let screen = build_screen(
             &self.ui,
@@ -977,7 +977,7 @@ impl App {
     /// Drops `id` from the strip, switching away first when it is the tab on
     /// screen. Its core is stopped by the render loop, which removes the App's
     /// sender here and then drops its own.
-    fn close_tab(&mut self, id: TabId) {
+    fn close_tab(&mut self, id: ChannelId) {
         let Some(position) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
@@ -1039,7 +1039,7 @@ impl App {
     /// The tab the last [`AppMessage::TabOpened`] created, so the render loop can
     /// register the core that was spawned for it. `None` once taken, and after a
     /// tab that failed to open.
-    pub fn take_opened_tab(&mut self) -> Option<TabId> {
+    pub fn take_opened_tab(&mut self) -> Option<ChannelId> {
         self.opened_tab.take()
     }
 
@@ -1558,7 +1558,7 @@ impl App {
     /// wrapped and routed there even while another tab is on screen. The few
     /// events about the *user's* setup rather than a tab's agent stay app-wide
     /// (see [`core_event_is_global`]).
-    fn map_core_event(&self, tab: TabId, event: CoreEvent) -> Option<AppMessage> {
+    fn map_core_event(&self, tab: ChannelId, event: CoreEvent) -> Option<AppMessage> {
         let scoped = !core_event_is_global(&event);
         let msg = self.map_core_message(tab, event)?;
         Some(if scoped {
@@ -1571,7 +1571,7 @@ impl App {
     /// The one-to-one mapping from a core event to the message it means. Tab
     /// identity is added around it by [`App::map_core_event`]; only the arms that
     /// read per-tab state need it here.
-    fn map_core_message(&self, tab: TabId, core_ev: CoreEvent) -> Option<AppMessage> {
+    fn map_core_message(&self, tab: ChannelId, core_ev: CoreEvent) -> Option<AppMessage> {
         match core_ev {
             CoreEvent::Pong => Some(AppMessage::CommandMenu(CommandMenuMessage::Close)),
             CoreEvent::ModelsLoaded {
@@ -6897,8 +6897,8 @@ mod tests {
     }
 
     /// A stored session row, for the picker's list.
-    fn summary(title: &str) -> shuvarie_core::SessionSummary {
-        shuvarie_core::SessionSummary {
+    fn summary(title: &str) -> shuvarie_core::ChannelSummary {
+        shuvarie_core::ChannelSummary {
             id: uuid::Uuid::now_v7(),
             title: title.to_string(),
             message_count: 1,
@@ -6973,7 +6973,7 @@ mod tests {
         let (mut app, _receivers) = app_with_tabs(1);
         let before = app.session.session_id;
         app.update(AppMessage::for_tab(
-            TabId::new(99),
+            ChannelId::new(99),
             AppMessage::SessionCreated {
                 id: uuid::Uuid::now_v7(),
                 title: "gone".into(),

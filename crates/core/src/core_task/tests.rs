@@ -362,7 +362,7 @@ async fn committed_turn_records_model_use_and_broadcasts() {
     let session_shared = session.clone();
     let mut store = Store::open_in_memory().await.unwrap();
     let store_shared = store.clone();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     session.lock().await.id = Some(id);
     let attribution = shuvarie_db::Attribution {
         model_code: Some("test-org/test-model".into()),
@@ -415,7 +415,7 @@ async fn committed_turn_records_model_use_and_broadcasts() {
         saw_used.expect("ModelUsed broadcast"),
         "the session records the same list"
     );
-    let stored: shuvarie_db::StoredSession = store.load_session(id).await.unwrap();
+    let stored: shuvarie_db::StoredChannel = store.load_channel(id).await.unwrap();
     assert_eq!(
         stored.messages[0].model_code.as_deref(),
         Some("test-org/test-model")
@@ -464,7 +464,7 @@ async fn committed_turn_persists_the_last_main_request_usage() {
     let session_shared = session.clone();
     let mut store = Store::open_in_memory().await.unwrap();
     let store_shared = store.clone();
-    let id = store.create_session("t", None, None, None).await.unwrap();
+    let id = store.create_channel("t", None, None, None).await.unwrap();
     session.lock().await.id = Some(id);
     let worker_usage = Arc::new(std::sync::Mutex::new(TokenUsage::default()));
     let turn_state = Arc::new(Mutex::new(TurnState::default()));
@@ -494,7 +494,7 @@ async fn committed_turn_persists_the_last_main_request_usage() {
 
     while event_rx.recv().await.is_some() {}
 
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     let row = &stored.messages[0];
     assert_eq!(
         row.request.total_tokens,
@@ -963,7 +963,7 @@ async fn spawn_stream_core(
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("preempt", None, None, None)
+        .create_channel("preempt", None, None, None)
         .await
         .unwrap();
     session.lock().await.id = Some(id);
@@ -1662,7 +1662,7 @@ async fn steered_prompt_cuts_mid_stream_when_armed_between_actions() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("interleaved", None, None, None)
+        .create_channel("interleaved", None, None, None)
         .await
         .unwrap();
     session.lock().await.id = Some(id);
@@ -1754,7 +1754,7 @@ async fn interrupted_turn_persists_pending_tools_as_killed() {
     let session = Arc::new(Mutex::new(Session::new()));
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
     let mut store = Store::open_in_memory().await.unwrap();
-    let id = store.create_session("cut", None, None, None).await.unwrap();
+    let id = store.create_channel("cut", None, None, None).await.unwrap();
     {
         let mut guard = session.lock().await;
         guard.id = Some(id);
@@ -1764,7 +1764,7 @@ async fn interrupted_turn_persists_pending_tools_as_killed() {
         .append_message(id, None, shuvarie_llm::Role::User, "go")
         .await
         .unwrap();
-    let user_row = store.load_session(id).await.unwrap().messages[0].id;
+    let user_row = store.load_channel(id).await.unwrap().messages[0].id;
     let assistant = store
         .append_message(id, Some(user_row), shuvarie_llm::Role::Assistant, "")
         .await
@@ -1815,7 +1815,7 @@ async fn interrupted_turn_persists_pending_tools_as_killed() {
     )
     .await;
 
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     let killed: Vec<_> = stored.tool_calls.iter().filter(|tc| tc.killed).collect();
     let finished: Vec<_> = stored.tool_calls.iter().filter(|tc| !tc.killed).collect();
     assert_eq!(killed.len(), 1, "the pending call persists as killed");
@@ -1864,7 +1864,7 @@ async fn tool_result_clears_the_pending_call() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("settle", None, None, None)
+        .create_channel("settle", None, None, None)
         .await
         .unwrap();
     session.lock().await.id = Some(id);
@@ -2113,7 +2113,7 @@ async fn committed_turn_reports_and_persists_its_meta() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("timing", None, None, None)
+        .create_channel("timing", None, None, None)
         .await
         .unwrap();
     {
@@ -2208,7 +2208,7 @@ async fn committed_turn_reports_and_persists_its_meta() {
         "duration {duration_ms} covers the turn's clock"
     );
 
-    let loaded = verify.load_session(id).await.unwrap();
+    let loaded = verify.load_channel(id).await.unwrap();
     assert_eq!(loaded.messages[1].duration_ms, Some(duration_ms));
     assert_eq!(
         loaded.messages[1].model_code.as_deref(),
@@ -2232,7 +2232,7 @@ async fn text_runs_seal_at_tool_gaps() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("runs", None, None, None)
+        .create_channel("runs", None, None, None)
         .await
         .unwrap();
     {
@@ -2291,7 +2291,7 @@ async fn text_runs_seal_at_tool_gaps() {
             break;
         }
     }
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     let assistant = &stored.messages[1];
     assert_eq!(assistant.content, "start\n\nresumed");
     assert_eq!(
@@ -2359,7 +2359,7 @@ async fn drive_turn_attempt(
 async fn resumed_attempt_finishes_the_interrupted_reply_row() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("resume", None, None, None)
+        .create_channel("resume", None, None, None)
         .await
         .unwrap();
     let prompt = store
@@ -2406,7 +2406,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
         .unwrap();
 
     let session = Arc::new(Mutex::new(Session::from_stored(
-        store.load_session(id).await.unwrap(),
+        store.load_channel(id).await.unwrap(),
     )));
     let continuation = session
         .lock()
@@ -2441,7 +2441,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
             progressed: true,
         }
     );
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     assert_eq!(
         stored.messages.len(),
         2,
@@ -2482,7 +2482,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
     .await;
     assert_eq!(outcome, StreamOutcome::Finished);
 
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     assert_eq!(
         stored.messages.len(),
         2,
@@ -2545,7 +2545,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
 async fn chain_session() -> (Store, uuid::Uuid, Vec<u64>) {
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("fork", None, None, None)
+        .create_channel("fork", None, None, None)
         .await
         .unwrap();
     let user = store
@@ -2578,7 +2578,7 @@ async fn fork_session_undo_forks_before_the_last_user_prompt() {
         .unwrap();
     assert_eq!(prompt.as_deref(), Some("two"), "the prompt is recalled");
 
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(stored.leaf_id, Some(ids[1]), "the tip walks back to a1");
     assert_eq!(
         stored.messages.len(),
@@ -2596,7 +2596,7 @@ async fn fork_session_at_an_assistant_node_forks_before_it() {
         .await
         .unwrap();
     assert_eq!(prompt.as_deref(), Some("r1"), "the reply is recalled");
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(ids[0]),
@@ -2613,7 +2613,7 @@ async fn fork_session_at_a_user_node_forks_before_it() {
         .await
         .unwrap();
     assert_eq!(prompt.as_deref(), Some("two"), "the prompt is recalled");
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(ids[1]),
@@ -2630,7 +2630,7 @@ async fn fork_session_at_the_root_prompt_starts_over() {
         .await
         .unwrap();
     assert_eq!(prompt.as_deref(), Some("one"));
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(shuvarie_db::EMPTY_LEAF),
@@ -2638,7 +2638,7 @@ async fn fork_session_at_the_root_prompt_starts_over() {
     );
     assert_eq!(stored.messages.len(), 4, "every row stays in the tree");
 
-    let loaded = Session::from_stored(store.load_session(sid).await.unwrap());
+    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert!(
         loaded.messages.is_empty(),
         "a reload of a cleared path shows an empty chat"
@@ -2667,7 +2667,7 @@ async fn fork_session_at_a_summary_node_walks_to_it() {
     .await
     .unwrap();
     assert_eq!(prompt, None, "summary markers carry no recall");
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(stored.leaf_id, Some(summary.id));
 }
 
@@ -2699,14 +2699,14 @@ async fn fork_session_after_a_turn_walks_to_the_reply() {
         .await
         .unwrap();
     assert_eq!(prompt, None, "walk-to forks recall nothing");
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(ids[1]),
         "the tip walks to the reply itself"
     );
 
-    let loaded = Session::from_stored(store.load_session(sid).await.unwrap());
+    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(
         loaded.messages.len(),
         2,
@@ -2737,7 +2737,7 @@ async fn fork_session_without_summarizer_errors_on_summarize() {
 async fn fork_session_undo_on_a_root_only_session_starts_over() {
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("solo", None, None, None)
+        .create_channel("solo", None, None, None)
         .await
         .unwrap();
     store
@@ -2750,7 +2750,7 @@ async fn fork_session_undo_on_a_root_only_session_starts_over() {
         .await
         .unwrap();
     assert_eq!(prompt.as_deref(), Some("only"));
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(shuvarie_db::EMPTY_LEAF),
@@ -2758,7 +2758,7 @@ async fn fork_session_undo_on_a_root_only_session_starts_over() {
     );
     assert_eq!(stored.messages.len(), 1, "the root prompt survives");
 
-    let loaded = Session::from_stored(store.load_session(sid).await.unwrap());
+    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert!(
         loaded.messages.is_empty(),
         "a reload of a cleared path shows an empty chat"
@@ -2768,7 +2768,7 @@ async fn fork_session_undo_on_a_root_only_session_starts_over() {
         .append_message(sid, None, shuvarie_llm::Role::User, "again")
         .await
         .unwrap();
-    let loaded = Session::from_stored(store.load_session(sid).await.unwrap());
+    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(
         loaded.messages.len(),
         1,
@@ -2787,7 +2787,7 @@ async fn delete_branch_on_the_active_path_rewinds_to_the_parent() {
         Some(true),
         "the deleted node sits on the active path"
     );
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(ids[1]),
@@ -2795,7 +2795,7 @@ async fn delete_branch_on_the_active_path_rewinds_to_the_parent() {
     );
     assert_eq!(stored.messages.len(), 2, "the subtree goes with the node");
 
-    let loaded = Session::from_stored(store.load_session(sid).await.unwrap());
+    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(loaded.leaf_id, Some(ids[1]));
     assert_eq!(
         loaded.messages.len(),
@@ -2809,7 +2809,7 @@ async fn delete_branch_at_the_root_empties_the_active_path() {
     let (mut store, sid, ids) = chain_session().await;
     let rewound = delete_branch(&mut store, sid, ids[0]).await.unwrap();
     assert_eq!(rewound, Some(true));
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(shuvarie_db::EMPTY_LEAF),
@@ -2835,7 +2835,7 @@ async fn delete_branch_off_the_active_path_keeps_the_leaf() {
         Some(false),
         "the deleted subtree held no active path node"
     );
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(stored.leaf_id, Some(ids[3]), "the active path is untouched");
     assert_eq!(stored.messages.len(), 4, "only the sibling branch went");
 }
@@ -2847,7 +2847,7 @@ async fn delete_branch_of_an_unknown_node_is_a_no_op() {
         .await
         .unwrap();
     assert_eq!(rewound, None, "a stale node has nothing to delete");
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(stored.messages.len(), 4, "nothing is deleted");
     assert_eq!(stored.leaf_id, Some(ids[3]));
 }
@@ -3112,7 +3112,7 @@ async fn resume_ctx(store: Store, session: Session) -> (CoreCtx, Receiver<Event>
 async fn failed_turn_state() -> (Store, uuid::Uuid, shuvarie_db::StoredMessage) {
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("retry", None, None, None)
+        .create_channel("retry", None, None, None)
         .await
         .unwrap();
     let prompt = store
@@ -3156,7 +3156,7 @@ async fn failed_turn_state() -> (Store, uuid::Uuid, shuvarie_db::StoredMessage) 
         .await
         .unwrap();
     // `append_assistant_message` already pointed the leaf at the partial row.
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     assert_eq!(stored.leaf_id, Some(partial.id));
     (store, sid, partial)
 }
@@ -3208,13 +3208,13 @@ async fn turn_retry_resume_keeps_the_interrupted_partial_branch() {
     // tool call) remain on the active path, and the retried attempt
     // continues the same branch under it instead of forking away.
     let (mut store, sid, partial) = failed_turn_state().await;
-    let session = Session::from_stored(store.load_session(sid).await.unwrap());
+    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.messages.len(), 2, "path counts the partial too");
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 
     ctx.resume_last_turn(ResumeMode::TurnRetry).await;
 
-    let stored = ctx.store.load_session(sid).await.unwrap();
+    let stored = ctx.store.load_channel(sid).await.unwrap();
     // The partial reply and its tool calls survive on the active path.
     let kept = stored
         .messages
@@ -3319,7 +3319,7 @@ async fn retryable_failure_records_a_cut_off_tool_call() {
     // never happened (and blindly re-issuing a side-effecting one).
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("retry", None, None, None)
+        .create_channel("retry", None, None, None)
         .await
         .unwrap();
     store
@@ -3327,7 +3327,7 @@ async fn retryable_failure_records_a_cut_off_tool_call() {
         .await
         .unwrap();
     let session = Arc::new(Mutex::new(Session::from_stored(
-        store.load_session(id).await.unwrap(),
+        store.load_channel(id).await.unwrap(),
     )));
 
     let outcome = drive_turn_attempt(
@@ -3345,7 +3345,7 @@ async fn retryable_failure_records_a_cut_off_tool_call() {
     .await;
     assert!(matches!(outcome, StreamOutcome::RetryableFailure { .. }));
 
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     assert_eq!(stored.messages.len(), 2, "the reply row was created");
     let reply_id = stored.messages[1].id;
     assert!(
@@ -3409,7 +3409,7 @@ async fn a_cooperative_cancel_persists_the_partial_as_interrupted() {
     // reply is a turn the user cut, not a failed attempt, so no retry follows.
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("cancel", None, None, None)
+        .create_channel("cancel", None, None, None)
         .await
         .unwrap();
     store
@@ -3417,7 +3417,7 @@ async fn a_cooperative_cancel_persists_the_partial_as_interrupted() {
         .await
         .unwrap();
     let session = Arc::new(Mutex::new(Session::from_stored(
-        store.load_session(id).await.unwrap(),
+        store.load_channel(id).await.unwrap(),
     )));
 
     let outcome = drive_turn_attempt(
@@ -3436,7 +3436,7 @@ async fn a_cooperative_cancel_persists_the_partial_as_interrupted() {
     .await;
     assert_eq!(outcome, StreamOutcome::Cancelled);
 
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     assert_eq!(stored.messages.len(), 2, "the partial reply was committed");
     let reply = &stored.messages[1];
     assert_eq!(reply.content, "partial");
@@ -3450,7 +3450,7 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
     // worker block the live pane showed instead of losing it.
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("worker", None, None, None)
+        .create_channel("worker", None, None, None)
         .await
         .unwrap();
     store
@@ -3458,7 +3458,7 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
         .await
         .unwrap();
     let session = Arc::new(Mutex::new(Session::from_stored(
-        store.load_session(id).await.unwrap(),
+        store.load_channel(id).await.unwrap(),
     )));
 
     let outcome = drive_turn_attempt(
@@ -3479,7 +3479,7 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
     .await;
     assert_eq!(outcome, StreamOutcome::Cancelled);
 
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     assert_eq!(stored.messages.len(), 2, "the reply row was created");
     let reply_id = stored.messages[1].id;
     assert!(stored.messages[1].interrupted);
@@ -3509,7 +3509,7 @@ async fn a_completed_worker_call_leaves_no_killed_record() {
     // killed record for it.
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
-        .create_session("worker", None, None, None)
+        .create_channel("worker", None, None, None)
         .await
         .unwrap();
     store
@@ -3517,7 +3517,7 @@ async fn a_completed_worker_call_leaves_no_killed_record() {
         .await
         .unwrap();
     let session = Arc::new(Mutex::new(Session::from_stored(
-        store.load_session(id).await.unwrap(),
+        store.load_channel(id).await.unwrap(),
     )));
 
     let outcome = drive_turn_attempt(
@@ -3548,7 +3548,7 @@ async fn a_completed_worker_call_leaves_no_killed_record() {
     .await;
     assert_eq!(outcome, StreamOutcome::Cancelled);
 
-    let stored = store.load_session(id).await.unwrap();
+    let stored = store.load_channel(id).await.unwrap();
     assert_eq!(stored.messages.len(), 2, "the partial reply was committed");
     let reply_id = stored.messages[1].id;
     assert!(
@@ -3567,7 +3567,7 @@ async fn overflow_resume_continues_the_interrupted_row_past_the_summary() {
     // assistant rows.
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("overflow", None, None, None)
+        .create_channel("overflow", None, None, None)
         .await
         .unwrap();
     let u1 = store
@@ -3614,7 +3614,7 @@ async fn overflow_resume_continues_the_interrupted_row_past_the_summary() {
         )
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_session(sid).await.unwrap());
+    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.leaf_id, Some(partial.id));
     assert_eq!(session.summaries.len(), 1, "the path carries the summary");
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
@@ -3665,19 +3665,19 @@ async fn turn_retry_resume_does_not_rewind_past_a_user_tip() {
     // under the prompt as the branch's reply.
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("retry", None, None, None)
+        .create_channel("retry", None, None, None)
         .await
         .unwrap();
     let prompt = store
         .append_message(sid, None, shuvarie_llm::Role::User, "hi")
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_session(sid).await.unwrap());
+    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 
     ctx.resume_last_turn(ResumeMode::TurnRetry).await;
 
-    let stored = ctx.store.load_session(sid).await.unwrap();
+    let stored = ctx.store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(prompt.id),
@@ -3712,7 +3712,7 @@ async fn turn_retry_resume_continues_the_interrupted_reply() {
     // again.
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("retry", None, None, None)
+        .create_channel("retry", None, None, None)
         .await
         .unwrap();
     let u1 = store
@@ -3755,13 +3755,13 @@ async fn turn_retry_resume_continues_the_interrupted_reply() {
         )
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_session(sid).await.unwrap());
+    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.leaf_id, Some(partial.id));
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 
     ctx.resume_last_turn(ResumeMode::TurnRetry).await;
 
-    let stored = ctx.store.load_session(sid).await.unwrap();
+    let stored = ctx.store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(partial.id),
@@ -3802,7 +3802,7 @@ async fn turn_retry_resume_keeps_the_turn_after_an_empty_retry_tip() {
     // bare task as a fresh request and started the whole task over.
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("retry", None, None, None)
+        .create_channel("retry", None, None, None)
         .await
         .unwrap();
     let prompt = store
@@ -3842,13 +3842,13 @@ async fn turn_retry_resume_keeps_the_turn_after_an_empty_retry_tip() {
         )
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_session(sid).await.unwrap());
+    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.leaf_id, Some(empty.id));
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 
     ctx.resume_last_turn(ResumeMode::TurnRetry).await;
 
-    let stored = ctx.store.load_session(sid).await.unwrap();
+    let stored = ctx.store.load_channel(sid).await.unwrap();
     assert_eq!(
         stored.leaf_id,
         Some(empty.id),

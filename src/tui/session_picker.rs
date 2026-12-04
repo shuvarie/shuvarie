@@ -1,7 +1,7 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
 use ratatui::widgets::{List, ListItem, Paragraph};
-use shuvarie_core::SessionSummary;
+use shuvarie_core::ChannelSummary;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
@@ -31,7 +31,7 @@ pub enum SessionPickerEffect {
 
 pub struct SessionPicker {
     pub open: bool,
-    pub sessions: Vec<SessionSummary>,
+    pub sessions: Vec<ChannelSummary>,
     /// The query row the dialog opens with focused; every session's title is
     /// matched against it, best match first.
     pub search: Search,
@@ -83,14 +83,14 @@ impl SessionPicker {
         self.loading = false;
     }
 
-    pub fn set_sessions(&mut self, sessions: Vec<SessionSummary>) {
+    pub fn set_sessions(&mut self, sessions: Vec<ChannelSummary>) {
         self.sessions = sessions;
         self.loading = false;
         self.rebuild();
     }
 
     /// The session the highlight is on. `None` while nothing matches the query.
-    fn selected_session(&self) -> Option<&SessionSummary> {
+    fn selected_session(&self) -> Option<&ChannelSummary> {
         self.matches.get(self.selected).map(|i| &self.sessions[*i])
     }
 
@@ -330,8 +330,8 @@ mod tests {
     use super::*;
     use termina::event::Modifiers;
 
-    fn summary(title: &str) -> SessionSummary {
-        SessionSummary {
+    fn summary(title: &str) -> ChannelSummary {
+        ChannelSummary {
             id: uuid::Uuid::now_v7(),
             title: title.to_string(),
             message_count: 1,

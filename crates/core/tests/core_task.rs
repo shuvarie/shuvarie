@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use shuvarie_core::{
-    Active, Command, Config, Connections, Event, ProviderConfig, Session, StartupSession,
+    Active, Command, Config, Connections, Event, ProviderConfig, Session, StartupChannel,
     TitleConfig, TrustGrants, run,
 };
 use shuvarie_db::Store;
@@ -101,7 +101,7 @@ async fn scenes_loaded_carries_conflict_warnings() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -168,7 +168,7 @@ async fn scenes_loaded_lists_the_builtin_scenes_under_the_configured_ones() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -276,7 +276,7 @@ async fn mcp_startup_snapshot_lists_configured_servers() {
         config,
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -309,7 +309,7 @@ async fn mcp_list_reports_snapshot() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -337,7 +337,7 @@ async fn mcp_reconnect_unknown_server_errors_and_reports_status() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -378,7 +378,7 @@ async fn mcp_reconnect_failure_shows_per_server_detail() {
         config,
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -524,7 +524,7 @@ async fn auto_gen_drafts_the_session_title_after_the_first_user_prompt() {
         config,
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -580,7 +580,7 @@ async fn default_title_policy_never_triggers_generation() {
         empty_config(),
         dead_endpoint_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -661,7 +661,7 @@ async fn gen_title_command_drafts_the_title_from_the_first_prompt() {
         config,
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -743,7 +743,7 @@ async fn gen_title_command_reports_guards_and_resolve_failures() {
         config,
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -811,7 +811,7 @@ async fn ping_pong() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -847,7 +847,7 @@ async fn add_provider_emits_saved() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         Some(config_path.clone()),
         Some(connections_path.clone()),
         permissions_for_tests(),
@@ -903,7 +903,7 @@ async fn set_ui_theme_persists_ui_theme() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         Some(config_path.clone()),
         Some(connections_path.clone()),
         permissions_for_tests(),
@@ -977,7 +977,7 @@ async fn remove_provider_clears_active() {
         empty_config(),
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         Some(config_path.clone()),
         Some(connections_path.clone()),
         permissions_for_tests(),
@@ -1020,7 +1020,7 @@ async fn send_message_without_active_provider_emits_error() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1073,7 +1073,7 @@ async fn cancel_with_no_active_stream_keeps_task_alive() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1110,7 +1110,7 @@ async fn send_while_streaming_is_steered() {
         empty_config(),
         dead_endpoint_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1170,7 +1170,7 @@ async fn steered_recall_round_trip() {
         empty_config(),
         dead_endpoint_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1266,7 +1266,7 @@ async fn cancel_dispatches_first_steered_prompt() {
         empty_config(),
         dead_endpoint_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1360,7 +1360,7 @@ async fn new_session_clears_steered_queue() {
         empty_config(),
         dead_endpoint_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1451,7 +1451,7 @@ async fn send_message_persists_session_and_messages() {
         config,
         connections,
         store_clone,
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1496,11 +1496,11 @@ async fn send_message_persists_session_and_messages() {
     assert!(saw_error, "expected a stream error for missing ollama");
 
     let mut store = store;
-    let sessions = store.list_sessions().await.unwrap();
+    let sessions = store.list_channels().await.unwrap();
     assert_eq!(sessions.len(), 1, "session row created on first message");
     assert_eq!(sessions[0].title, "hello world");
     assert_eq!(sessions[0].message_count, 1, "user message persisted");
-    let loaded = store.load_session(sessions[0].id).await.unwrap();
+    let loaded = store.load_channel(sessions[0].id).await.unwrap();
     assert_eq!(loaded.messages.len(), 1);
     assert_eq!(loaded.messages[0].content, "hello world");
 
@@ -1512,7 +1512,7 @@ async fn send_message_persists_session_and_messages() {
 async fn load_current_emits_session_loaded_on_startup() {
     let mut store = Store::open_in_memory().await.unwrap();
     store
-        .create_session("existing", Some("ollama"), Some("model"), None)
+        .create_channel("existing", Some("ollama"), Some("model"), None)
         .await
         .unwrap();
 
@@ -1522,7 +1522,7 @@ async fn load_current_emits_session_loaded_on_startup() {
         empty_config(),
         empty_connections(),
         store.clone(),
-        StartupSession::MostRecent,
+        StartupChannel::MostRecent,
         None,
         None,
         permissions_for_tests(),
@@ -1557,11 +1557,11 @@ async fn load_current_emits_session_loaded_on_startup() {
 async fn load_session_by_uuid_on_startup() {
     let mut store = Store::open_in_memory().await.unwrap();
     store
-        .create_session("other", Some("ollama"), Some("model"), None)
+        .create_channel("other", Some("ollama"), Some("model"), None)
         .await
         .unwrap();
     let target = store
-        .create_session("target", Some("ollama"), Some("model"), None)
+        .create_channel("target", Some("ollama"), Some("model"), None)
         .await
         .unwrap();
 
@@ -1571,7 +1571,7 @@ async fn load_session_by_uuid_on_startup() {
         empty_config(),
         empty_connections(),
         store.clone(),
-        StartupSession::Session(target),
+        StartupChannel::Channel(target),
         None,
         None,
         permissions_for_tests(),
@@ -1607,7 +1607,7 @@ async fn load_session_by_uuid_on_startup() {
 async fn load_missing_session_uuid_on_startup_errors() {
     let mut store = Store::open_in_memory().await.unwrap();
     store
-        .create_session("existing", Some("ollama"), Some("model"), None)
+        .create_channel("existing", Some("ollama"), Some("model"), None)
         .await
         .unwrap();
 
@@ -1617,7 +1617,7 @@ async fn load_missing_session_uuid_on_startup_errors() {
         empty_config(),
         empty_connections(),
         store.clone(),
-        StartupSession::Session(uuid::Uuid::nil()),
+        StartupChannel::Channel(uuid::Uuid::nil()),
         None,
         None,
         permissions_for_tests(),
@@ -1652,7 +1652,7 @@ async fn load_missing_session_uuid_on_startup_errors() {
 async fn no_load_current_skips_session_loaded_on_startup() {
     let mut store = Store::open_in_memory().await.unwrap();
     store
-        .create_session("existing", Some("ollama"), Some("model"), None)
+        .create_channel("existing", Some("ollama"), Some("model"), None)
         .await
         .unwrap();
 
@@ -1662,7 +1662,7 @@ async fn no_load_current_skips_session_loaded_on_startup() {
         empty_config(),
         empty_connections(),
         store.clone(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         std::sync::Arc::new(
@@ -1695,7 +1695,7 @@ async fn no_load_current_skips_session_loaded_on_startup() {
 async fn reload_reconstructs_tool_records_at_dense_message_indices() {
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("t", Some("ollama"), Some("model"), None)
+        .create_channel("t", Some("ollama"), Some("model"), None)
         .await
         .unwrap();
 
@@ -1703,7 +1703,7 @@ async fn reload_reconstructs_tool_records_at_dense_message_indices() {
         .append_message(sid, None, shuvarie_llm::Role::User, "hello")
         .await
         .unwrap();
-    let user_id = store.load_session(sid).await.unwrap().messages[0].id;
+    let user_id = store.load_channel(sid).await.unwrap().messages[0].id;
     let assistant = store
         .append_message(sid, Some(user_id), shuvarie_llm::Role::Assistant, "text")
         .await
@@ -1729,7 +1729,7 @@ async fn reload_reconstructs_tool_records_at_dense_message_indices() {
         .await
         .unwrap();
 
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     let session = Session::from_stored(stored);
 
     assert_eq!(session.messages.len(), 2);
@@ -1744,7 +1744,7 @@ async fn reload_reconstructs_tool_records_at_dense_message_indices() {
 async fn reload_after_resume_maps_tools_to_new_dense_indices() {
     let mut store = Store::open_in_memory().await.unwrap();
     let sid = store
-        .create_session("t", Some("ollama"), Some("model"), None)
+        .create_channel("t", Some("ollama"), Some("model"), None)
         .await
         .unwrap();
 
@@ -1752,7 +1752,7 @@ async fn reload_after_resume_maps_tools_to_new_dense_indices() {
         .append_message(sid, None, shuvarie_llm::Role::User, "hello")
         .await
         .unwrap();
-    let user_id = store.load_session(sid).await.unwrap().messages[0].id;
+    let user_id = store.load_channel(sid).await.unwrap().messages[0].id;
     let first = store
         .append_message(sid, Some(user_id), shuvarie_llm::Role::Assistant, "old")
         .await
@@ -1795,7 +1795,7 @@ async fn reload_after_resume_maps_tools_to_new_dense_indices() {
         .await
         .unwrap();
 
-    let stored = store.load_session(sid).await.unwrap();
+    let stored = store.load_channel(sid).await.unwrap();
     let session = Session::from_stored(stored);
 
     assert_eq!(session.messages.len(), 2);
@@ -1848,7 +1848,7 @@ async fn switch_scene_defers_the_persist_and_reports() {
         empty_config(),
         empty_connections(),
         store.clone(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -1924,7 +1924,7 @@ async fn switch_scene_defers_the_persist_and_reports() {
     );
     {
         let stored = store
-            .load_session(session_id.expect("session created"))
+            .load_channel(session_id.expect("session created"))
             .await
             .unwrap();
         assert_eq!(
@@ -1956,7 +1956,7 @@ async fn switch_scene_defers_the_persist_and_reports() {
     assert!(saw_builtin, "the built-in scene is switchable mid-session");
     {
         let stored = store
-            .load_session(session_id.expect("session created"))
+            .load_channel(session_id.expect("session created"))
             .await
             .unwrap();
         assert_eq!(
@@ -2034,7 +2034,7 @@ async fn switch_scene_defers_the_persist_and_reports() {
     // No prompt was sent after the switches: every persist stayed deferred
     // and the row still holds the scene the last prompt announced.
     let stored = store
-        .load_session(session_id.expect("session created"))
+        .load_channel(session_id.expect("session created"))
         .await
         .unwrap();
     assert_eq!(stored.scene.as_deref(), Some("Draft"));
@@ -2083,7 +2083,7 @@ async fn the_interlude_announces_a_mid_session_switch_once() {
         empty_config(),
         connections,
         store.clone(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -2160,7 +2160,7 @@ async fn the_interlude_announces_a_mid_session_switch_once() {
         }
     }
     let sid = store
-        .most_recent_session()
+        .most_recent_channel()
         .await
         .unwrap()
         .expect("session row");
@@ -2181,7 +2181,7 @@ async fn the_interlude_announces_a_mid_session_switch_once() {
         .unwrap();
     settle(&mut event_rx).await;
     {
-        let stored = store.load_session(sid.id).await.unwrap();
+        let stored = store.load_channel(sid.id).await.unwrap();
         assert_eq!(
             stored.scene.as_deref(),
             Some("Plan"),
@@ -2237,7 +2237,7 @@ async fn switch_scene_refuses_unknown_names() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -2300,7 +2300,7 @@ async fn switch_scene_requires_interlude_mid_session() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -2421,7 +2421,7 @@ async fn drain_until_stream_done(event_rx: &mut tokio::sync::mpsc::Receiver<Even
 }
 
 /// The active path root → tip of a stored session, walked from its leaf.
-fn active_path_of(stored: &shuvarie_db::StoredSession) -> Vec<shuvarie_db::StoredMessage> {
+fn active_path_of(stored: &shuvarie_db::StoredChannel) -> Vec<shuvarie_db::StoredMessage> {
     let by_id: std::collections::HashMap<u64, &shuvarie_db::StoredMessage> =
         stored.messages.iter().map(|m| (m.id, m)).collect();
     let mut ids = Vec::new();
@@ -2468,7 +2468,7 @@ async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
         empty_config(),
         connections,
         store,
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -2522,7 +2522,7 @@ async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
     let session = compacted.expect("SessionCompacted carries the reloaded session");
     let sid = session.id.expect("compacted session has an id");
 
-    let stored = store_handle.load_session(sid).await.unwrap();
+    let stored = store_handle.load_channel(sid).await.unwrap();
     let summaries: Vec<_> = stored.messages.iter().filter(|m| m.summary).collect();
     assert_eq!(summaries.len(), 1, "exactly one summary was appended");
     assert_eq!(summaries[0].content, "Compacted summary.");
@@ -2624,7 +2624,7 @@ async fn run_with_config(
         config,
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -2830,7 +2830,7 @@ async fn manual_compact_without_enough_history_reports_nothing_to_compact() {
         empty_config(),
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -2922,7 +2922,7 @@ async fn attachments_ride_the_request_as_multimodal_parts() {
         empty_config(),
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -3063,7 +3063,7 @@ async fn an_image_send_to_a_text_only_transport_reports_the_capability() {
         empty_config(),
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -3149,7 +3149,7 @@ async fn attachment_probe_and_finder_reply_in_order() {
         empty_config(),
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -3312,7 +3312,7 @@ async fn clipboard_attach_stages_an_image_or_reports_the_reason() {
         config,
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -3350,7 +3350,7 @@ async fn clipboard_attach_stages_an_image_or_reports_the_reason() {
         config,
         empty_connections(),
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -3504,7 +3504,7 @@ async fn a_retried_turn_carries_the_interrupted_reply() {
         empty_config(),
         connections,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         None,
         None,
         permissions_for_tests(),
@@ -3664,7 +3664,7 @@ async fn an_attempt_that_got_going_restarts_the_retry_chain() {
     let (cmd_tx, mut event_rx, handle) = core_with_mock_config(
         addr,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
         config,
     )
     .await;
@@ -3912,7 +3912,7 @@ async fn core_with_mock(
     core_with_mock_store(
         addr,
         Store::open_in_memory().await.unwrap(),
-        StartupSession::None,
+        StartupChannel::None,
     )
     .await
 }
@@ -3924,7 +3924,7 @@ async fn core_with_mock(
 async fn core_with_mock_store(
     addr: std::net::SocketAddr,
     store: Store,
-    startup: StartupSession,
+    startup: StartupChannel,
 ) -> (
     tokio::sync::mpsc::Sender<Command>,
     tokio::sync::mpsc::Receiver<Event>,
@@ -3938,7 +3938,7 @@ async fn core_with_mock_store(
 async fn core_with_mock_config(
     addr: std::net::SocketAddr,
     store: Store,
-    startup: StartupSession,
+    startup: StartupChannel,
     config: Config,
 ) -> (
     tokio::sync::mpsc::Sender<Command>,
@@ -4210,7 +4210,7 @@ async fn a_new_prompt_after_a_restart_carries_the_loaded_sessions_replies() {
     let store = Store::open_in_memory().await.unwrap();
 
     let (cmd_tx, mut event_rx, handle) =
-        core_with_mock_store(addr, store.clone(), StartupSession::None).await;
+        core_with_mock_store(addr, store.clone(), StartupChannel::None).await;
     recv_skills_loaded(&mut event_rx).await;
     send_and_drain(&cmd_tx, &mut event_rx, "first task").await;
     send_and_drain(&cmd_tx, &mut event_rx, "second task").await;
@@ -4220,7 +4220,7 @@ async fn a_new_prompt_after_a_restart_carries_the_loaded_sessions_replies() {
     // Restart over the same store: the core loads the session back from its
     // rows before the third prompt is sent.
     let (cmd_tx, mut event_rx, handle) =
-        core_with_mock_store(addr, store.clone(), StartupSession::MostRecent).await;
+        core_with_mock_store(addr, store.clone(), StartupChannel::MostRecent).await;
     recv_skills_loaded(&mut event_rx).await;
     let loaded = recv_session_loaded(&mut event_rx).await;
     assert_eq!(
@@ -4269,7 +4269,7 @@ async fn a_new_prompt_replays_the_previous_turns_tool_activity() {
     // what it found.
     let mut seed = store.clone();
     let session_id = seed
-        .create_session("t", Some("mock"), Some("test-model"), None)
+        .create_channel("t", Some("mock"), Some("test-model"), None)
         .await
         .unwrap();
     let prompt = seed
@@ -4318,7 +4318,7 @@ async fn a_new_prompt_replays_the_previous_turns_tool_activity() {
         .unwrap();
 
     let (cmd_tx, mut event_rx, handle) =
-        core_with_mock_store(addr, store.clone(), StartupSession::MostRecent).await;
+        core_with_mock_store(addr, store.clone(), StartupChannel::MostRecent).await;
     recv_skills_loaded(&mut event_rx).await;
     let loaded = recv_session_loaded(&mut event_rx).await;
     assert_eq!(
@@ -4370,14 +4370,14 @@ async fn a_new_prompt_after_switching_to_a_stored_session_carries_its_replies() 
     let (addr, bodies) = spawn_recording_openai(None);
     let store = Store::open_in_memory().await.unwrap();
     let (cmd_tx, mut event_rx, handle) =
-        core_with_mock_store(addr, store.clone(), StartupSession::None).await;
+        core_with_mock_store(addr, store.clone(), StartupChannel::None).await;
     recv_skills_loaded(&mut event_rx).await;
 
     send_and_drain(&cmd_tx, &mut event_rx, "first task").await;
     send_and_drain(&cmd_tx, &mut event_rx, "second task").await;
     let mut probe = store.clone();
     let first = probe
-        .most_recent_session()
+        .most_recent_channel()
         .await
         .unwrap()
         .expect("the first session's row")
@@ -4445,7 +4445,7 @@ async fn a_new_prompt_after_a_restart_on_a_compacted_session_keeps_the_tail() {
     let store = Store::open_in_memory().await.unwrap();
 
     let (cmd_tx, mut event_rx, handle) =
-        core_with_mock_store(addr, store.clone(), StartupSession::None).await;
+        core_with_mock_store(addr, store.clone(), StartupChannel::None).await;
     recv_skills_loaded(&mut event_rx).await;
     for prompt in ["first task", "second task", "third task"] {
         send_and_drain(&cmd_tx, &mut event_rx, prompt).await;
@@ -4455,7 +4455,7 @@ async fn a_new_prompt_after_a_restart_on_a_compacted_session_keeps_the_tail() {
     let _ = handle.await;
 
     let (cmd_tx, mut event_rx, handle) =
-        core_with_mock_store(addr, store.clone(), StartupSession::MostRecent).await;
+        core_with_mock_store(addr, store.clone(), StartupChannel::MostRecent).await;
     recv_skills_loaded(&mut event_rx).await;
     let loaded = recv_session_loaded(&mut event_rx).await;
     assert!(

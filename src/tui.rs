@@ -17,10 +17,10 @@ use shuvarie_core::{Config, Connections, ThemeSet};
 use crate::tui::event::Event;
 
 use self::app::{App, AppEffect, AppMessage};
-use self::tabs::TabId;
+use self::tabs::ChannelId;
 use crate::spawn::CoreHandle;
 use crate::spawn::CoreSpawner;
-use shuvarie_core::StartupSession;
+use shuvarie_core::StartupChannel;
 use tokio::sync::mpsc::Receiver;
 
 pub mod add_decision_provider;
@@ -112,15 +112,15 @@ struct Cores {
     /// Events from every tab's core, each tagged with the tab it came from.
     /// `SelectAll` retires a stream by itself once its core stops, so a closed
     /// tab leaves nothing behind here.
-    events: SelectAll<BoxStream<'static, (TabId, shuvarie_core::Event)>>,
+    events: SelectAll<BoxStream<'static, (ChannelId, shuvarie_core::Event)>>,
     /// Workspace watch wakeups, tagged the same way: a tab's sidebar refreshes
     /// its own branch label when its `.git/HEAD` moves. Unlike the event
     /// streams, these have no natural end, so closing a tab retires its stream
     /// through that tab's stop signal (see [`Cores::close`]).
-    branches: SelectAll<BoxStream<'static, TabId>>,
+    branches: SelectAll<BoxStream<'static, ChannelId>>,
     /// What stops each tab's core: its command sender and its task. The event
     /// receiver went into `events`, and the branch watch into `branches`.
-    live: HashMap<TabId, LiveCore>,
+    live: HashMap<ChannelId, LiveCore>,
 }
 
 struct LiveCore {
@@ -133,7 +133,7 @@ struct LiveCore {
 }
 
 impl Cores {
-    fn new(spawner: CoreSpawner, tab: TabId, core: CoreHandle) -> Self {
+    fn new(spawner: CoreSpawner, tab: ChannelId, core: CoreHandle) -> Self {
         let mut cores = Self {
             spawner,
             events: SelectAll::new(),
@@ -145,7 +145,7 @@ impl Cores {
     }
 
     /// Takes over a freshly spawned core for `tab`.
-    fn add(&mut self, tab: TabId, core: CoreHandle) {
+    fn add(&mut self, tab: ChannelId, core: CoreHandle) {
         let parts = core.into_parts();
         let (stop_watch, stopped) = tokio::sync::oneshot::channel();
         self.events.push(core_events(tab, parts.event_rx));
@@ -169,7 +169,7 @@ impl Cores {
     ///
     /// The App has already dropped its own sender for the tab by the time this
     /// runs; the sender dropped here is the last one.
-    async fn close(&mut self, tab: TabId) -> Result<(), String> {
+    async fn close(&mut self, tab: ChannelId) -> Result<(), String> {
         let Some(live) = self.live.remove(&tab) else {
             return Ok(());
         };
@@ -212,9 +212,9 @@ impl Cores {
 /// The stream ends when the core does (its event sender drops with the task),
 /// which is what lets `SelectAll` retire it without the loop tracking it.
 fn core_events(
-    tab: TabId,
+    tab: ChannelId,
     event_rx: Receiver<shuvarie_core::Event>,
-) -> BoxStream<'static, (TabId, shuvarie_core::Event)> {
+) -> BoxStream<'static, (ChannelId, shuvarie_core::Event)> {
     futures_util::stream::unfold((tab, event_rx), |(tab, mut event_rx)| async move {
         let event = event_rx.recv().await?;
         Some(((tab, event), (tab, event_rx)))
@@ -232,10 +232,10 @@ fn core_events(
 /// would leave an inotify subscription on a directory nothing draws, for the
 /// rest of the run.
 fn branch_wakes(
-    tab: TabId,
+    tab: ChannelId,
     watch: git_watch::BranchWatch,
     stop: tokio::sync::oneshot::Receiver<()>,
-) -> BoxStream<'static, TabId> {
+) -> BoxStream<'static, ChannelId> {
     futures_util::stream::unfold(
         (tab, watch, stop),
         |(tab, mut watch, mut stop)| async move {
@@ -629,7 +629,7 @@ async fn apply_loop_effect(
         AppEffect::SpawnTab { path } => {
             // No path means "the same workspace as the tab I am looking at".
             let root = path.unwrap_or_else(|| app.active_root());
-            match cores.spawner.spawn(&root, StartupSession::None).await {
+            match cores.spawner.spawn(&root, StartupChannel::None).await {
                 Ok(core) => {
                     let cmd_tx = core.cmd_tx.clone();
                     let root = core.root().to_path_buf();
@@ -1121,7 +1121,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let mut wakes = branch_wakes(
-            TabId::new(7),
+            ChannelId::new(7),
             git_watch::BranchWatch::start(dir.path()),
             stopped,
         );
@@ -1157,7 +1157,7 @@ mod tests {
         seed_git_repo(dir.path(), "main");
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let mut wakes = branch_wakes(
-            TabId::new(3),
+            ChannelId::new(3),
             git_watch::BranchWatch::start(dir.path()),
             stopped,
         );
@@ -1172,7 +1172,7 @@ mod tests {
         let woken = tokio::time::timeout(Duration::from_secs(10), wakes.next()).await;
         assert_eq!(
             woken.expect("a rewritten HEAD wakes the stream"),
-            Some(TabId::new(3))
+            Some(ChannelId::new(3))
         );
 
         // The stream outlives the wakeup, still owned by its tab. One write can
@@ -1184,7 +1184,7 @@ mod tests {
             // Nothing further to report: the stream is still waiting.
             Err(_) => {}
             // A second event for the same write, still tagged correctly.
-            Ok(Some(tab)) => assert_eq!(tab, TabId::new(3)),
+            Ok(Some(tab)) => assert_eq!(tab, ChannelId::new(3)),
             Ok(None) => panic!("only the stop signal may end a live tab's stream"),
         }
     }

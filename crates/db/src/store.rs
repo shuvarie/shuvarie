@@ -5,13 +5,14 @@ use std::{
 };
 
 use crate::{
-    dir_map::{SESSION_DIR_MAP_FILE, SessionDirMap},
+    channel_file::{ChannelFile, FileAttachment, FileMessage, timestamp_from_millis},
     driver::{new_default_driver, new_default_in_memory_driver},
     error::{DbError, Result},
+    legacy,
     model::*,
-    session_file::{FileAttachment, FileMessage, SessionFile, timestamp_from_millis},
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
+use shuvarie_config::DbConfig;
 use shuvarie_llm::{Role, TokenUsage};
 use toasty::{db::Driver, schema::db, stmt::Type};
 
@@ -19,12 +20,12 @@ static MIGRATIONS: toasty::migration::MigrationSet = toasty::embed_migrations!()
 
 pub use shuvarie_config::WORKSPACE_DIR_NAME;
 
-pub const SESSION_LOCK_TTL_MS: i64 = 30_000;
+pub const CHANNEL_LOCK_TTL_MS: i64 = 30_000;
 
 /// The global store's DB file name inside the data dir.
 pub const GLOBAL_DB_FILE: &str = "data.db";
 
-pub const SESSION_LOCK_HEARTBEAT_MS: u64 = 10_000;
+pub const CHANNEL_LOCK_HEARTBEAT_MS: u64 = 10_000;
 
 /// Marker within a [`DbError::Open`] message for the failure Turso reports
 /// when the multiprocess-WAL authority file (`-tshm`) claims WAL frames the
@@ -38,10 +39,10 @@ const TSHM_SUFFIX: &str = "-tshm";
 /// File suffix of the write-ahead log next to the database file.
 const WAL_SUFFIX: &str = "-wal";
 
-/// The `sessions.leaf_id` value marking a deliberately cleared (empty) active
+/// The `channels.leaf_id` value marking a deliberately cleared (empty) active
 /// path: forking before the root prompt stores it, and loading treats it as
 /// "the path is empty". A `NULL` leaf, by contrast, only occurs in legacy rows
-/// and freshly created sessions, where loading falls back to the newest
+/// and freshly created channels, where loading falls back to the newest
 /// message. Safe as a sentinel because message ids are AUTOINCREMENT rowids
 /// and never 0.
 pub const EMPTY_LEAF: u64 = 0;
@@ -54,7 +55,7 @@ pub enum LockAcquire {
 }
 
 #[derive(Debug, Clone)]
-pub struct SessionSummary {
+pub struct ChannelSummary {
     pub id: uuid::Uuid,
     pub title: String,
     pub message_count: u64,
@@ -62,7 +63,7 @@ pub struct SessionSummary {
     pub in_use: bool,
 }
 
-/// Persisted chat scroll position of a session: whether the viewport was
+/// Persisted chat scroll position of a channel: whether the viewport was
 /// pinned to the bottom of the history, and — when released from the bottom —
 /// the content anchor it was held at (`turn` = dense message index, `row` =
 /// wrapped row within that turn).
@@ -73,18 +74,18 @@ pub struct StoredScroll {
 }
 
 #[derive(Debug, Clone)]
-pub struct StoredSession {
+pub struct StoredChannel {
     pub id: uuid::Uuid,
     pub title: String,
     pub provider: Option<String>,
     pub model: Option<String>,
-    /// The session's active scene; `None` = the built-in default scene.
+    /// The channel's active scene; `None` = the built-in default scene.
     pub scene: Option<String>,
     /// Message id of the active branch's tip; the parent chain from it up to
     /// the root is the active path.
     ///
     /// [`EMPTY_LEAF`] marks a cleared path; `None` is a legacy unset leaf
-    /// (or a fresh session without messages).
+    /// (or a fresh channel without messages).
     pub leaf_id: Option<u64>,
     pub messages: Vec<StoredMessage>,
     pub tool_calls: Vec<StoredToolCall>,
@@ -96,7 +97,7 @@ pub struct StoredSession {
 #[derive(Debug, Clone)]
 pub struct StoredMessage {
     pub id: u64,
-    /// Parent message id in the session tree; `None` for root prompts.
+    /// Parent message id in the channel tree; `None` for root prompts.
     pub parent_id: Option<u64>,
     pub role: MsgRole,
     pub content: String,
@@ -130,7 +131,7 @@ pub struct StoredMessage {
     pub duration_ms: Option<u64>,
     /// Metadata of the message's attachments (images, documents), in
     /// attachment order; hydrated from `message_attachments` rows when the
-    /// session is loaded, always empty in rows freshly appended by the
+    /// channel is loaded, always empty in rows freshly appended by the
     /// writer methods (`attach_message_content` writes them afterwards).
     pub attachments: Vec<shuvarie_llm::Attachment>,
 }
@@ -150,7 +151,7 @@ pub struct Attribution {
 pub struct StoredToolCall {
     pub id: u64,
     pub message_id: u64,
-    pub session_id: uuid::Uuid,
+    pub channel_id: uuid::Uuid,
     pub seq: u64,
     pub name: String,
     pub args_json: String,
@@ -175,11 +176,11 @@ pub enum SearchSource {
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     pub message_id: u64,
-    pub session_id: uuid::Uuid,
+    pub channel_id: uuid::Uuid,
     pub seq: u64,
     pub role: MsgRole,
     pub content: String,
-    pub session_title: String,
+    pub channel_title: String,
     pub score: f64,
     pub source: SearchSource,
 }
@@ -187,7 +188,7 @@ pub struct SearchHit {
 #[derive(Debug, Clone)]
 pub struct EmbeddableMessage {
     pub id: u64,
-    pub session_id: uuid::Uuid,
+    pub channel_id: uuid::Uuid,
     pub seq: u64,
     pub content: String,
 }
@@ -224,7 +225,7 @@ impl From<ToolCall> for StoredToolCall {
         Self {
             id: t.id,
             message_id: t.message_id,
-            session_id: t.session_id,
+            channel_id: t.channel_id,
             seq: t.seq,
             name: t.name,
             args_json: t.args_json,
@@ -245,49 +246,76 @@ impl From<ToolCall> for StoredToolCall {
 pub struct Store {
     db: toasty::Db,
     client_id: Option<Arc<str>>,
-    /// Set only when the store is the shared global one: the data dir's
-    /// directory-session map plus this process's workspace dir. Drives the
-    /// claim/unclaim hooks and the per-dir session listing.
-    dir_map: Option<DirTracking>,
-}
-
-/// The global store's directory-session tracking: the shared
-/// `session-dir.kdl` map and the workspace directory this process runs in,
-/// captured (canonicalized) at open time.
-#[derive(Clone)]
-struct DirTracking {
-    map: SessionDirMap,
-    workspace: PathBuf,
+    /// The workspace this handle is scoped to: listings, creations and orphan
+    /// checks all use it. `None` = unscoped (a plain file opened by a test or
+    /// `--transient`), where every channel is visible.
+    workspace: Option<uuid::Uuid>,
 }
 
 impl Store {
-    pub fn default_path() -> PathBuf {
-        PathBuf::from(WORKSPACE_DIR_NAME).join("data.db")
-    }
-
-    /// [`Self::default_path`] under an explicit workspace root, so one process
-    /// can reach the local database of a directory other than its own cwd (a
-    /// TUI tab pointed somewhere else).
-    pub fn default_path_at(root: &Path) -> PathBuf {
+    /// The legacy per-workspace database path. Nothing opens this any more — it
+    /// is what `migrate` looks for when it folds an old install into the global
+    /// store.
+    pub fn legacy_path_at(root: &Path) -> PathBuf {
         root.join(WORKSPACE_DIR_NAME).join(GLOBAL_DB_FILE)
     }
 
-    /// The store a core task for `root` runs on: with `global_store` off, that
-    /// workspace's own `<root>/.shuvarie/data.db`; with it on, the shared store
-    /// in the platform data dir, with directory tracking pinned to `root` so
-    /// tabs in different workspaces do not claim each other's sessions.
-    ///
-    /// Opening is not free of side effects: the global store purges sessions
-    /// no workspace claims, so open one per workspace and clone it for further
-    /// consumers (`Store: Clone` shares the connection) rather than reopening.
-    pub async fn for_workspace(root: &Path, global_store: bool) -> Result<Self> {
-        if global_store {
-            let data_dir = shuvarie_config::data_dir()
-                .map_err(|e| DbError::Open(format!("resolve data dir: {e}")))?;
-            Self::open_global_in(&data_dir, root).await
-        } else {
-            Self::open(&Self::default_path_at(root)).await
+    /// The store file `db` names: its `path`, resolved against the data dir,
+    /// else the default `<data_dir>/data.db`.
+    fn resolve_path(data_dir: &Path, db: &DbConfig) -> PathBuf {
+        match db.path.as_deref().map(str::trim) {
+            Some(path) if !path.is_empty() => {
+                let path = Path::new(path);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    data_dir.join(path)
+                }
+            }
+            _ => data_dir.join(GLOBAL_DB_FILE),
         }
+    }
+
+    /// The store a channel in `root` lives in, scoped to that workspace.
+    ///
+    /// There is one store: every workspace shares it, and
+    /// `channels.workspace_id` decides which channels belong where. Opening
+    /// never destroys data (the old orphan purge is now the explicit
+    /// [`Self::vacuum`]), and it adopts a pre-global-store dir map once.
+    pub async fn for_workspace(root: &Path, db: &DbConfig) -> Result<Self> {
+        let data_dir = shuvarie_config::data_dir()
+            .map_err(|e| DbError::Open(format!("resolve data dir: {e}")))?;
+        Self::open_scoped_in(&data_dir, root, db).await
+    }
+
+    /// [`Self::for_workspace`] for the process's own directory, on the default
+    /// store file.
+    pub async fn global() -> Result<Self> {
+        let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::for_workspace(&root, &DbConfig::default()).await
+    }
+
+    /// [`Self::for_workspace`] against an explicit data dir, so tests (and a CLI
+    /// given `--data-dir`) can pin both.
+    pub async fn open_scoped_in(data_dir: &Path, root: &Path, db: &DbConfig) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| DbError::Open(format!("create dir {}: {e}", data_dir.display())))?;
+        let mut store = Self::open_turso(&Self::resolve_path(data_dir, db)).await?;
+        store.adopt_legacy_dir_map(data_dir).await?;
+        let workspace = store.ensure_workspace(root).await?;
+        store.workspace = Some(workspace);
+        Ok(store)
+    }
+
+    /// The workspace this handle is scoped to, or `None` when unscoped.
+    pub fn workspace_id(&self) -> Option<uuid::Uuid> {
+        self.workspace
+    }
+
+    /// The client id view state is keyed by: the process's client id when it has
+    /// one, else `local` (one client per install until the daemon lands).
+    fn client_key(&self) -> &str {
+        self.client_id.as_deref().unwrap_or("local")
     }
 
     pub async fn open(path: &Path) -> Result<Self> {
@@ -346,7 +374,9 @@ impl Store {
     async fn open_with_driver(driver: impl Driver) -> Result<Self> {
         let db = toasty::Db::builder()
             .models(toasty::models!(
-                Session,
+                Workspace,
+                Channel,
+                ChannelView,
                 Message,
                 MessageEmbedding,
                 MessageAttachment,
@@ -363,9 +393,10 @@ impl Store {
         let mut store = Self {
             db,
             client_id: None,
-            dir_map: None,
+            workspace: None,
         };
-        store.ensure_session_locks().await?;
+        store.ensure_channel_locks().await?;
+        store.backfill().await?;
         Ok(store)
     }
 
@@ -374,126 +405,184 @@ impl Store {
         self
     }
 
-    /// Opens the shared global store in the platform data dir
-    /// (`<data_dir>/data.db`): directory-session tracking is wired to
-    /// `<data_dir>/session-dir.kdl`, and the workspace dir is this process's
-    /// current directory. Unclaimed main sessions (orphans) are purged.
-    pub async fn open_global() -> Result<Self> {
-        let data_dir = shuvarie_config::data_dir()
-            .map_err(|e| DbError::Open(format!("resolve data dir: {e}")))?;
-        let workspace = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        Self::open_global_in(&data_dir, &workspace).await
-    }
-
-    /// [`Self::open_global`] against an explicit data dir and workspace dir,
-    /// so tests (and callers that know better) can pin both.
+    /// [`Self::open_scoped_in`] on the default store file — the entry point for
+    /// tests and the CLI, which know the data dir and the workspace but do not
+    /// care where inside it the file lives.
     pub async fn open_global_in(data_dir: &Path, workspace: &Path) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)
-            .map_err(|e| DbError::Open(format!("create dir {}: {e}", data_dir.display())))?;
-        let mut store = Self::open_turso(&data_dir.join(GLOBAL_DB_FILE)).await?;
-        let map = SessionDirMap::load(&data_dir.join(SESSION_DIR_MAP_FILE))?;
-        let workspace =
-            std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-        let tracking = DirTracking { map, workspace };
-        store.purge_orphans(&tracking).await?;
-        store.dir_map = Some(tracking);
-        Ok(store)
+        Self::open_scoped_in(data_dir, workspace, &DbConfig::default()).await
     }
 
-    /// The session ids claimed for this process's workspace, or `None` when
-    /// the store is not the shared global one (no filtering applies).
-    async fn workspace_sessions(&self) -> Result<Option<HashSet<uuid::Uuid>>> {
-        Ok(self.dir_map.as_ref().map(|tracking| {
-            tracking
-                .map
-                .sessions_for(&tracking.workspace)
-                .into_iter()
-                .collect()
-        }))
-    }
-
-    /// Records a freshly created main session as belonging to this process's
-    /// workspace (global store only).
-    fn claim_session(&self, id: uuid::Uuid) -> Result<()> {
-        match &self.dir_map {
-            Some(tracking) => tracking.map.claim(&tracking.workspace, id),
-            None => Ok(()),
-        }
-    }
-
-    /// Drops a deleted session's claim (global store only).
-    fn unclaim_session(&self, id: uuid::Uuid) -> Result<()> {
-        match &self.dir_map {
-            Some(tracking) => tracking.map.unclaim(id),
-            None => Ok(()),
-        }
-    }
-
-    /// Deletes every main session the directory-session map does not claim
-    /// (skipping sessions currently in use by another instance), the worker
-    /// sessions hanging off them, and the map's claims pointing at sessions
-    /// that no longer exist.
-    async fn purge_orphans(&mut self, tracking: &DirTracking) -> Result<()> {
-        let claimed = tracking.map.claimed_ids();
-        let locked = self.locked_session_ids(now_ms()).await?;
-
-        let mains = Session::filter(Session::fields().session_type().eq(SessionType::Main))
+    /// One-time repairs a store may need after an upgrade: a readable handle for
+    /// channels written before names existed. A no-op when there is nothing to
+    /// do, so it runs on every open.
+    async fn backfill(&mut self) -> Result<()> {
+        let unnamed = Channel::filter(Channel::fields().name().eq(String::new()))
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-        let workers = Session::filter(Session::fields().session_type().eq(SessionType::Worker))
+        for channel in unnamed {
+            toasty::sql::statement("UPDATE channels SET name = ?1 WHERE id = ?2")
+                .bind_typed(channel_name(channel.id), db::Type::Text)
+                .bind_typed(channel.id.as_bytes().to_vec(), db::Type::Blob)
+                .exec(&mut self.db)
+                .await
+                .map_err(|e| DbError::Query(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Adopts a pre-global-store install: the legacy `session-dir.kdl` claims
+    /// become `workspaces` rows and `channels.workspace_id` values, and the file
+    /// is then retired (renamed, never deleted). Idempotent — a missing file is a
+    /// no-op — and a claim whose channel has gone is skipped, so a channel the
+    /// user deleted cannot be resurrected.
+    async fn adopt_legacy_dir_map(&mut self, data_dir: &Path) -> Result<()> {
+        let claims = legacy::read(data_dir)?;
+        if claims.is_empty() {
+            return Ok(());
+        }
+        for claim in claims {
+            let workspace = self.register_workspace(&claim.dir).await?;
+            for id in claim.channels {
+                self.set_channel_workspace(id, workspace).await?;
+            }
+        }
+        legacy::retire(data_dir)?;
+        Ok(())
+    }
+
+    /// The `workspaces` row for a directory path, creating it when it has none.
+    async fn register_workspace(&mut self, path: &str) -> Result<uuid::Uuid> {
+        if let Some(workspace) = self.workspace_by_path(path).await? {
+            return Ok(workspace.id);
+        }
+        let name = Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string());
+        let created = toasty::create!(Workspace {
+            path: path.to_string(),
+            name,
+            last_used_at: jiff::Timestamp::now(),
+        })
+        .exec(&mut self.db)
+        .await;
+        match created {
+            Ok(workspace) => Ok(workspace.id),
+            // Two processes can register the same root at once; the unique path
+            // index picks the winner, and the loser takes its row.
+            Err(_) => Ok(self
+                .workspace_by_path(path)
+                .await?
+                .map_or(UNCLAIMED_WORKSPACE, |workspace| workspace.id)),
+        }
+    }
+
+    async fn workspace_by_path(&mut self, path: &str) -> Result<Option<Workspace>> {
+        Workspace::filter(Workspace::fields().path().eq(path.to_string()))
+            .first()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))
+    }
+
+    /// Resolves `root` to a `workspaces` row, creating it on first sight. A root
+    /// that cannot be canonicalized resolves to [`UNCLAIMED_WORKSPACE`], so
+    /// opening a store for a project that has since been deleted still works.
+    async fn ensure_workspace(&mut self, root: &Path) -> Result<uuid::Uuid> {
+        let Ok(root) = std::fs::canonicalize(root) else {
+            return Ok(UNCLAIMED_WORKSPACE);
+        };
+        if !root.is_dir() {
+            return Ok(UNCLAIMED_WORKSPACE);
+        }
+        self.register_workspace(&root.to_string_lossy()).await
+    }
+
+    /// The channel ids belonging to this handle's workspace, or `None` when the
+    /// store is unscoped (no filtering applies).
+    async fn workspace_channels(&mut self) -> Result<Option<HashSet<uuid::Uuid>>> {
+        let Some(workspace) = self.workspace else {
+            return Ok(None);
+        };
+        let ids = Channel::filter(Channel::fields().workspace_id().eq(workspace))
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect();
+        Ok(Some(ids))
+    }
+
+    /// Records a freshly created channel as belonging to this handle's
+    /// workspace.
+    async fn claim_channel(&mut self, id: uuid::Uuid) -> Result<()> {
+        let Some(workspace) = self.workspace else {
+            return Ok(());
+        };
+        self.set_channel_workspace(id, workspace).await
+    }
+
+    async fn set_channel_workspace(&mut self, id: uuid::Uuid, workspace: uuid::Uuid) -> Result<()> {
+        toasty::sql::statement("UPDATE channels SET workspace_id = ?1 WHERE id = ?2")
+            .bind_typed(workspace.as_bytes().to_vec(), db::Type::Blob)
+            .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-
-        let main_ids: HashSet<uuid::Uuid> = mains.iter().map(|s| s.id).collect();
-        let orphan_mains: HashSet<uuid::Uuid> = mains
-            .iter()
-            .filter(|s| !claimed.contains(&s.id) && !locked.contains(&s.id))
-            .map(|s| s.id)
-            .collect();
-        let orphan_workers: HashSet<uuid::Uuid> = workers
-            .iter()
-            .filter(|w| {
-                let parent_gone = w.parent_id.is_none_or(|parent| {
-                    !main_ids.contains(&parent) || orphan_mains.contains(&parent)
-                });
-                parent_gone && !locked.contains(&w.id)
-            })
-            .map(|w| w.id)
-            .collect();
-        let orphans = orphan_mains
-            .iter()
-            .chain(orphan_workers.iter())
-            .copied()
-            .collect::<HashSet<uuid::Uuid>>();
-        for id in &orphans {
-            self.purge_session_rows(*id).await?;
-        }
-
-        // Reverse hygiene: claims pointing at sessions that no longer exist
-        // (including the ones just purged) go away, so they cannot resurrect
-        // sessions that were deleted by other means.
-        let existing: HashSet<uuid::Uuid> = mains
-            .iter()
-            .map(|s| s.id)
-            .chain(workers.iter().map(|w| w.id))
-            .filter(|id| !orphans.contains(id))
-            .collect();
-        tracking.map.prune_missing(&existing)
+        Ok(())
     }
 
-    /// Removes every row of a purged session (its messages, tool calls,
+    /// Deletes the channels of workspaces whose directory no longer exists, and
+    /// the rows hanging off them. Nothing does this implicitly any more: opening
+    /// a store never destroys data, so the cleanup is something the user runs
+    /// (`shuvarie migrate --prune`, later `server vacuum`).
+    pub async fn vacuum(&mut self) -> Result<usize> {
+        let workspaces = Workspace::all()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        let mut removed = 0;
+        for workspace in workspaces {
+            if workspace.id == UNCLAIMED_WORKSPACE
+                || workspace.path.is_empty()
+                || Path::new(&workspace.path).is_dir()
+            {
+                continue;
+            }
+            let ids: Vec<uuid::Uuid> =
+                Channel::filter(Channel::fields().workspace_id().eq(workspace.id))
+                    .exec(&mut self.db)
+                    .await
+                    .map_err(|e| DbError::Query(e.to_string()))?
+                    .into_iter()
+                    .map(|channel| channel.id)
+                    .collect();
+            for id in ids {
+                self.purge_channel_rows(id).await?;
+                removed += 1;
+            }
+            Workspace::filter_by_id(workspace.id)
+                .delete()
+                .exec(&mut self.db)
+                .await
+                .map_err(|e| DbError::Query(e.to_string()))?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes every row of a purged channel (its messages, tool calls,
     /// attachments and embeddings included) — the shared store must not
-    /// accumulate garbage behind deleted session rows.
-    async fn purge_session_rows(&mut self, id: uuid::Uuid) -> Result<()> {
+    /// accumulate garbage behind deleted channel rows.
+    async fn purge_channel_rows(&mut self, id: uuid::Uuid) -> Result<()> {
         for sql in [
-            "DELETE FROM tool_calls WHERE session_id = ?1",
-            "DELETE FROM message_attachments WHERE session_id = ?1",
-            "DELETE FROM message_embeddings WHERE session_id = ?1",
-            "DELETE FROM messages WHERE session_id = ?1",
-            "DELETE FROM session_locks WHERE session_id = ?1",
-            "DELETE FROM sessions WHERE id = ?1",
+            "DELETE FROM tool_calls WHERE channel_id = ?1",
+            "DELETE FROM message_attachments WHERE channel_id = ?1",
+            "DELETE FROM message_embeddings WHERE channel_id = ?1",
+            "DELETE FROM messages WHERE channel_id = ?1",
+            "DELETE FROM channel_locks WHERE channel_id = ?1",
+            "DELETE FROM channels WHERE id = ?1",
         ] {
             toasty::sql::statement(sql)
                 .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
@@ -505,17 +594,17 @@ impl Store {
         Ok(())
     }
 
-    pub async fn list_sessions(&mut self) -> Result<Vec<SessionSummary>> {
-        let locked = self.locked_session_ids(now_ms()).await?;
-        let workspace = self.workspace_sessions().await?;
-        let sessions = Session::filter(Session::fields().session_type().eq(SessionType::Main))
-            .latest_by(Session::fields().updated_at())
+    pub async fn list_channels(&mut self) -> Result<Vec<ChannelSummary>> {
+        let locked = self.locked_channel_ids(now_ms()).await?;
+        let workspace = self.workspace_channels().await?;
+        let channels = Channel::filter(Channel::fields().kind().eq(ChannelKind::Root))
+            .latest_by(Channel::fields().updated_at())
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
 
-        let mut out = Vec::with_capacity(sessions.len());
-        for s in sessions {
+        let mut out = Vec::with_capacity(channels.len());
+        for s in channels {
             if let Some(claimed) = &workspace
                 && !claimed.contains(&s.id)
             {
@@ -525,7 +614,7 @@ impl Store {
                 .message_count(s.id)
                 .await
                 .map_err(|e| DbError::Query(e.to_string()))?;
-            out.push(SessionSummary {
+            out.push(ChannelSummary {
                 id: s.id,
                 title: s.title,
                 message_count: count,
@@ -536,64 +625,64 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn load_session(&mut self, id: uuid::Uuid) -> Result<StoredSession> {
-        let session = Session::filter_by_id(id)
+    pub async fn load_channel(&mut self, id: uuid::Uuid) -> Result<StoredChannel> {
+        let channel = Channel::filter_by_id(id)
             .first()
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?
             .ok_or(DbError::NotFound { id })?;
-        let messages = self.messages_for_session(id).await?;
-        let tool_calls = self.tool_calls_for_session(id).await?;
-        let scroll = scroll_of(&session);
-        Ok(StoredSession {
-            id: session.id,
-            title: session.title,
-            provider: session.provider,
-            model: session.model,
-            scene: session.scene,
-            leaf_id: session.leaf_id,
+        let messages = self.messages_for_channel(id).await?;
+        let tool_calls = self.tool_calls_for_channel(id).await?;
+        let scroll = self.view_scroll(id).await?;
+        Ok(StoredChannel {
+            id: channel.id,
+            title: channel.title,
+            provider: channel.provider,
+            model: channel.model,
+            scene: channel.scene,
+            leaf_id: channel.leaf_id,
             messages,
             tool_calls,
             scroll,
-            created_at: session.created_at,
-            updated_at: session.updated_at,
+            created_at: channel.created_at,
+            updated_at: channel.updated_at,
         })
     }
 
-    pub async fn most_recent_session(&mut self) -> Result<Option<StoredSession>> {
-        let workspace = self.workspace_sessions().await?;
-        let latest = Session::filter(Session::fields().session_type().eq(SessionType::Main))
-            .latest_by(Session::fields().updated_at())
+    pub async fn most_recent_channel(&mut self) -> Result<Option<StoredChannel>> {
+        let workspace = self.workspace_channels().await?;
+        let latest = Channel::filter(Channel::fields().kind().eq(ChannelKind::Root))
+            .latest_by(Channel::fields().updated_at())
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-        let session = match &workspace {
+        let channel = match &workspace {
             None => latest.into_iter().next(),
             Some(claimed) => latest.into_iter().find(|s| claimed.contains(&s.id)),
         };
-        let Some(session) = session else {
+        let Some(channel) = channel else {
             return Ok(None);
         };
-        let messages = self.messages_for_session(session.id).await?;
-        let tool_calls = self.tool_calls_for_session(session.id).await?;
-        let scroll = scroll_of(&session);
-        Ok(Some(StoredSession {
-            id: session.id,
-            title: session.title,
-            provider: session.provider,
-            model: session.model,
-            scene: session.scene,
-            leaf_id: session.leaf_id,
+        let messages = self.messages_for_channel(channel.id).await?;
+        let tool_calls = self.tool_calls_for_channel(channel.id).await?;
+        let scroll = self.view_scroll(channel.id).await?;
+        Ok(Some(StoredChannel {
+            id: channel.id,
+            title: channel.title,
+            provider: channel.provider,
+            model: channel.model,
+            scene: channel.scene,
+            leaf_id: channel.leaf_id,
             messages,
             tool_calls,
             scroll,
-            created_at: session.created_at,
-            updated_at: session.updated_at,
+            created_at: channel.created_at,
+            updated_at: channel.updated_at,
         }))
     }
 
-    pub async fn create_session(
+    pub async fn create_channel(
         &mut self,
         title: &str,
         provider: Option<&str>,
@@ -601,63 +690,68 @@ impl Store {
         scene: Option<&str>,
     ) -> Result<uuid::Uuid> {
         let id = self
-            .insert_session(title, provider, model, scene, SessionType::Main, None)
+            .insert_channel(title, provider, model, scene, ChannelKind::Root, None)
             .await?;
-        self.claim_session(id)?;
+        self.claim_channel(id).await?;
         Ok(id)
     }
 
-    pub async fn create_worker_session(
+    pub async fn create_worker_channel(
         &mut self,
         title: &str,
         provider: Option<&str>,
         model: Option<&str>,
         parent_id: uuid::Uuid,
     ) -> Result<uuid::Uuid> {
-        self.insert_session(
+        self.insert_channel(
             title,
             provider,
             model,
             None,
-            SessionType::Worker,
+            ChannelKind::Worker,
             Some(parent_id),
         )
         .await
     }
 
-    async fn insert_session(
+    async fn insert_channel(
         &mut self,
         title: &str,
         provider: Option<&str>,
         model: Option<&str>,
         scene: Option<&str>,
-        session_type: SessionType,
+        kind: ChannelKind,
         parent_id: Option<uuid::Uuid>,
     ) -> Result<uuid::Uuid> {
-        let session = toasty::create!(Session {
+        let id = uuid::Uuid::now_v7();
+        let channel = toasty::create!(Channel {
+            id,
+            name: channel_name(id),
             title: title.to_string(),
+            workspace_id: self.workspace.unwrap_or(UNCLAIMED_WORKSPACE),
             provider: provider.map(|p| p.to_string()),
             model: model.map(|m| m.to_string()),
             scene: scene.map(|s| s.to_string()),
-            session_type,
+            kind,
             parent_id,
+            last_active_at: jiff::Timestamp::now(),
         })
         .exec(&mut self.db)
         .await
         .map_err(|e| DbError::Query(e.to_string()))?;
-        Ok(session.id)
+        Ok(channel.id)
     }
 
     pub async fn append_message(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         parent_id: Option<u64>,
         role: Role,
         content: &str,
     ) -> Result<StoredMessage> {
-        let seq = self.next_seq(session_id).await?;
+        let seq = self.next_seq(channel_id).await?;
         let msg = toasty::create!(Message {
-            session_id,
+            channel_id,
             parent_id,
             seq,
             role: MsgRole::from(role),
@@ -680,15 +774,15 @@ impl Store {
         .exec(&mut self.db)
         .await
         .map_err(|e| DbError::Query(e.to_string()))?;
-        self.touch_session(session_id).await?;
-        self.set_active_leaf(session_id, Some(msg.id)).await?;
+        self.touch_channel(channel_id).await?;
+        self.set_active_leaf(channel_id, Some(msg.id)).await?;
         Ok(StoredMessage::from(msg))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn append_assistant_message(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         parent_id: Option<u64>,
         content: &str,
         reasoning: &[ReasoningSegment],
@@ -700,9 +794,9 @@ impl Store {
         attribution: &Attribution,
         duration_ms: Option<u64>,
     ) -> Result<StoredMessage> {
-        let seq = self.next_seq(session_id).await?;
+        let seq = self.next_seq(channel_id).await?;
         let msg = toasty::create!(Message {
-            session_id,
+            channel_id,
             parent_id,
             seq,
             role: MsgRole::Assistant,
@@ -725,8 +819,8 @@ impl Store {
         .exec(&mut self.db)
         .await
         .map_err(|e| DbError::Query(e.to_string()))?;
-        self.touch_session(session_id).await?;
-        self.set_active_leaf(session_id, Some(msg.id)).await?;
+        self.touch_channel(channel_id).await?;
+        self.set_active_leaf(channel_id, Some(msg.id)).await?;
         Ok(StoredMessage::from(msg))
     }
 
@@ -767,13 +861,13 @@ impl Store {
 
     pub async fn append_summary(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         parent_id: Option<u64>,
         content: &str,
     ) -> Result<StoredMessage> {
-        let seq = self.next_seq(session_id).await?;
+        let seq = self.next_seq(channel_id).await?;
         let msg = toasty::create!(Message {
-            session_id,
+            channel_id,
             parent_id,
             seq,
             role: MsgRole::Assistant,
@@ -796,35 +890,38 @@ impl Store {
         .exec(&mut self.db)
         .await
         .map_err(|e| DbError::Query(e.to_string()))?;
-        self.touch_session(session_id).await?;
-        self.set_active_leaf(session_id, Some(msg.id)).await?;
+        self.touch_channel(channel_id).await?;
+        self.set_active_leaf(channel_id, Some(msg.id)).await?;
         Ok(StoredMessage::from(msg))
     }
 
-    /// Restore a [`SessionFile`] as a new session row: the file's session id
+    /// Restore a [`ChannelFile`] as a new channel row: the file's channel id
     /// is kept when free (else a fresh UUID v7 is minted), message and tool
     /// call ids are regenerated (original ids remap to the new parents), the
     /// leaf and scroll carry over, and the row timestamps are preserved.
-    /// Imports as a `Main` session regardless of the source's shape.
-    pub async fn import_session(&mut self, file: &SessionFile) -> Result<uuid::Uuid> {
-        let mut id = file.session.id;
-        if self.session_row_exists(id).await? {
+    /// Imports as a `Main` channel regardless of the source's shape.
+    pub async fn import_channel(&mut self, file: &ChannelFile) -> Result<uuid::Uuid> {
+        let mut id = file.channel.id;
+        if self.channel_row_exists(id).await? {
             id = uuid::Uuid::now_v7();
         }
 
         let now = jiff::Timestamp::now();
-        let created_at = timestamp_from_millis(file.session.created_at, now);
-        let updated_at = timestamp_from_millis(file.session.updated_at, created_at);
-        toasty::create!(Session {
+        let created_at = timestamp_from_millis(file.channel.created_at, now);
+        let updated_at = timestamp_from_millis(file.channel.updated_at, created_at);
+        toasty::create!(Channel {
             id,
-            title: file.session.title.clone(),
-            provider: file.session.provider.clone(),
-            model: file.session.model.clone(),
-            scene: file.session.scene.clone(),
-            session_type: SessionType::Main,
+            name: channel_name(id),
+            title: file.channel.title.clone(),
+            workspace_id: self.workspace.unwrap_or(UNCLAIMED_WORKSPACE),
+            provider: file.channel.provider.clone(),
+            model: file.channel.model.clone(),
+            scene: file.channel.scene.clone(),
+            kind: ChannelKind::Root,
             parent_id: None,
             created_at,
             updated_at,
+            last_active_at: updated_at,
         })
         .exec(&mut self.db)
         .await
@@ -834,12 +931,25 @@ impl Store {
             self.delete_imported_rows(id).await;
             return Err(e);
         }
-        self.claim_session(id)?;
+        self.claim_channel(id).await?;
         Ok(id)
     }
 
-    async fn session_row_exists(&mut self, id: uuid::Uuid) -> Result<bool> {
-        Ok(Session::filter_by_id(id)
+    /// [`Self::import_channel`], but a channel whose id is already stored is left
+    /// alone instead of being re-imported under a fresh id. This is what makes
+    /// `migrate` re-runnable; the user-facing `import` keeps its own semantics.
+    pub async fn import_channel_if_absent(
+        &mut self,
+        file: &ChannelFile,
+    ) -> Result<Option<uuid::Uuid>> {
+        if self.channel_row_exists(file.channel.id).await? {
+            return Ok(None);
+        }
+        self.import_channel(file).await.map(Some)
+    }
+
+    async fn channel_row_exists(&mut self, id: uuid::Uuid) -> Result<bool> {
+        Ok(Channel::filter_by_id(id)
             .first()
             .exec(&mut self.db)
             .await
@@ -848,29 +958,29 @@ impl Store {
     }
 
     /// Best-effort cleanup when an import fails partway through its inserts.
-    async fn delete_imported_rows(&mut self, session_id: uuid::Uuid) {
+    async fn delete_imported_rows(&mut self, channel_id: uuid::Uuid) {
         for sql in [
-            "DELETE FROM tool_calls WHERE session_id = ?1",
-            "DELETE FROM message_attachments WHERE session_id = ?1",
-            "DELETE FROM messages WHERE session_id = ?1",
-            "DELETE FROM sessions WHERE id = ?1",
+            "DELETE FROM tool_calls WHERE channel_id = ?1",
+            "DELETE FROM message_attachments WHERE channel_id = ?1",
+            "DELETE FROM messages WHERE channel_id = ?1",
+            "DELETE FROM channels WHERE id = ?1",
         ] {
             let _ = toasty::sql::statement(sql)
-                .bind_typed(session_id.as_bytes().to_vec(), db::Type::Blob)
+                .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
                 .exec(&mut self.db)
                 .await;
         }
         let _ = self.gc_attachment_blobs().await;
     }
 
-    async fn import_messages(&mut self, session_id: uuid::Uuid, file: &SessionFile) -> Result<()> {
+    async fn import_messages(&mut self, channel_id: uuid::Uuid, file: &ChannelFile) -> Result<()> {
         let mut messages: Vec<&FileMessage> = file.messages.iter().collect();
         messages.sort_by_key(|m| m.seq);
         let mut id_map: HashMap<u64, u64> = HashMap::new();
         for m in messages {
             let parent_id = m.parent_id.and_then(|p| id_map.get(&p).copied());
             let msg = toasty::create!(Message {
-                session_id,
+                channel_id,
                 parent_id,
                 seq: m.seq,
                 role: m.role,
@@ -901,7 +1011,7 @@ impl Store {
                 }
                 toasty::create!(MessageAttachment {
                     message_id: msg.id,
-                    session_id,
+                    channel_id,
                     seq: att.seq,
                     kind: StoredAttachmentKind::from(att.kind),
                     name: att.name.clone(),
@@ -920,7 +1030,7 @@ impl Store {
                 continue;
             };
             toasty::create!(ToolCall {
-                session_id,
+                channel_id,
                 message_id,
                 seq: tc.seq,
                 name: tc.name.clone(),
@@ -940,21 +1050,21 @@ impl Store {
             .map_err(|e| DbError::Query(e.to_string()))?;
         }
 
-        let leaf_id = match file.session.leaf_id {
+        let leaf_id = match file.channel.leaf_id {
             Some(EMPTY_LEAF) => Some(EMPTY_LEAF),
             Some(id) => id_map.get(&id).copied(),
             None => None,
         };
-        self.store_leaf_raw(session_id, leaf_id).await?;
-        self.set_scroll(session_id, file.scroll).await?;
+        self.store_leaf_raw(channel_id, leaf_id).await?;
+        self.set_scroll(channel_id, file.scroll).await?;
         Ok(())
     }
 
-    /// Point the session's active branch at a (possibly new) tip; `None`
+    /// Point the channel's active branch at a (possibly new) tip; `None`
     /// clears it to an empty active path. A raw update bypasses the model's
     /// auto-timestamp, so `updated_at` is untouched.
     pub async fn set_active_leaf(&mut self, id: uuid::Uuid, leaf_id: Option<u64>) -> Result<()> {
-        toasty::sql::statement("UPDATE sessions SET leaf_id = ?1 WHERE id = ?2")
+        toasty::sql::statement("UPDATE channels SET leaf_id = ?1 WHERE id = ?2")
             .bind_typed(leaf_id.unwrap_or(EMPTY_LEAF), db::Type::UnsignedInteger(8))
             .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
             .exec(&mut self.db)
@@ -964,10 +1074,10 @@ impl Store {
     }
 
     /// Write a leaf id verbatim, `None` storing SQL `NULL`: the "unset"
-    /// shape format-1 session files use for a tip the loader reconstructs
+    /// shape format-1 channel files use for a tip the loader reconstructs
     /// from the newest message.
     async fn store_leaf_raw(&mut self, id: uuid::Uuid, leaf_id: Option<u64>) -> Result<()> {
-        toasty::sql::statement("UPDATE sessions SET leaf_id = ?1 WHERE id = ?2")
+        toasty::sql::statement("UPDATE channels SET leaf_id = ?1 WHERE id = ?2")
             .bind_typed(leaf_id, db::Type::UnsignedInteger(8))
             .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
             .exec(&mut self.db)
@@ -999,7 +1109,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub async fn append_tool_call(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         message_id: u64,
         seq: u64,
         name: &str,
@@ -1015,7 +1125,7 @@ impl Store {
         duration_ms: u64,
     ) -> Result<u64> {
         let tc = toasty::create!(ToolCall {
-            session_id,
+            channel_id,
             message_id,
             seq,
             name: name.to_string(),
@@ -1045,11 +1155,11 @@ impl Store {
         Ok(rows.into_iter().map(StoredToolCall::from).collect())
     }
 
-    async fn tool_calls_for_session(
+    async fn tool_calls_for_channel(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
     ) -> Result<Vec<StoredToolCall>> {
-        let rows = ToolCall::filter_by_session_id(session_id)
+        let rows = ToolCall::filter_by_channel_id(channel_id)
             .order_by(ToolCall::fields().seq().asc())
             .exec(&mut self.db)
             .await
@@ -1063,11 +1173,11 @@ impl Store {
     /// first (core rewinds it to the deleted node's parent).
     pub async fn delete_branch(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         root_id: u64,
     ) -> Result<Vec<u64>> {
-        let rows = toasty::sql::query("SELECT id, parent_id FROM messages WHERE session_id = ?1")
-            .bind_typed(session_id.as_bytes().to_vec(), db::Type::Blob)
+        let rows = toasty::sql::query("SELECT id, parent_id FROM messages WHERE channel_id = ?1")
+            .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
             .column_types([Type::I64, Type::I64])
             .exec(&mut self.db)
             .await
@@ -1120,26 +1230,25 @@ impl Store {
         Ok(subtree)
     }
 
-    pub async fn delete_session(&mut self, id: uuid::Uuid) -> Result<()> {
-        Session::filter_by_id(id)
+    pub async fn delete_channel(&mut self, id: uuid::Uuid) -> Result<()> {
+        Channel::filter_by_id(id)
             .delete()
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-        toasty::sql::statement("DELETE FROM session_locks WHERE session_id = ?1")
+        toasty::sql::statement("DELETE FROM channel_locks WHERE channel_id = ?1")
             .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-        self.unclaim_session(id)?;
         Ok(())
     }
 
     pub async fn search_messages(&mut self, query: &str, limit: u64) -> Result<Vec<SearchHit>> {
         let rows = toasty::sql::query(
-            "SELECT m.id, m.session_id, m.seq, m.role, m.content, s.title, \
+            "SELECT m.id, m.channel_id, m.seq, m.role, m.content, s.title, \
              fts_score(m.content, ?1) AS score \
-             FROM messages m JOIN sessions s ON s.id = m.session_id \
+             FROM messages m JOIN channels s ON s.id = m.channel_id \
              WHERE fts_match(m.content, ?1) \
              ORDER BY score DESC \
              LIMIT ?2",
@@ -1192,11 +1301,11 @@ impl Store {
             };
             hits.push(SearchHit {
                 message_id: get_u64(0),
-                session_id: get_uuid(1),
+                channel_id: get_uuid(1),
                 seq: get_u64(2),
                 role: MsgRole::from_str_loose(&get_str(3)),
                 content: get_str(4),
-                session_title: get_str(5),
+                channel_title: get_str(5),
                 score: get_f64(6),
                 source: SearchSource::Fts,
             });
@@ -1207,7 +1316,7 @@ impl Store {
     pub async fn upsert_embedding(
         &mut self,
         message_id: u64,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         seq: u64,
         content: &str,
         vec: Vec<u8>,
@@ -1229,7 +1338,7 @@ impl Store {
         }
         toasty::create!(MessageEmbedding {
             message_id,
-            session_id,
+            channel_id,
             seq,
             content: content.to_string(),
             vec,
@@ -1245,7 +1354,7 @@ impl Store {
         limit: u64,
     ) -> Result<Vec<EmbeddableMessage>> {
         let rows = toasty::sql::query(
-            "SELECT m.id, m.session_id, m.seq, m.content \
+            "SELECT m.id, m.channel_id, m.seq, m.content \
              FROM messages m LEFT JOIN message_embeddings e ON e.message_id = m.id \
              WHERE e.id IS NULL \
              ORDER BY m.id ASC \
@@ -1283,7 +1392,7 @@ impl Store {
             };
             out.push(EmbeddableMessage {
                 id: get_u64(0),
-                session_id: get_uuid(1),
+                channel_id: get_uuid(1),
                 seq: get_u64(2),
                 content: get_str(3),
             });
@@ -1294,11 +1403,11 @@ impl Store {
     pub async fn semantic_search(&mut self, vec: Vec<f32>, limit: u64) -> Result<Vec<SearchHit>> {
         let vec_blob = f32_blob(&vec);
         let rows = toasty::sql::query(
-            "SELECT m.id, m.session_id, m.seq, m.role, m.content, s.title, \
+            "SELECT m.id, m.channel_id, m.seq, m.role, m.content, s.title, \
              vector_distance_cos(e.vec, ?1) AS d \
              FROM message_embeddings e \
              JOIN messages m ON m.id = e.message_id \
-             JOIN sessions s ON s.id = m.session_id \
+             JOIN channels s ON s.id = m.channel_id \
              ORDER BY d ASC \
              LIMIT ?2",
         )
@@ -1350,11 +1459,11 @@ impl Store {
             };
             hits.push(SearchHit {
                 message_id: get_u64(0),
-                session_id: get_uuid(1),
+                channel_id: get_uuid(1),
                 seq: get_u64(2),
                 role: MsgRole::from_str_loose(&get_str(3)),
                 content: get_str(4),
-                session_title: get_str(5),
+                channel_title: get_str(5),
                 score: get_f64(6),
                 source: SearchSource::Semantic,
             });
@@ -1362,15 +1471,15 @@ impl Store {
         Ok(hits)
     }
 
-    async fn messages_for_session(&mut self, id: uuid::Uuid) -> Result<Vec<StoredMessage>> {
-        let messages = Message::filter_by_session_id(id)
+    async fn messages_for_channel(&mut self, id: uuid::Uuid) -> Result<Vec<StoredMessage>> {
+        let messages = Message::filter_by_channel_id(id)
             .order_by(Message::fields().seq().asc())
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
         let mut stored: Vec<StoredMessage> =
             messages.into_iter().map(StoredMessage::from).collect();
-        let attachments = MessageAttachment::filter_by_session_id(id)
+        let attachments = MessageAttachment::filter_by_channel_id(id)
             .order_by(MessageAttachment::fields().seq().asc())
             .exec(&mut self.db)
             .await
@@ -1387,8 +1496,8 @@ impl Store {
         Ok(stored)
     }
 
-    async fn message_count(&mut self, session_id: uuid::Uuid) -> Result<u64> {
-        let count: u64 = Message::filter_by_session_id(session_id)
+    async fn message_count(&mut self, channel_id: uuid::Uuid) -> Result<u64> {
+        let count: u64 = Message::filter_by_channel_id(channel_id)
             .count()
             .exec(&mut self.db)
             .await
@@ -1396,8 +1505,8 @@ impl Store {
         Ok(count)
     }
 
-    async fn next_seq(&mut self, session_id: uuid::Uuid) -> Result<u64> {
-        let last = Message::filter_by_session_id(session_id)
+    async fn next_seq(&mut self, channel_id: uuid::Uuid) -> Result<u64> {
+        let last = Message::filter_by_channel_id(channel_id)
             .latest_by(Message::fields().seq())
             .first()
             .exec(&mut self.db)
@@ -1408,9 +1517,9 @@ impl Store {
 
     pub async fn last_turn(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
     ) -> Result<Option<(StoredMessage, StoredMessage)>> {
-        let messages = self.messages_for_session(session_id).await?;
+        let messages = self.messages_for_channel(channel_id).await?;
         let mut i = messages.len();
         while i >= 2 {
             i -= 1;
@@ -1448,7 +1557,7 @@ impl Store {
     pub async fn attach_message_content(
         &mut self,
         message_id: u64,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         items: &[(shuvarie_llm::Attachment, Option<Vec<u8>>)],
     ) -> Result<()> {
         for (attachment, content) in items {
@@ -1464,7 +1573,7 @@ impl Store {
         for (seq, (attachment, _)) in items.iter().enumerate() {
             toasty::create!(MessageAttachment {
                 message_id,
-                session_id,
+                channel_id,
                 seq: seq as u64,
                 kind: StoredAttachmentKind::from(attachment.kind),
                 name: attachment.name.clone(),
@@ -1476,7 +1585,7 @@ impl Store {
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
         }
-        self.touch_session(session_id).await?;
+        self.touch_channel(channel_id).await?;
         Ok(())
     }
 
@@ -1505,7 +1614,7 @@ impl Store {
     }
 
     /// Insert one blob unless its sha256 is already present (content-addressed
-    /// dedup across messages, sessions, and attachment re-uses).
+    /// dedup across messages, channels, and attachment re-uses).
     async fn put_blob_once(&mut self, sha256: &str, content: &[u8]) -> Result<()> {
         let existing = AttachmentBlob::filter_by_sha256(sha256)
             .first()
@@ -1526,10 +1635,10 @@ impl Store {
     }
 
     /// Fill every [`FileAttachment`]'s `content_base64` from the blob table
-    /// when the blob exists. [`SessionFile::from_stored`] writes metadata
-    /// only; the export call sites run this so an export keeps the session's
+    /// when the blob exists. [`ChannelFile::from_stored`] writes metadata
+    /// only; the export call sites run this so an export keeps the channel's
     /// attachment bytes self-contained through a lossless round trip.
-    pub async fn hydrate_attachment_blobs(&mut self, file: &mut SessionFile) -> Result<()> {
+    pub async fn hydrate_attachment_blobs(&mut self, file: &mut ChannelFile) -> Result<()> {
         for message in &mut file.messages {
             for attachment in &mut message.attachments {
                 if let Some(content) = self.attachment_blob(&attachment.sha256).await? {
@@ -1561,9 +1670,9 @@ impl Store {
         Ok(())
     }
 
-    async fn touch_session(&mut self, id: uuid::Uuid) -> Result<()> {
+    async fn touch_channel(&mut self, id: uuid::Uuid) -> Result<()> {
         let now = jiff::Timestamp::now();
-        let update = Session::update_by_id(id).updated_at(now);
+        let update = Channel::update_by_id(id).updated_at(now);
         update
             .exec(&mut self.db)
             .await
@@ -1571,14 +1680,21 @@ impl Store {
         Ok(())
     }
 
-    /// Persist a session's chat scroll position. A raw update bypasses the
-    /// model's auto-timestamp, so `updated_at` is untouched and scrolling
-    /// never reorders the session list.
+    /// Persist this client's view of a channel: its chat scroll position. A raw
+    /// write bypasses the model's auto-timestamps, so scrolling never reorders
+    /// the channel list, and the row is created on first scroll.
     pub async fn set_scroll(&mut self, id: uuid::Uuid, scroll: StoredScroll) -> Result<()> {
+        let client = self.client_key().to_string();
         toasty::sql::statement(
-            "UPDATE sessions SET scroll_sticky = ?1, scroll_turn = ?2, scroll_row = ?3 \
-             WHERE id = ?4",
+            "INSERT OR REPLACE INTO channel_views \
+             (channel_id, client_id, position, scroll_sticky, scroll_turn, scroll_row) \
+             VALUES (?1, ?2, \
+                     COALESCE((SELECT position FROM channel_views \
+                               WHERE channel_id = ?1 AND client_id = ?2), 0), \
+                     ?3, ?4, ?5)",
         )
+        .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
+        .bind_typed(client, db::Type::Text)
         .bind_typed(scroll.sticky, db::Type::Boolean)
         .bind_typed(
             scroll.anchor.map(|(turn, _)| turn),
@@ -1588,17 +1704,33 @@ impl Store {
             scroll.anchor.map(|(_, row)| row),
             db::Type::UnsignedInteger(8),
         )
-        .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
         .exec(&mut self.db)
         .await
         .map_err(|e| DbError::Query(e.to_string()))?;
         Ok(())
     }
 
-    /// Rename a session. A raw update bypasses the model's auto-timestamp, so
-    /// `updated_at` is untouched and renaming never reorders the session list.
+    /// This client's stored view of a channel, or the default when it has none.
+    async fn view_scroll(&mut self, id: uuid::Uuid) -> Result<StoredScroll> {
+        let client = self.client_key().to_string();
+        let views = ChannelView::filter(ChannelView::fields().channel_id().eq(id))
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        Ok(views
+            .into_iter()
+            .find(|view| view.client_id == client)
+            .map(|view| StoredScroll {
+                sticky: view.scroll_sticky,
+                anchor: view.scroll_turn.zip(view.scroll_row),
+            })
+            .unwrap_or_default())
+    }
+
+    /// Rename a channel. A raw update bypasses the model's auto-timestamp, so
+    /// `updated_at` is untouched and renaming never reorders the channel list.
     pub async fn set_title(&mut self, id: uuid::Uuid, title: &str) -> Result<()> {
-        toasty::sql::statement("UPDATE sessions SET title = ?1 WHERE id = ?2")
+        toasty::sql::statement("UPDATE channels SET title = ?1 WHERE id = ?2")
             .bind_typed(title, db::Type::Text)
             .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
             .exec(&mut self.db)
@@ -1619,7 +1751,7 @@ impl Store {
         title: &str,
     ) -> Result<bool> {
         let updated =
-            toasty::sql::statement("UPDATE sessions SET title = ?1 WHERE id = ?2 AND title = ?3")
+            toasty::sql::statement("UPDATE channels SET title = ?1 WHERE id = ?2 AND title = ?3")
                 .bind_typed(title, db::Type::Text)
                 .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
                 .bind_typed(expected, db::Type::Text)
@@ -1629,11 +1761,11 @@ impl Store {
         Ok(updated > 0)
     }
 
-    /// Set the session's active scene. A raw update bypasses the model's
+    /// Set the channel's active scene. A raw update bypasses the model's
     /// auto-timestamp, so `updated_at` is untouched and a scene switch never
-    /// reorders the session list.
+    /// reorders the channel list.
     pub async fn set_scene(&mut self, id: uuid::Uuid, scene: Option<&str>) -> Result<()> {
-        toasty::sql::statement("UPDATE sessions SET scene = ?1 WHERE id = ?2")
+        toasty::sql::statement("UPDATE channels SET scene = ?1 WHERE id = ?2")
             .bind_typed(scene, db::Type::Text)
             .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
             .exec(&mut self.db)
@@ -1642,25 +1774,25 @@ impl Store {
         Ok(())
     }
 
-    pub async fn acquire_session_lock(
+    pub async fn acquire_channel_lock(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         now_ms: i64,
     ) -> Result<LockAcquire> {
         let Some(client_id) = self.client_id.clone() else {
             return Ok(LockAcquire::Acquired);
         };
-        let cutoff = now_ms - SESSION_LOCK_TTL_MS;
-        if let Some((holder, beat)) = self.lock_row(session_id).await? {
+        let cutoff = now_ms - CHANNEL_LOCK_TTL_MS;
+        if let Some((holder, beat)) = self.lock_row(channel_id).await? {
             if holder == client_id.as_ref() {
-                self.touch_session_lock(session_id, now_ms).await?;
+                self.touch_channel_lock(channel_id, now_ms).await?;
                 return Ok(LockAcquire::Ours);
             }
             if beat >= cutoff {
                 return Ok(LockAcquire::Held);
             }
             let taken = self
-                .takeover_session_lock(session_id, &client_id, now_ms, cutoff)
+                .takeover_channel_lock(channel_id, &client_id, now_ms, cutoff)
                 .await?;
             return Ok(if taken > 0 {
                 LockAcquire::Acquired
@@ -1669,9 +1801,9 @@ impl Store {
             });
         }
         match toasty::sql::statement(
-            "INSERT INTO session_locks (session_id, client_id, beat) VALUES (?1, ?2, ?3)",
+            "INSERT INTO channel_locks (channel_id, client_id, beat) VALUES (?1, ?2, ?3)",
         )
-        .bind_typed(session_id.as_bytes().to_vec(), db::Type::Blob)
+        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
         .bind_typed(client_id.to_string(), db::Type::Text)
         .bind(now_ms)
         .exec(&mut self.db)
@@ -1680,7 +1812,7 @@ impl Store {
             Ok(_) => Ok(LockAcquire::Acquired),
             Err(_) => {
                 let taken = self
-                    .takeover_session_lock(session_id, &client_id, now_ms, cutoff)
+                    .takeover_channel_lock(channel_id, &client_id, now_ms, cutoff)
                     .await?;
                 Ok(if taken > 0 {
                     LockAcquire::Acquired
@@ -1691,19 +1823,19 @@ impl Store {
         }
     }
 
-    pub async fn touch_session_lock(
+    pub async fn touch_channel_lock(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         now_ms: i64,
     ) -> Result<bool> {
         let Some(client_id) = self.client_id.clone() else {
             return Ok(true);
         };
         let updated = toasty::sql::statement(
-            "UPDATE session_locks SET beat = ?1 WHERE session_id = ?2 AND client_id = ?3",
+            "UPDATE channel_locks SET beat = ?1 WHERE channel_id = ?2 AND client_id = ?3",
         )
         .bind(now_ms)
-        .bind_typed(session_id.as_bytes().to_vec(), db::Type::Blob)
+        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
         .bind_typed(client_id.to_string(), db::Type::Text)
         .exec(&mut self.db)
         .await
@@ -1711,14 +1843,14 @@ impl Store {
         Ok(updated > 0)
     }
 
-    pub async fn release_session_lock(&mut self, session_id: uuid::Uuid) -> Result<()> {
+    pub async fn release_channel_lock(&mut self, channel_id: uuid::Uuid) -> Result<()> {
         let Some(client_id) = self.client_id.clone() else {
             return Ok(());
         };
         toasty::sql::statement(
-            "DELETE FROM session_locks WHERE session_id = ?1 AND client_id = ?2",
+            "DELETE FROM channel_locks WHERE channel_id = ?1 AND client_id = ?2",
         )
-        .bind_typed(session_id.as_bytes().to_vec(), db::Type::Blob)
+        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
         .bind_typed(client_id.to_string(), db::Type::Text)
         .exec(&mut self.db)
         .await
@@ -1726,9 +1858,9 @@ impl Store {
         Ok(())
     }
 
-    pub async fn locked_by_other(&mut self, session_id: uuid::Uuid, now_ms: i64) -> Result<bool> {
-        let cutoff = now_ms - SESSION_LOCK_TTL_MS;
-        Ok(match self.lock_row(session_id).await? {
+    pub async fn locked_by_other(&mut self, channel_id: uuid::Uuid, now_ms: i64) -> Result<bool> {
+        let cutoff = now_ms - CHANNEL_LOCK_TTL_MS;
+        Ok(match self.lock_row(channel_id).await? {
             Some((holder, beat)) => {
                 beat >= cutoff && Some(holder.as_str()) != self.client_id.as_deref()
             }
@@ -1736,10 +1868,10 @@ impl Store {
         })
     }
 
-    async fn ensure_session_locks(&mut self) -> Result<()> {
+    async fn ensure_channel_locks(&mut self) -> Result<()> {
         toasty::sql::statement(
-            "CREATE TABLE IF NOT EXISTS session_locks ( \
-                 session_id BLOB PRIMARY KEY, \
+            "CREATE TABLE IF NOT EXISTS channel_locks ( \
+                 channel_id BLOB PRIMARY KEY, \
                  client_id TEXT NOT NULL, \
                  beat INTEGER NOT NULL)",
         )
@@ -1749,10 +1881,10 @@ impl Store {
         Ok(())
     }
 
-    async fn lock_row(&mut self, session_id: uuid::Uuid) -> Result<Option<(String, i64)>> {
+    async fn lock_row(&mut self, channel_id: uuid::Uuid) -> Result<Option<(String, i64)>> {
         let rows =
-            toasty::sql::query("SELECT client_id, beat FROM session_locks WHERE session_id = ?1")
-                .bind_typed(session_id.as_bytes().to_vec(), db::Type::Blob)
+            toasty::sql::query("SELECT client_id, beat FROM channel_locks WHERE channel_id = ?1")
+                .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
                 .column_types([Type::String, Type::I64])
                 .exec(&mut self.db)
                 .await
@@ -1772,18 +1904,18 @@ impl Store {
         }))
     }
 
-    async fn takeover_session_lock(
+    async fn takeover_channel_lock(
         &mut self,
-        session_id: uuid::Uuid,
+        channel_id: uuid::Uuid,
         client_id: &str,
         now_ms: i64,
         cutoff: i64,
     ) -> Result<u64> {
         toasty::sql::statement(
-            "UPDATE session_locks SET client_id = ?2, beat = ?3 \
-             WHERE session_id = ?1 AND client_id != ?2 AND beat < ?4",
+            "UPDATE channel_locks SET client_id = ?2, beat = ?3 \
+             WHERE channel_id = ?1 AND client_id != ?2 AND beat < ?4",
         )
-        .bind_typed(session_id.as_bytes().to_vec(), db::Type::Blob)
+        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
         .bind_typed(client_id.to_string(), db::Type::Text)
         .bind(now_ms)
         .bind(cutoff)
@@ -1792,16 +1924,16 @@ impl Store {
         .map_err(|e| DbError::Query(e.to_string()))
     }
 
-    async fn locked_session_ids(&mut self, now_ms: i64) -> Result<HashSet<uuid::Uuid>> {
-        let cutoff = now_ms - SESSION_LOCK_TTL_MS;
+    async fn locked_channel_ids(&mut self, now_ms: i64) -> Result<HashSet<uuid::Uuid>> {
+        let cutoff = now_ms - CHANNEL_LOCK_TTL_MS;
         let client_id = self.client_id.clone();
         let query = match &client_id {
             Some(client) => toasty::sql::query(
-                "SELECT session_id FROM session_locks WHERE beat >= ?1 AND client_id != ?2",
+                "SELECT channel_id FROM channel_locks WHERE beat >= ?1 AND client_id != ?2",
             )
             .bind(cutoff)
             .bind_typed(client.to_string(), db::Type::Text),
-            None => toasty::sql::query("SELECT session_id FROM session_locks WHERE beat >= ?1")
+            None => toasty::sql::query("SELECT channel_id FROM channel_locks WHERE beat >= ?1")
                 .bind(cutoff),
         };
         let rows = query
@@ -1822,11 +1954,47 @@ impl Store {
     }
 }
 
-fn scroll_of(session: &Session) -> StoredScroll {
-    StoredScroll {
-        sticky: session.scroll_sticky,
-        anchor: session.scroll_turn.zip(session.scroll_row),
-    }
+/// The readable handle for a channel, derived from its id: the same id always
+/// yields the same name, so a legacy row gets the name it would have been given
+/// at creation and a retried create costs nothing. Uniqueness is not guaranteed
+/// and not required — the picker shows titles; `@name` addressing (a later
+/// phase) resolves a collision with a suffix.
+pub fn channel_name(id: uuid::Uuid) -> String {
+    const ADJECTIVES: [&str; 24] = [
+        "brisk",
+        "quiet",
+        "brave",
+        "golden",
+        "hollow",
+        "keen",
+        "lucid",
+        "nimble",
+        "pale",
+        "restless",
+        "shy",
+        "steady",
+        "subtle",
+        "swift",
+        "tidal",
+        "vivid",
+        "wandering",
+        "wry",
+        "amber",
+        "ashen",
+        "candid",
+        "dusky",
+        "fleet",
+        "grave",
+    ];
+    const NOUNS: [&str; 24] = [
+        "falcon", "harbor", "lantern", "meadow", "cipher", "ember", "thicket", "comet", "anvil",
+        "beacon", "cedar", "delta", "ferry", "garnet", "heron", "islet", "jetty", "kestrel",
+        "lattice", "meteor", "nimbus", "otter", "prism", "quarry",
+    ];
+    let bytes = id.as_bytes();
+    let adjective = ADJECTIVES[bytes[0] as usize % ADJECTIVES.len()];
+    let noun = NOUNS[bytes[1] as usize % NOUNS.len()];
+    format!("{adjective}-{noun}")
 }
 
 fn now_ms() -> i64 {
@@ -1867,7 +2035,7 @@ mod tests {
     async fn store_with_attached_image() -> (Store, uuid::Uuid) {
         let mut store = Store::open_in_memory().await.unwrap();
         let id = store
-            .create_session("attachments", None, None, None)
+            .create_channel("attachments", None, None, None)
             .await
             .unwrap();
         let message = store
@@ -1940,37 +2108,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn purge_session_rows_cleans_and_gcs_blobs() {
+    async fn purge_channel_rows_cleans_and_gcs_blobs() {
         let (mut store, id) = store_with_attached_image().await;
-        store.purge_session_rows(id).await.unwrap();
+        store.purge_channel_rows(id).await.unwrap();
         assert_eq!(blob_count(&mut store).await, 0);
-        let messages = store.messages_for_session(id).await.unwrap();
+        let messages = store.messages_for_channel(id).await.unwrap();
         assert!(messages.is_empty());
     }
 
-    /// A workspace's local store lands under *that* root, not the process cwd:
-    /// this is what lets a TUI tab point a core task at another directory.
+    /// A handle is scoped to the workspace it was opened for, and the store
+    /// file is the configured one — not one per workspace.
     #[tokio::test]
-    async fn for_workspace_opens_the_local_store_under_the_given_root() {
+    async fn for_workspace_registers_the_workspace_and_scopes_the_handle() {
+        let data = tempfile::tempdir().unwrap();
         let root = tempfile::TempDir::new().unwrap();
-        let expected = root.path().join(WORKSPACE_DIR_NAME).join(GLOBAL_DB_FILE);
-        assert_eq!(Store::default_path_at(root.path()), expected);
-
-        let mut store = Store::for_workspace(root.path(), false).await.unwrap();
-        assert!(
-            expected.exists(),
-            "the local database is created at {expected:?}"
+        let db = shuvarie_config::DbConfig::default();
+        let store = Store::open_scoped_in(data.path(), root.path(), &db)
+            .await
+            .unwrap();
+        assert_ne!(
+            store.workspace_id(),
+            Some(UNCLAIMED_WORKSPACE),
+            "a real directory registers a workspace"
         );
-        // The store is usable and belongs to this root, not to the cwd.
-        let id = store.create_session("tab", None, None, None).await.unwrap();
-        assert!(store.messages_for_session(id).await.unwrap().is_empty());
+        assert!(data.path().join(GLOBAL_DB_FILE).exists());
 
-        // A second root gets its own database file, so two tabs never share
-        // history by accident.
+        // A second root gets its own workspace, in the same file.
         let other = tempfile::TempDir::new().unwrap();
-        let other_path = Store::default_path_at(other.path());
-        assert_ne!(other_path, expected);
-        let _ = Store::for_workspace(other.path(), false).await.unwrap();
-        assert!(other_path.exists());
+        let other_store = Store::open_scoped_in(data.path(), other.path(), &db)
+            .await
+            .unwrap();
+        assert_ne!(other_store.workspace_id(), store.workspace_id());
+        assert!(data.path().join(GLOBAL_DB_FILE).exists());
+        assert!(!Store::legacy_path_at(root.path()).exists());
     }
 }

@@ -24,9 +24,9 @@ use super::theme;
 /// A tab's identity. Allocated once and never reused, so a message in flight
 /// can name a tab that has since been closed without landing in its successor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub struct TabId(usize);
+pub struct ChannelId(usize);
 
-impl TabId {
+impl ChannelId {
     pub fn new(id: usize) -> Self {
         Self(id)
     }
@@ -35,7 +35,7 @@ impl TabId {
 /// One tab: a core task, the workspace it runs in, and the screen it owns while
 /// it is not the active tab.
 pub struct Tab {
-    pub id: TabId,
+    pub id: ChannelId,
     /// The workspace this tab's core resolves every path against, and what its
     /// sidebar shows.
     pub root: PathBuf,

@@ -13,7 +13,9 @@ async fn main() -> anyhow::Result<()> {
 
     let mut builder = toasty::Db::builder();
     builder.models(toasty::models!(
-        shuvarie_db::Session,
+        shuvarie_db::Workspace,
+        shuvarie_db::Channel,
+        shuvarie_db::ChannelView,
         shuvarie_db::Message,
         shuvarie_db::MessageEmbedding,
         shuvarie_db::MessageAttachment,

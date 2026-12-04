@@ -1,8 +1,8 @@
-//! The on-disk session interchange format (`shuvarie-db::SessionFile`): a
-//! versioned JSON snapshot of one session — its row, the full message tree,
+//! The on-disk channel interchange format (`shuvarie-db::ChannelFile`): a
+//! versioned JSON snapshot of one channel — its row, the full message tree,
 //! the tool calls, and the scroll position. Written by `shuvarie
-//! --export-session` and the `/export` command, restored by
-//! `shuvarie --import-session`. Message embeddings are not part of the file;
+//! --export-channel` and the `/export` command, restored by
+//! `shuvarie --import-channel`. Message embeddings are not part of the file;
 //! they are regenerated after an import.
 
 use jiff::Timestamp;
@@ -10,7 +10,7 @@ use shuvarie_llm::TokenUsage;
 
 use crate::error::{DbError, Result};
 use crate::model::{MsgRole, ReasoningSegment, TextSegment};
-use crate::store::{StoredMessage, StoredScroll, StoredSession, StoredToolCall};
+use crate::store::{StoredChannel, StoredMessage, StoredScroll, StoredToolCall};
 
 pub const FILE_FORMAT: u32 = 1;
 
@@ -33,9 +33,9 @@ pub struct FileAttachment {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct SessionFile {
+pub struct ChannelFile {
     pub format: u32,
-    pub session: FileSession,
+    pub channel: FileChannel,
     pub messages: Vec<FileMessage>,
     #[serde(default)]
     pub tool_calls: Vec<FileToolCall>,
@@ -46,7 +46,7 @@ pub struct SessionFile {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct FileSession {
+pub struct FileChannel {
     pub id: uuid::Uuid,
     pub title: String,
     #[serde(default)]
@@ -58,7 +58,7 @@ pub struct FileSession {
     /// Message id of the active branch's tip.
     #[serde(default)]
     pub leaf_id: Option<u64>,
-    /// Session row timestamps, epoch milliseconds; `None` = import with the
+    /// Channel row timestamps, epoch milliseconds; `None` = import with the
     /// current time.
     #[serde(default)]
     pub created_at: Option<i64>,
@@ -69,7 +69,7 @@ pub struct FileSession {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileMessage {
     pub id: u64,
-    /// Parent message id in the session tree; `None` for root prompts.
+    /// Parent message id in the channel tree; `None` for root prompts.
     #[serde(default)]
     pub parent_id: Option<u64>,
     pub seq: u64,
@@ -145,11 +145,11 @@ pub struct FileToolCall {
     pub duration_ms: u64,
 }
 
-impl SessionFile {
-    pub fn from_stored(stored: &StoredSession) -> Self {
+impl ChannelFile {
+    pub fn from_stored(stored: &StoredChannel) -> Self {
         Self {
             format: FILE_FORMAT,
-            session: FileSession {
+            channel: FileChannel {
                 id: stored.id,
                 title: stored.title.clone(),
                 provider: stored.provider.clone(),
@@ -167,14 +167,14 @@ impl SessionFile {
 
     pub fn to_json(&self) -> Result<String> {
         serde_json::to_string_pretty(self)
-            .map_err(|e| DbError::SessionFile(format!("serialize: {e}")))
+            .map_err(|e| DbError::ChannelFile(format!("serialize: {e}")))
     }
 
     pub fn from_json(json: &str) -> Result<Self> {
         let file: Self =
-            serde_json::from_str(json).map_err(|e| DbError::SessionFile(format!("parse: {e}")))?;
+            serde_json::from_str(json).map_err(|e| DbError::ChannelFile(format!("parse: {e}")))?;
         if file.format != FILE_FORMAT {
-            return Err(DbError::SessionFile(format!(
+            return Err(DbError::ChannelFile(format!(
                 "unsupported format {} (expected {FILE_FORMAT})",
                 file.format
             )));
@@ -185,7 +185,7 @@ impl SessionFile {
     pub fn write_json(&self, path: &std::path::Path) -> Result<()> {
         let json = self.to_json()?;
         std::fs::write(path, json.as_bytes())
-            .map_err(|e| DbError::SessionFile(format!("write {}: {e}", path.display())))
+            .map_err(|e| DbError::ChannelFile(format!("write {}: {e}", path.display())))
     }
 }
 
@@ -194,20 +194,20 @@ impl SessionFile {
 /// working directory.
 pub fn resolve_export_path(
     path: Option<&std::path::Path>,
-    session_id: uuid::Uuid,
+    channel_id: uuid::Uuid,
 ) -> std::path::PathBuf {
     match path {
-        Some(path) if path.is_dir() => path.join(default_file_name(session_id)),
+        Some(path) if path.is_dir() => path.join(default_file_name(channel_id)),
         Some(path) => path.to_path_buf(),
-        None => std::path::PathBuf::from(default_file_name(session_id)),
+        None => std::path::PathBuf::from(default_file_name(channel_id)),
     }
 }
 
-/// `<session_id>-<YYYYMMDD_HHMMSS>.json`, the name used when no export path
+/// `<channel_id>-<YYYYMMDD_HHMMSS>.json`, the name used when no export path
 /// is given.
-pub fn default_file_name(session_id: uuid::Uuid) -> String {
+pub fn default_file_name(channel_id: uuid::Uuid) -> String {
     let stamp = jiff::Zoned::now().strftime("%Y%m%d_%H%M%S").to_string();
-    format!("{session_id}-{stamp}.json")
+    format!("{channel_id}-{stamp}.json")
 }
 
 impl From<&StoredMessage> for FileMessage {
@@ -270,7 +270,7 @@ impl From<&StoredToolCall> for FileToolCall {
     }
 }
 
-/// The JSON-encodable session timestamps, back from epoch milliseconds.
+/// The JSON-encodable channel timestamps, back from epoch milliseconds.
 pub(crate) fn timestamp_from_millis(ms: Option<i64>, fallback: Timestamp) -> Timestamp {
     ms.and_then(|ms| Timestamp::from_millisecond(ms).ok())
         .unwrap_or(fallback)
@@ -297,7 +297,7 @@ mod tests {
     fn round_trips_through_json_losing_nothing() {
         let json = r#"{
             "format": 1,
-            "session": {
+            "channel": {
                 "id": "019370ff-2f52-7000-8000-000000000000",
                 "title": "t",
                 "provider": null,
@@ -326,9 +326,9 @@ mod tests {
             ],
             "scroll": { "sticky": false, "anchor": [1, 2] }
         }"#;
-        let file = SessionFile::from_json(json).unwrap();
-        assert_eq!(file.session.title, "t");
-        assert_eq!(file.session.model.as_deref(), Some("m"));
+        let file = ChannelFile::from_json(json).unwrap();
+        assert_eq!(file.channel.title, "t");
+        assert_eq!(file.channel.model.as_deref(), Some("m"));
         assert_eq!(file.messages.len(), 2);
         assert_eq!(file.messages[0].role, MsgRole::User);
         assert_eq!(file.messages[1].parent_id, Some(1));
@@ -336,15 +336,15 @@ mod tests {
         assert_eq!(file.tool_calls[0].name, "read_file");
         assert_eq!(file.scroll.anchor, Some((1, 2)));
 
-        let round = SessionFile::from_json(&file.to_json().unwrap()).unwrap();
-        assert_eq!(round.session.id, file.session.id);
+        let round = ChannelFile::from_json(&file.to_json().unwrap()).unwrap();
+        assert_eq!(round.channel.id, file.channel.id);
         assert_eq!(round.messages.len(), file.messages.len());
         assert_eq!(round.tool_calls.len(), file.tool_calls.len());
     }
 
     #[test]
     fn from_json_rejects_unknown_format() {
-        let err = SessionFile::from_json(r#"{"format": 99, "session": {"id": "019370ff-2f52-7000-8000-000000000000", "title": "t"}, "messages": []}"#)
+        let err = ChannelFile::from_json(r#"{"format": 99, "channel": {"id": "019370ff-2f52-7000-8000-000000000000", "title": "t"}, "messages": []}"#)
             .unwrap_err();
         assert!(
             err.to_string().contains("unsupported format 99"),

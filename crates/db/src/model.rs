@@ -188,26 +188,83 @@ impl MsgRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, toasty::Embed)]
 #[column(rename_all = "snake_case")]
-pub enum SessionType {
-    Main,
+pub enum ChannelKind {
+    /// A channel a person opened; the only kind the picker lists by default.
+    Root,
+    /// A child channel: a subagent conversation hanging off its parent.
     Worker,
 }
 
+/// How a channel answers its own permission gates when no client is attached to
+/// answer them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, toasty::Embed)]
+#[column(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Wait for a client to answer (the interactive default).
+    #[default]
+    Ask,
+    /// Let the call through.
+    Allow,
+    /// Refuse the call.
+    Deny,
+}
+
+/// A project directory channels belong to. One row per canonicalized root, so a
+/// channel always names where its tools, shell, context files and permission
+/// rules resolve.
 #[derive(Debug, toasty::Model)]
-pub struct Session {
+pub struct Workspace {
     #[key]
     #[auto(uuid(v7))]
     pub id: uuid::Uuid,
+    /// Canonicalized workspace root. [`UNCLAIMED_WORKSPACE`]'s path is `""`.
+    #[unique]
+    pub path: String,
+    /// Display name (usually the root's last component).
+    pub name: String,
+    #[auto]
+    pub created_at: jiff::Timestamp,
+    /// Newest channel activity here; drives "recent projects" listings.
+    pub last_used_at: jiff::Timestamp,
+}
+
+/// The workspace legacy rows belong to until a real root claims them: rows
+/// written before the global store, and channels whose directory has gone.
+/// Its `path` is empty, which no real root can be.
+pub const UNCLAIMED_WORKSPACE: uuid::Uuid = uuid::Uuid::nil();
+
+/// One durable conversation. A channel is what a TUI tab *shows*; it outlives
+/// the tab, the process, and the store handle that created it.
+#[derive(Debug, toasty::Model)]
+pub struct Channel {
+    #[key]
+    #[auto(uuid(v7))]
+    pub id: uuid::Uuid,
+    /// Readable handle (`"brisk-falcon"`), derived from the id. Indexed, not
+    /// unique: legacy rows are named at migration time and a collision there
+    /// must not abort an upgrade. Creation resolves a collision with a suffix.
+    #[index]
+    pub name: String,
+    /// Display title (first prompt, `/title`, or the LLM).
     pub title: String,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    /// The session's active scene; `None` = the built-in default scene.
-    pub scene: Option<String>,
-    pub session_type: SessionType,
+    #[index]
+    pub workspace_id: uuid::Uuid,
+    #[belongs_to(key = workspace_id, references = id)]
+    pub workspace: toasty::Deferred<Workspace>,
     #[index]
     pub parent_id: Option<uuid::Uuid>,
     #[belongs_to(key = parent_id, references = id)]
-    pub parent: toasty::Deferred<Session>,
+    pub parent: toasty::Deferred<Channel>,
+    pub kind: ChannelKind,
+    /// How the channel answers its own permission gates when nobody is attached
+    /// to answer them. Interactive channels use `Ask`; the rest are for worker
+    /// channels and, later, unattended ones.
+    #[default(ApprovalPolicy::Ask)]
+    pub approval: ApprovalPolicy,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// The channel's active scene; `None` = the built-in default scene.
+    pub scene: Option<String>,
     /// The message id of the active branch's tip; the chain from it up to the
     /// root (via `messages.parent_id`) is the conversation's active path.
     pub leaf_id: Option<u64>,
@@ -215,17 +272,25 @@ pub struct Session {
     pub created_at: jiff::Timestamp,
     #[auto]
     pub updated_at: jiff::Timestamp,
-    /// Chat pane was pinned to the bottom of the history when the session was
-    /// last left.
-    #[default(false)]
-    pub scroll_sticky: bool,
-    /// Scroll anchor turn (dense message index) the viewport top was held at
-    /// when released from the bottom.
-    pub scroll_turn: Option<u64>,
-    /// Scroll anchor wrapped row within `scroll_turn`.
-    pub scroll_row: Option<u64>,
+    pub last_active_at: jiff::Timestamp,
     #[has_many]
     pub messages: toasty::Deferred<Vec<Message>>,
+}
+
+/// One client's view of one channel: the state that belongs to whoever is
+/// looking (strip position, scroll), not to the conversation. Keyed by the pair,
+/// so a view is unique per client and channel without a surrogate id.
+#[derive(Debug, toasty::Model)]
+#[key(channel_id, client_id)]
+pub struct ChannelView {
+    pub channel_id: uuid::Uuid,
+    /// The client that owns the view (`local` for a single-process client).
+    pub client_id: String,
+    /// Position in the strip; `Alt+1..9` indexes it.
+    pub position: u32,
+    pub scroll_sticky: bool,
+    pub scroll_turn: Option<u64>,
+    pub scroll_row: Option<u64>,
 }
 
 #[derive(Debug, toasty::Model)]
@@ -234,13 +299,13 @@ pub struct Message {
     #[auto]
     pub id: u64,
     #[index]
-    pub session_id: uuid::Uuid,
-    #[belongs_to(key = session_id, references = id)]
-    pub session: toasty::Deferred<Session>,
-    /// Parent message in the session tree: `None` for root prompts, else the
+    pub channel_id: uuid::Uuid,
+    #[belongs_to(key = channel_id, references = id)]
+    pub channel: toasty::Deferred<Channel>,
+    /// Parent message in the channel tree: `None` for root prompts, else the
     /// id of the preceding node (user → assistant → user → …). A branch point
     /// is a node with several children; the active path runs from
-    /// `sessions.leaf_id` up to the root.
+    /// `channels.leaf_id` up to the root.
     #[index]
     pub parent_id: Option<u64>,
     #[belongs_to(key = parent_id, references = id)]
@@ -261,12 +326,12 @@ pub struct Message {
     pub cost: f64,
     pub summary: bool,
     /// Usage of the turn's last main-stream request (JSON), kept apart from
-    /// the combined per-row totals so a loaded session can restore the
+    /// the combined per-row totals so a loaded channel can restore the
     /// main-request context footprint and cache metrics.
     pub request_json: String,
     /// The assisted-by code of the model that produced this assistant message
     /// — the catalog's `org/model`, or the configured id for a custom model;
-    /// `None` for user rows, compaction summaries, imported sessions, and
+    /// `None` for user rows, compaction summaries, imported channels, and
     /// rows written before attribution existed.
     pub model_code: Option<String>,
     /// Scene name under which the model produced this assistant message;
@@ -275,7 +340,7 @@ pub struct Message {
     /// Wall-clock duration of the turn that produced this assistant message:
     /// prompt accepted → reply committed, so retries, compaction summarizer
     /// pauses, and tool calls are all inside it. `None` for user rows,
-    /// summaries, imported sessions, and rows written before this column
+    /// summaries, imported channels, and rows written before this column
     /// existed — distinct from a real `0`.
     pub duration_ms: Option<u64>,
     #[has_many]
@@ -290,7 +355,7 @@ pub struct ToolCall {
     #[auto]
     pub id: u64,
     #[index]
-    pub session_id: uuid::Uuid,
+    pub channel_id: uuid::Uuid,
     #[index]
     pub message_id: u64,
     #[belongs_to(key = message_id, references = id)]
@@ -320,7 +385,7 @@ pub struct MessageEmbedding {
     #[belongs_to(key = message_id, references = id)]
     pub message: toasty::Deferred<Message>,
     #[index]
-    pub session_id: uuid::Uuid,
+    pub channel_id: uuid::Uuid,
     pub seq: u64,
     pub content: String,
     pub vec: Vec<u8>,
@@ -367,7 +432,7 @@ pub struct MessageAttachment {
     #[belongs_to(key = message_id, references = id)]
     pub message: toasty::Deferred<Message>,
     #[index]
-    pub session_id: uuid::Uuid,
+    pub channel_id: uuid::Uuid,
     /// Position of the attachment within its message, 0-based.
     pub seq: u64,
     pub kind: StoredAttachmentKind,
