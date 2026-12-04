@@ -196,19 +196,17 @@ fn toggle_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
     }
 }
 
-/// A bare switch node (`auto-gen`): no arguments, no children — its presence
-/// alone sets the flag to `true`. Any argument is an error. (Only the title
-/// `auto-gen` node still uses this: unlike the `disabled`/`enabled` toggles
-/// its default is off, so the bare form is the meaningful spelling.)
+/// A switch node (`auto-gen`, `sound`): no properties, no children, and at most
+/// one boolean argument. A bare node sets the flag to `true` — for a switch
+/// whose default is off (`auto-gen`) that is the meaningful spelling — while an
+/// explicit `#false` turns off a switch whose default is on (`sound`), which
+/// has no other off spelling. Any other argument is an error.
 fn switch_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
-    if !node.entries().is_empty() {
+    if node.entries().iter().any(|entry| entry.name().is_some()) {
         return Err(node_error(
             input,
             node,
-            format!(
-                "`{}` takes no arguments (it is a switch)",
-                node.name().value()
-            ),
+            format!("`{}` takes no properties", node.name().value()),
             None,
         ));
     }
@@ -220,7 +218,11 @@ fn switch_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
             None,
         ));
     }
-    Ok(Some(true))
+    Ok(Some(match scalar_value(input, node)? {
+        None => true,
+        Some(KdlValue::Bool(value)) => *value,
+        Some(_) => return Err(type_error(input, node, "a boolean")),
+    }))
 }
 
 fn scalar_string(input: &str, node: &KdlNode) -> Result<Option<String>> {
@@ -320,9 +322,9 @@ fn parse_ui(node: &KdlNode, input: &str) -> Result<UiPrefs> {
 /// `notify { … }` — the desktop notifications: a turn that finished, failed,
 /// or blocked on the user (a permission ask or a question prompt). The
 /// `disabled` toggle turns the desktop toast off (it is on by default), the
-/// `sound` switch opts into playing an audio file (off by default), and
-/// `sound-file` / `error-sound-file` pick the files played for a completed
-/// turn, a prompt waiting on the user, and a failed turn.
+/// `sound` switch plays an audio file (on by default; `sound #false` turns it
+/// off), and `sound-file` / `error-sound-file` pick the files played for a
+/// completed turn, a prompt waiting on the user, and a failed turn.
 /// The file nodes only pick a file — `sound` alone plays the platform's own
 /// sounds — and a file named here replaces those defaults rather than adding
 /// to them.
@@ -3756,7 +3758,7 @@ fn ui_node(cfg: &UiPrefs) -> Option<KdlNode> {
 }
 
 /// Builds `notify { … }`; omitted entirely when every field is at its default
-/// (the toast on, no sound, no file named).
+/// (the toast on, the sound on, no file named).
 fn notify_node(cfg: &NotifyPrefs) -> Option<KdlNode> {
     let defaults = NotifyPrefs::default();
     let mut children = Vec::new();
@@ -3765,7 +3767,8 @@ fn notify_node(cfg: &NotifyPrefs) -> Option<KdlNode> {
         children.push(value_node("disabled", !cfg.toast));
     }
     if cfg.sound != defaults.sound {
-        children.push(KdlNode::new("sound"));
+        // The sound is on by default, so the odd value out is `sound #false`.
+        children.push(value_node("sound", cfg.sound));
     }
     // A named file is always written: the defaults name none, so a file here is
     // never the default value.
