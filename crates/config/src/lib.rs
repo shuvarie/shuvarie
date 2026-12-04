@@ -3035,7 +3035,7 @@ pub const DEFAULT_NOTIFY_ERROR_SOUNDS: &[&str] = &[];
 /// prompt — so stepping away from the terminal does not stall the turn.
 ///
 /// The toast is on by default and turned off with `disabled #true`. The sound
-/// is off by default and opted into with the `sound` switch; `sound-file` and
+/// is on by default too and turned off with `sound #false`; `sound-file` and
 /// `error-sound-file` only pick the files, they do not turn the sound on, so
 /// `sound` alone plays the defaults. Those defaults are per-platform preference
 /// lists (see [`DEFAULT_NOTIFY_SOUNDS`]), tried in order until one of them
@@ -3049,7 +3049,7 @@ pub struct NotifyPrefs {
     /// turns it off).
     pub toast: bool,
     /// Play a sound when a turn finishes or waits on the user (the `sound`
-    /// switch).
+    /// switch, on by default: `sound #false` turns it off).
     pub sound: bool,
     /// The audio file played when a turn completes or waits on the user
     /// (`sound-file`). `None` keeps the platform's own list
@@ -3065,7 +3065,7 @@ impl Default for NotifyPrefs {
     fn default() -> Self {
         Self {
             toast: true,
-            sound: false,
+            sound: true,
             sound_file: None,
             error_sound_file: None,
         }
@@ -4475,14 +4475,14 @@ mod tests {
     }
 
     #[test]
-    fn ui_notify_defaults_to_toast_on_and_sound_off() {
+    fn ui_notify_defaults_to_toast_and_sound_on() {
         for text in ["", "ui { notify }", "ui { notify { } }"] {
             let parsed = config_kdl::from_kdl(text).unwrap();
             assert_eq!(parsed.ui.notify, NotifyPrefs::default(), "text: {text:?}");
         }
         let notify = NotifyPrefs::default();
         assert!(notify.toast, "the toast is on unless `disabled #true`");
-        assert!(!notify.sound, "sound is opt-in");
+        assert!(notify.sound, "the sound is on unless `sound #false`");
         assert!(
             notify.sound_file.is_none(),
             "an unset file keeps the platform's own list"
@@ -4527,7 +4527,7 @@ mod tests {
             ui {
                 notify {
                     disabled #true
-                    sound
+                    sound #false
                     sound-file "~/.local/share/sounds/complete.oga"
                     error-sound-file "/opt/sounds/error.oga"
                 }
@@ -4535,7 +4535,7 @@ mod tests {
         "#;
         let parsed = config_kdl::from_kdl(text).unwrap();
         assert!(!parsed.ui.notify.toast);
-        assert!(parsed.ui.notify.sound);
+        assert!(!parsed.ui.notify.sound);
         assert_eq!(
             parsed.ui.notify.sound_file,
             Some(PathBuf::from("~/.local/share/sounds/complete.oga"))
@@ -4547,7 +4547,7 @@ mod tests {
 
         let text = config_kdl::to_kdl(&parsed).unwrap();
         assert!(text.contains("disabled #true"), "body: {text}");
-        assert!(text.contains("sound\n"), "body: {text}");
+        assert!(text.contains("sound #false"), "body: {text}");
         assert!(
             text.contains("sound-file \"~/.local/share/sounds/complete.oga\""),
             "body: {text}"
@@ -4567,16 +4567,54 @@ mod tests {
         );
     }
 
+    /// The sound defaults on, so a bare `sound` (or `sound #true`) is already
+    /// the default and `sound #false` is the off spelling — which is what a
+    /// config that turns it off serializes to.
     #[test]
-    fn ui_notify_sound_switch_keeps_the_toast() {
+    fn ui_notify_sound_switch_spells_on_and_off() {
         let parsed = config_kdl::from_kdl("ui { notify { sound } }").unwrap();
         assert!(parsed.ui.notify.sound);
         assert!(parsed.ui.notify.toast, "`sound` alone keeps the toast on");
+        assert!(
+            !config_kdl::to_kdl(&parsed).unwrap().contains("notify"),
+            "the bare switch is the default, so nothing is written"
+        );
+
+        assert!(
+            config_kdl::from_kdl("ui { notify { sound #true } }")
+                .unwrap()
+                .ui
+                .notify
+                .sound
+        );
+
+        let parsed = config_kdl::from_kdl("ui { notify { sound #false } }").unwrap();
+        assert!(!parsed.ui.notify.sound);
+        assert!(parsed.ui.notify.toast, "`sound #false` keeps the toast on");
         let text = config_kdl::to_kdl(&parsed).unwrap();
-        assert!(text.contains("sound\n"), "body: {text}");
+        assert!(text.contains("sound #false"), "body: {text}");
         assert!(!text.contains("disabled"), "body: {text}");
-        // The switch is on but no path was configured: the defaults stand.
+        // The switch is off but no path was configured: the defaults stand.
         assert!(!text.contains("sound-file"), "body: {text}");
+        assert_eq!(
+            parsed.ui.notify,
+            config_kdl::from_kdl(&text).unwrap().ui.notify
+        );
+    }
+
+    /// `sound` takes only a boolean: a string is a config error rather than a
+    /// silently ignored argument.
+    #[test]
+    fn ui_notify_sound_rejects_a_non_boolean_argument() {
+        for text in [
+            "ui { notify { sound \"yes\" } }",
+            "ui { notify { sound 1 } }",
+        ] {
+            let error = config_kdl::from_kdl(text).unwrap_err();
+            assert!(error.to_string().contains("a boolean"), "{text}\n{error}");
+        }
+        let error = config_kdl::from_kdl("ui { notify { sound on=#true } }").unwrap_err();
+        assert!(error.to_string().contains("takes no properties"), "{error}");
     }
 
     #[test]
@@ -4595,7 +4633,6 @@ mod tests {
         for text in [
             "ui { notify \"x\" }",
             "ui { notify { nope } }",
-            "ui { notify { sound #true } }",
             "ui { notify { sound { x } } }",
             "ui { notify { sound-file 3 } }",
             "ui { notify { sound-file \"  \" } }",
@@ -4785,7 +4822,7 @@ mod tests {
                 "ui { title { llm { bogus \"x\" } } }",
                 "unknown node `bogus` in `llm`",
             ),
-            ("ui { title { auto-gen #false } }", "takes no arguments"),
+            ("ui { title { auto-gen \"yes\" } }", "a boolean"),
             ("ui { title { auto-gen { x } } }", "takes no children"),
             (
                 "ui { title { auto-gen\n    auto-gen\n} }",

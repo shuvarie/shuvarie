@@ -4899,7 +4899,11 @@ mod tests {
             body.as_deref(),
             Some("Shuvarie — agent completed: Fix the login bug")
         );
-        assert!(sounds.is_empty(), "sound is off by default");
+        assert_eq!(
+            sounds,
+            notify::candidates(None, DEFAULT_NOTIFY_SOUNDS),
+            "with no sound named, the sound is on by default and the platform's own list plays"
+        );
     }
 
     #[test]
@@ -4914,7 +4918,6 @@ mod tests {
     fn a_failed_turn_notifies_with_the_error_and_its_sound() {
         let mut app = app_with(connected());
         active_session(&mut app);
-        app.notify.sound = true;
         app.notify.error_sound_file = Some(PathBuf::from("~/.local/share/sounds/error.oga"));
         app.update(AppMessage::Session(SessionMessage::Chat(
             ChatMessage::StreamError {
@@ -4941,7 +4944,6 @@ mod tests {
     fn a_failed_turn_with_no_named_sound_plays_the_platform_list() {
         let mut app = app_with(connected());
         active_session(&mut app);
-        app.notify.sound = true;
         app.update(AppMessage::Session(SessionMessage::Chat(
             ChatMessage::StreamError {
                 error: "connection reset".into(),
@@ -4959,7 +4961,6 @@ mod tests {
         let mut app = app_with(connected());
         active_session(&mut app);
         app.notify.toast = false;
-        app.notify.sound = true;
         done(&mut app);
         let (body, sounds) = sole_notice(&mut app);
         assert!(body.is_none(), "`disabled #true` drops the toast");
@@ -4971,10 +4972,22 @@ mod tests {
     }
 
     #[test]
+    fn turning_the_sound_off_leaves_a_toast_only_notification() {
+        let mut app = app_with(connected());
+        active_session(&mut app);
+        app.notify.sound = false;
+        done(&mut app);
+        let (body, sounds) = sole_notice(&mut app);
+        assert!(body.is_some(), "`sound #false` keeps the toast");
+        assert!(sounds.is_empty(), "`sound #false` silences the audio");
+    }
+
+    #[test]
     fn notifications_off_queue_nothing() {
         let mut app = app_with(connected());
         active_session(&mut app);
         app.notify.toast = false;
+        app.notify.sound = false;
         done(&mut app);
         assert!(app.take_pending_effects().is_empty());
     }
@@ -5024,7 +5037,6 @@ mod tests {
     fn a_permission_prompt_notifies_with_the_request() {
         let mut app = app_with(connected());
         active_session(&mut app);
-        app.notify.sound = true;
         app.update(AppMessage::Session(SessionMessage::PermissionRequested {
             id: 3,
             description: "Run `cargo test`\n(the suite takes a minute)".into(),
@@ -5093,10 +5105,11 @@ mod tests {
     }
 
     #[test]
-    fn notifications_off_silence_a_waiting_prompt() {
+    fn turning_both_notifications_off_silences_a_waiting_prompt() {
         let mut app = app_with(connected());
         active_session(&mut app);
         app.notify.toast = false;
+        app.notify.sound = false;
         app.update(AppMessage::Session(SessionMessage::PermissionRequested {
             id: 7,
             description: "Run `cargo test`".into(),
