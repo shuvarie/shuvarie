@@ -528,7 +528,7 @@ mod tests {
         sidebar.update(SidebarMessage::UpdateMcp {
             servers: vec![McpStatus {
                 name: "github".into(),
-                transport: "stdio",
+                transport: "stdio".into(),
                 state: McpStatusState::Connected,
                 tools: 3,
                 error: None,
@@ -546,7 +546,7 @@ mod tests {
         sidebar.update(SidebarMessage::UpdateMcp {
             servers: vec![McpStatus {
                 name: "github".into(),
-                transport: "http",
+                transport: "http".into(),
                 state: McpStatusState::Failed,
                 tools: 0,
                 error: Some("spawn failed: no such binary".into()),
@@ -567,7 +567,7 @@ mod tests {
         assert!(!rendered.contains("MCP"), "body: {rendered}");
     }
 
-    fn skill(name: &str, builtin: Option<&'static str>, global: bool) -> Skill {
+    fn skill(name: &str, builtin: Option<&str>, global: bool) -> Skill {
         Skill {
             name: name.into(),
             description: String::new(),
@@ -580,7 +580,7 @@ mod tests {
             },
             global,
             disable_model_invocation: false,
-            builtin,
+            builtin: builtin.map(str::to_string),
         }
     }
 
@@ -644,7 +644,7 @@ mod tests {
         sidebar.update(SidebarMessage::UpdateMcp {
             servers: vec![McpStatus {
                 name: "deepwiki".into(),
-                transport: "http",
+                transport: "http".into(),
                 state: McpStatusState::Connected,
                 tools: 5,
                 error: None,

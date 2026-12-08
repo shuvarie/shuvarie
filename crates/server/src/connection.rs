@@ -1,0 +1,476 @@
+//! One client connection: the control plane's request/response loop.
+//!
+//! A connection is a control stream to the front door, and it may hold attachments to
+//! several channels at once. The stream itself is cold — the hot traffic is on the
+//! per-attachment typed channels — so everything here is bookkeeping: who is attached
+//! to what, and cleaning up when the client stops answering.
+//!
+//! The one handshake worth reading twice is `Attach`. The client creates an
+//! `IpcOneShotServer`, sends its name, and this side connects and sends
+//! [`ChannelWire::Hello`] carrying the sender the client will use for commands. That
+//! indirection is forced: `IpcSender` serializes as a descriptor placeholder, so a
+//! channel end cannot travel inside the control plane's JSON, while a one-shot *name*
+//! is just a string.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use shuvarie_config::TrustGrants;
+use shuvarie_core::StartupChannel;
+use shuvarie_ipc::{
+    ChannelSnapshot, ChannelWire, ClientHello, Control, PROTOCOL_MAX, PROTOCOL_MIN, ServerInfo,
+    ViewRole,
+};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::broadcast;
+
+use crate::catalogue::{Catalogue, Scope};
+use crate::registry::{HostSpawner, Registry, Sink};
+
+/// What a connection knows after `Hello`.
+#[derive(Debug, Default)]
+pub struct Connection {
+    protocol: u32,
+    client: Option<ClientHello>,
+    /// Attached channels, with the view id the host handed back and the granted role.
+    views: std::collections::HashMap<uuid::Uuid, (u64, ViewRole)>,
+}
+
+impl Connection {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The protocol this connection settled on; `0` before `Hello`.
+    pub fn protocol(&self) -> u32 {
+        self.protocol
+    }
+
+    /// The channels this connection is attached to.
+    pub fn attached(&self) -> Vec<uuid::Uuid> {
+        self.views.keys().copied().collect()
+    }
+}
+
+/// Everything a connection needs to serve requests.
+pub struct Ctx {
+    pub catalogue: Catalogue,
+    pub registry: Registry,
+    pub spawner: HostSpawner,
+    pub started: Instant,
+    pub data_dir: PathBuf,
+    pub socket: PathBuf,
+    /// Fires when the daemon is shutting down.
+    pub shutdown: broadcast::Sender<()>,
+}
+
+impl Ctx {
+    /// The `status` reply.
+    pub async fn info(&self) -> ServerInfo {
+        ServerInfo {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol: PROTOCOL_MAX,
+            started_at_ms: epoch_ms() - self.started.elapsed().as_millis() as i64,
+            uptime_ms: self.started.elapsed().as_millis() as i64,
+            hosted_channels: self.registry.len().await,
+            attached_views: self.registry.view_count().await,
+            open_fds: open_fd_count(),
+            data_dir: self.data_dir.clone(),
+            socket: self.socket.clone(),
+        }
+    }
+}
+
+/// Serves one connection until the client goes away.
+///
+/// Every `Detach` and every dropped connection releases this side's view ids, so a
+/// client that dies without a word does not leave a channel believing it is watched.
+pub async fn serve<S>(mut stream: S, mut connection: Connection, ctx: Arc<Ctx>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let control = match shuvarie_ipc::front_door::read_control(&mut stream).await {
+            Ok(Some(control)) => control,
+            // A clean disconnect, or a frame that could not be decoded. Either way the
+            // client is not going to be talked to again.
+            Ok(None) | Err(_) => break,
+        };
+        if !control.is_request() {
+            let _ = reply(
+                &mut stream,
+                Control::Error {
+                    message: format!("`{}` is a server reply, not a request", control.kind()),
+                },
+            )
+            .await;
+            continue;
+        }
+
+        if handle(&mut stream, &mut connection, &ctx, control).await {
+            break;
+        }
+    }
+
+    // Release this connection's views. The channels keep hosting: a client leaving is
+    // not a channel ending, which is the whole point of `/detach`.
+    for (channel, (view, _role)) in std::mem::take(&mut connection.views) {
+        ctx.registry.detach(channel, view).await;
+    }
+}
+
+/// Handles one request. `true` means the connection should close.
+async fn handle<S>(
+    stream: &mut S,
+    connection: &mut Connection,
+    ctx: &Arc<Ctx>,
+    control: Control,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match control {
+        Control::Hello { hello } => match hello.negotiate(PROTOCOL_MIN, PROTOCOL_MAX) {
+            Ok(protocol) => {
+                connection.protocol = protocol;
+                connection.client = Some(hello);
+                let info = ctx.info().await;
+                let _ = reply(stream, Control::Welcome { protocol, info }).await;
+                false
+            }
+            Err(message) => {
+                // No overlap is the one hard refusal: neither side can send the other
+                // anything it will understand.
+                let _ = reply(stream, Control::Error { message }).await;
+                true
+            }
+        },
+
+        Control::Status => {
+            let info = ctx.info().await;
+            let _ = reply(stream, Control::StatusReply { info }).await;
+            false
+        }
+
+        Control::Catalogue { workspace, all } => {
+            let scope = match (&workspace, all) {
+                (Some(path), false) => Scope::Workspace(path.clone()),
+                _ => Scope::All,
+            };
+            let reply_control = match (
+                ctx.catalogue.channels(&scope).await,
+                ctx.catalogue.workspaces().await,
+            ) {
+                (Ok(channels), Ok(workspaces)) => Control::CatalogueReply {
+                    workspaces,
+                    channels,
+                },
+                (Err(message), _) | (_, Err(message)) => Control::Error { message },
+            };
+            let _ = reply(stream, reply_control).await;
+            false
+        }
+
+        Control::CreateChannel {
+            workspace, grants, ..
+        } => {
+            if connection.protocol == 0 {
+                let _ = reply(
+                    stream,
+                    Control::Error {
+                        message: "say Hello before creating a channel".to_string(),
+                    },
+                )
+                .await;
+                return false;
+            }
+            let _ = create(stream, ctx, workspace, grants).await;
+            false
+        }
+
+        Control::Attach {
+            channel,
+            role,
+            events,
+        } => {
+            let _ = attach(stream, connection, ctx, channel, role, events).await;
+            false
+        }
+
+        Control::Detach { channel } => {
+            if let Some((view, _role)) = connection.views.remove(&channel) {
+                ctx.registry.detach(channel, view).await;
+            }
+            let _ = reply(stream, Control::Detached { channel }).await;
+            false
+        }
+
+        Control::Shutdown { .. } => {
+            // Answer before the loop tears the daemon down, so the client is not left
+            // guessing whether the request arrived.
+            let _ = reply(stream, Control::Ok).await;
+            let _ = ctx.shutdown.send(());
+            true
+        }
+
+        // Import and export stay on the CLI until the client half lands; refusing them
+        // explicitly beats a silent no-op.
+        Control::ImportSession { .. } | Control::ExportChannel { .. } => {
+            let _ = reply(
+                stream,
+                Control::Error {
+                    message: "import and export run on the command line for now".to_string(),
+                },
+            )
+            .await;
+            false
+        }
+
+        // A reply where a request was expected: `is_request` filters these out, so this
+        // arm is unreachable, but an enum cannot be matched exhaustively otherwise.
+        Control::Welcome { .. }
+        | Control::CatalogueReply { .. }
+        | Control::Created { .. }
+        | Control::Detached { .. }
+        | Control::StatusReply { .. }
+        | Control::Ok
+        | Control::Error { .. }
+        | Control::ChannelGone { .. }
+        | Control::Notice { .. } => false,
+    }
+}
+
+/// Creates a channel and hosts it, then reports it.
+async fn create<S>(
+    stream: &mut S,
+    ctx: &Arc<Ctx>,
+    workspace: PathBuf,
+    grants: TrustGrants,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let id = match ctx.catalogue.create(&workspace, "untitled").await {
+        Ok(id) => id,
+        Err(message) => {
+            let _ = reply(stream, Control::Error { message }).await;
+            return Ok(());
+        }
+    };
+    // Host it before replying, so the client's immediate attach finds an agent.
+    let host = match ctx
+        .spawner
+        .spawn(id, &workspace, &grants, StartupChannel::Channel(id))
+        .await
+    {
+        Ok(host) => host,
+        Err(message) => {
+            let _ = reply(stream, Control::Error { message }).await;
+            return Ok(());
+        }
+    };
+    if let Err(message) = ctx.registry.insert(host).await {
+        let _ = reply(stream, Control::Error { message }).await;
+        return Ok(());
+    }
+    match ctx.catalogue.channel(id).await {
+        Ok(Some(channel)) => {
+            let _ = reply(stream, Control::Created { channel }).await;
+        }
+        Ok(None) => {
+            let _ = reply(
+                stream,
+                Control::Error {
+                    message: format!("channel {id} vanished right after creation"),
+                },
+            )
+            .await;
+        }
+        Err(message) => {
+            let _ = reply(stream, Control::Error { message }).await;
+        }
+    }
+    Ok(())
+}
+
+/// The attach handshake: connect to the client's one-shot name, then say `Hello`.
+async fn attach<S>(
+    stream: &mut S,
+    connection: &mut Connection,
+    ctx: &Arc<Ctx>,
+    channel: uuid::Uuid,
+    role: ViewRole,
+    events: String,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    macro_rules! refuse {
+        ($($arg:tt)*) => {{
+            let message = format!($($arg)*);
+            let _ = reply(stream, Control::Error { message: message.clone() }).await;
+            return Err(message);
+        }};
+    }
+
+    if connection.protocol == 0 {
+        refuse!("say Hello before attaching");
+    }
+    if connection.views.contains_key(&channel) {
+        refuse!("this client is already attached to {channel}");
+    }
+    let Some(entry) = ctx.catalogue.channel(channel).await? else {
+        refuse!("no channel {channel} exists in the database");
+    };
+
+    // One controller per channel: a second would race the first on permission answers,
+    // and the user could not tell which terminal is in charge.
+    if role.is_control() && ctx.registry.control_taken(channel).await {
+        refuse!("channel {channel} already has a controlling view; attach to watch");
+    }
+
+    // Host it if nothing is: `shuvarie open` on a channel nobody is serving must start
+    // its agent, not fail.
+    if !ctx.registry.is_hosted(channel).await {
+        let grants = TrustGrants::all();
+        match ctx
+            .spawner
+            .spawn(
+                channel,
+                &entry.workspace,
+                &grants,
+                StartupChannel::Channel(channel),
+            )
+            .await
+        {
+            Ok(host) => {
+                if let Err(message) = ctx.registry.insert(host).await {
+                    refuse!("{message}");
+                }
+            }
+            Err(message) => refuse!("{message}"),
+        }
+    }
+
+    let sender = match ipc_channel::ipc::IpcSender::<ChannelWire>::connect(events) {
+        Ok(sender) => sender,
+        Err(e) => refuse!("connect to the client's attach channel: {e}"),
+    };
+
+    let hosted = ctx
+        .registry
+        .with_host(channel, |host| (host.commands.clone(), host.streaming()))
+        .await;
+    let Some((core_commands, streaming)) = hosted else {
+        refuse!("channel {channel} stopped being hosted during the handshake");
+    };
+
+    // The client's commands arrive on its own IPC pair and are forwarded into the
+    // core's mpsc. The proxy is also the one place a `Watch` view's input is refused:
+    // doing it here means a buggy client cannot type by ignoring its snapshot.
+    let (commands, inbound) = match ipc_channel::ipc::channel::<shuvarie_core::Command>() {
+        Ok(pair) => pair,
+        Err(e) => refuse!("create the command channel: {e}"),
+    };
+    tokio::spawn(forward_commands(inbound, core_commands, role, channel));
+
+    let snapshot = ChannelSnapshot {
+        channel,
+        name: entry.name,
+        title: entry.title,
+        workspace: entry.workspace,
+        parent: None,
+        role,
+        scroll: shuvarie_db::StoredScroll::default(),
+        streaming,
+        message_count: entry.message_count,
+        protocol: connection.protocol,
+    };
+    if let Err(e) = sender.send(ChannelWire::Hello { commands, snapshot }) {
+        refuse!("send the attach handshake: {e}");
+    }
+
+    let Some(view) = ctx
+        .registry
+        .attach(
+            channel,
+            Sink {
+                sender,
+                role,
+                protocol: connection.protocol,
+            },
+        )
+        .await
+    else {
+        refuse!("channel {channel} stopped being hosted during the handshake");
+    };
+    connection.views.insert(channel, (view, role));
+    let _ = reply(stream, Control::Ok).await;
+    Ok(())
+}
+
+/// Forwards a client's commands into its channel's core.
+///
+/// Ends when the client closes the pair — `ChannelClosed` from the OS, not a timeout
+/// heuristic — which is how a crashed TUI is noticed without a heartbeat.
+///
+/// A `Watch` view's commands are dropped rather than forwarded. That cannot normally
+/// happen (the client sees its role in the snapshot), and refusing here is what makes
+/// "a watcher cannot type" a property of the server rather than of the client.
+async fn forward_commands(
+    inbound: ipc_channel::ipc::IpcReceiver<shuvarie_core::Command>,
+    into: tokio::sync::mpsc::Sender<shuvarie_core::Command>,
+    role: ViewRole,
+    channel: uuid::Uuid,
+) {
+    loop {
+        match inbound.recv() {
+            Ok(command) => {
+                if !role.is_control() {
+                    eprintln!("server: dropped a command from a watching view of {channel}");
+                    continue;
+                }
+                if into.send(command).await.is_err() {
+                    // The core is gone; nothing left to forward to.
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+async fn reply<S>(stream: &mut S, control: Control) -> Result<(), shuvarie_ipc::IpcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    shuvarie_ipc::front_door::write_control(stream, &control).await
+}
+
+/// Milliseconds since the Unix epoch, for the control plane's timestamps.
+fn epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// How many file descriptors this process has open, where the platform reports it.
+///
+/// `status` prints it because a descriptor ceiling is better seen than discovered as
+/// `EMFILE`: two pairs per attachment plus the LSP and MCP children is far fewer than
+/// 1024, but not obviously so.
+fn open_fd_count() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/fd")
+            .ok()
+            .map(|entries| entries.count())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}

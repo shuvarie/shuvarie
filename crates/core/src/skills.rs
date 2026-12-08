@@ -8,7 +8,7 @@ use shuvarie_config::{Category, SkillsConfig, TrustGrants};
 const MAX_NAME_LENGTH: usize = 64;
 const MAX_DESCRIPTION_LENGTH: usize = 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Skill {
     pub name: String,
     pub description: String,
@@ -22,10 +22,13 @@ pub struct Skill {
     /// The body of a skill that ships with shuvarie rather than living in a
     /// directory. `path` then points at nothing, because a built-in has no
     /// reference files and no `SKILL.md` on disk: the body *is* the file.
-    pub builtin: Option<&'static str>,
+    /// `Some` for a skill that ships with shuvarie. A `String`, not a
+    /// `&'static str`: the roster crosses the wire, and a `'static` borrow
+    /// cannot be deserialized from arbitrary bytes.
+    pub builtin: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkillWarning {
     pub path: PathBuf,
     pub message: String,
@@ -88,7 +91,7 @@ impl Skills {
                 path: PathBuf::new(),
                 global: false,
                 disable_model_invocation: false,
-                builtin: Some(skill::BODY),
+                builtin: Some(skill::BODY.to_string()),
             });
         }
         self
@@ -260,7 +263,7 @@ impl Skill {
     /// next: a directory for a skill on disk, and nothing to look in when the
     /// skill shipped with shuvarie.
     pub fn location(&self) -> String {
-        match self.builtin {
+        match &self.builtin {
             Some(_) => "built in".to_string(),
             None => self.path.display().to_string(),
         }
@@ -318,7 +321,7 @@ impl Skill {
     pub fn invocation_content(&self, args: Option<&str>) -> std::io::Result<String> {
         // A built-in skill *is* its body: there is no directory to read, and so
         // no location to point a reference file at.
-        let mut s = match self.builtin {
+        let mut s = match &self.builtin {
             Some(body) => format!(
                 "<skill name=\"{}\" location=\"built in\">\n\n{body}\n</skill>",
                 self.name

@@ -1,0 +1,324 @@
+//! The host registry: which channels have a live agent loop, and who is watching.
+//!
+//! A channel is durable (a row); a *host* is ephemeral (a task plus a pump). The
+//! registry is the only thing that knows which channels have one right now, and it is
+//! deliberately in memory: "who owns this channel" used to be a table with a 30 s
+//! heartbeat (`session_locks`), which existed only because several processes could
+//! write the same database. One daemon owns every channel, so ownership is a map.
+//!
+//! Each host owns its core's event stream and fans it out to whatever views are
+//! attached. That keeps the awkward part — a `Receiver` cannot have two owners — in
+//! one place: the pump owns it, views are senders.
+//!
+//! Stopping a host is what `Shutdown` does, and it is the same thing the
+//! single-process TUI did when a tab closed: send [`Command::CancelStream`], let the
+//! core reach a persist point, then drop the command sender and wait. Without the
+//! cancel a turn keeps streaming — and billing — with nobody to deliver to.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use shuvarie_config::{Config, Connections, TrustGrants};
+use shuvarie_core::permissions::Permissions;
+use shuvarie_core::{Command, Event, StartupChannel};
+use shuvarie_db::Store;
+use shuvarie_ipc::{ChannelWire, ViewRole};
+use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+
+use crate::pump;
+
+/// Depth of the command channel into a core. Matches the single-process client, so a
+/// slow consumer behaves the way it always has.
+const COMMAND_BUFFER: usize = 64;
+/// Depth of the event channel out of a core. The core blocks when this fills, which
+/// is the backpressure that stops a slow client from growing the agent's memory.
+const EVENT_BUFFER: usize = 64;
+/// How long a cancelled turn gets to reach a persist point.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One attached client's event sink.
+pub struct Sink {
+    pub sender: ipc_channel::ipc::IpcSender<ChannelWire>,
+    pub role: ViewRole,
+    /// The protocol this client negotiated, so the pump can refuse to send it a
+    /// stream it could not decode.
+    pub protocol: u32,
+}
+
+/// A channel with a live agent loop.
+pub struct Host {
+    pub channel: uuid::Uuid,
+    /// The workspace the core resolves paths against.
+    pub root: PathBuf,
+    /// Commands into the core.
+    pub commands: Sender<Command>,
+    /// Attached views, by view id, with the pump as the only reader.
+    sinks: Arc<Mutex<HashMap<u64, Sink>>>,
+    next_view: AtomicU64,
+    /// Whether a turn is streaming right now, for `Attach`'s snapshot.
+    streaming: watch::Receiver<bool>,
+    pump: JoinHandle<()>,
+    core: JoinHandle<()>,
+}
+
+impl Host {
+    /// Registers a view and hands back its id.
+    pub async fn attach(&self, sink: Sink) -> u64 {
+        let id = self.next_view.fetch_add(1, Ordering::Relaxed);
+        self.sinks.lock().await.insert(id, sink);
+        id
+    }
+
+    /// Drops a view. Returns how many are left, so the caller can tell a `Detach`
+    /// reply how many other clients are still watching.
+    pub async fn detach(&self, id: u64) -> usize {
+        let mut sinks = self.sinks.lock().await;
+        sinks.remove(&id);
+        sinks.len()
+    }
+
+    /// Whether a controlling view is attached.
+    pub async fn control_taken(&self) -> bool {
+        self.sinks
+            .lock()
+            .await
+            .values()
+            .any(|sink| sink.role.is_control())
+    }
+
+    /// How many views are attached right now.
+    pub async fn view_count(&self) -> usize {
+        self.sinks.lock().await.len()
+    }
+
+    /// Whether a turn is streaming.
+    pub fn streaming(&self) -> bool {
+        *self.streaming.borrow()
+    }
+
+    /// Sends a command into the core, refusing it when the view may not type.
+    ///
+    /// The role check lives here rather than in the connection handler so there is
+    /// one place that can be wrong, and the error is the sentence the client shows.
+    pub async fn send(&self, role: ViewRole, command: Command) -> Result<(), String> {
+        if !role.is_control() {
+            return Err("this view is only watching; attach with control to type".to_string());
+        }
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| "the channel's agent is no longer running".to_string())
+    }
+
+    /// Stops the host: cancels any in-flight turn, lets the core reach a persist
+    /// point, then drops it.
+    pub async fn shutdown(self) {
+        // Best effort: the core may already be gone, in which case the send fails and
+        // there is nothing to cancel.
+        let _ = self.commands.send(Command::CancelStream).await;
+        drop(self.commands);
+        if tokio::time::timeout(CANCEL_GRACE, self.core).await.is_err() {
+            eprintln!(
+                "server: a core for {} did not stop within the grace window; detaching it",
+                self.root.display()
+            );
+        }
+        self.pump.abort();
+    }
+}
+
+/// Everything a host spawn needs that is a property of the *process*, captured
+/// once. A property of the workspace is resolved per spawn from that workspace.
+#[derive(Clone)]
+pub struct HostSpawner {
+    /// The `--config` file the daemon was started with, if any. An explicit file is a
+    /// user override, so every channel reads it rather than discovering a chain.
+    config_path: Option<PathBuf>,
+    /// `--transient`: every channel runs on its own in-memory database.
+    transient: bool,
+    /// The data dir the daemon resolved at startup. Passing it down rather than
+    /// re-resolving per channel is what makes a daemon's own `SHUVARIE_DATA_DIR` (or a
+    /// test's temp dir) authoritative for every host it starts.
+    data_dir: Option<PathBuf>,
+}
+
+impl HostSpawner {
+    pub fn new(config_path: Option<PathBuf>, transient: bool, data_dir: Option<PathBuf>) -> Self {
+        Self {
+            config_path,
+            transient,
+            data_dir,
+        }
+    }
+
+    /// Starts a core task for `root` and the pump that fans it out.
+    ///
+    /// The store is the shared one: every channel in every workspace writes the same
+    /// file, scoped to its own `workspace_id`, which is what makes the catalogue
+    /// answer "everything that exists" instead of "what this directory contains".
+    pub async fn spawn(
+        &self,
+        channel_id: uuid::Uuid,
+        root: &PathBuf,
+        grants: &TrustGrants,
+        startup: StartupChannel,
+    ) -> Result<Host, String> {
+        let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        if !root.is_dir() {
+            return Err(format!("{} is not a directory", root.display()));
+        }
+        let config = match &self.config_path {
+            Some(path) => Config::load_explicit(path),
+            None => Config::load_trusted(&root, grants),
+        }
+        .map_err(|e| format!("config: {e}"))?;
+        let scenes = Config::load_scenes(&config, &root, grants, self.config_path.as_deref())
+            .map_err(|e| format!("scenes: {e}"))?;
+        let permissions = Permissions::build(&config.permissions, &root)
+            .map_err(|e| format!("permissions: {e}"))?;
+        let store = if self.transient {
+            Store::open_in_memory().await
+        } else {
+            match &self.data_dir {
+                Some(data_dir) => Store::open_scoped_in(data_dir, &root, &config.db).await,
+                None => Store::for_workspace(&root, &config.db).await,
+            }
+        }
+        .map_err(|e| format!("store: {e}"))?;
+        let connections = Connections::load().map_err(|e| format!("connections: {e}"))?;
+
+        let (commands, cmd_rx) = channel::<Command>(COMMAND_BUFFER);
+        let (event_tx, events) = channel::<Event>(EVENT_BUFFER);
+        let core = tokio::spawn(shuvarie_core::run(
+            config,
+            connections,
+            store,
+            startup,
+            self.config_path.clone(),
+            None,
+            Arc::new(permissions),
+            grants.clone(),
+            scenes,
+            cmd_rx,
+            event_tx,
+        ));
+
+        let sinks: Arc<Mutex<HashMap<u64, Sink>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (streaming, streaming_rx) = watch::channel(false);
+        let pump = tokio::spawn(pump::run(events, sinks.clone(), streaming));
+        Ok(Host {
+            channel: channel_id,
+            root,
+            commands,
+            sinks,
+            next_view: AtomicU64::new(0),
+            streaming: streaming_rx,
+            pump,
+            core,
+        })
+    }
+}
+
+/// The live hosts, by channel. Cheap to clone (an `Arc` inside).
+#[derive(Clone, Default)]
+pub struct Registry {
+    hosts: Arc<Mutex<HashMap<uuid::Uuid, Host>>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The channel ids with a live agent loop, for the picker's "in use" chip.
+    pub async fn hosted_ids(&self) -> Vec<uuid::Uuid> {
+        self.hosts.lock().await.keys().copied().collect()
+    }
+
+    pub async fn is_hosted(&self, channel: uuid::Uuid) -> bool {
+        self.hosts.lock().await.contains_key(&channel)
+    }
+
+    pub async fn len(&self) -> usize {
+        self.hosts.lock().await.len()
+    }
+
+    pub async fn is_empty(&self) -> bool {
+        self.len().await == 0
+    }
+
+    /// The number of attached views across every host.
+    pub async fn view_count(&self) -> usize {
+        let mut total = 0;
+        for host in self.hosts.lock().await.values() {
+            total += host.view_count().await;
+        }
+        total
+    }
+
+    /// Registers a host. A second host for the same channel is refused rather than
+    /// silently replacing the first — two agent loops on one channel is the exact bug
+    /// this registry exists to prevent.
+    pub async fn insert(&self, host: Host) -> Result<(), String> {
+        let mut hosts = self.hosts.lock().await;
+        if hosts.contains_key(&host.channel) {
+            return Err(format!("channel {} is already hosted", host.channel));
+        }
+        hosts.insert(host.channel, host);
+        Ok(())
+    }
+
+    /// Removes and returns a host, so the caller can shut it down outside the lock.
+    pub async fn remove(&self, channel: uuid::Uuid) -> Option<Host> {
+        self.hosts.lock().await.remove(&channel)
+    }
+
+    /// Removes every host, for shutdown.
+    pub async fn drain(&self) -> Vec<Host> {
+        let mut hosts = self.hosts.lock().await;
+        hosts.drain().map(|(_, host)| host).collect()
+    }
+
+    /// Attaches a view to a hosted channel, returning its view id.
+    pub async fn attach(&self, channel: uuid::Uuid, sink: Sink) -> Option<u64> {
+        let hosts = self.hosts.lock().await;
+        match hosts.get(&channel) {
+            Some(host) => Some(host.attach(sink).await),
+            None => None,
+        }
+    }
+
+    /// Drops a view, returning how many remain (or `None` when nothing is hosted).
+    pub async fn detach(&self, channel: uuid::Uuid, view: u64) -> Option<usize> {
+        let hosts = self.hosts.lock().await;
+        match hosts.get(&channel) {
+            Some(host) => Some(host.detach(view).await),
+            None => None,
+        }
+    }
+
+    /// Whether a controlling view is already attached to `channel`.
+    ///
+    /// A channel has at most one controller: two would race each other on permission
+    /// answers and title edits, and the user cannot tell which terminal is in charge.
+    pub async fn control_taken(&self, channel: uuid::Uuid) -> bool {
+        let hosts = self.hosts.lock().await;
+        match hosts.get(&channel) {
+            Some(host) => host.control_taken().await,
+            None => false,
+        }
+    }
+
+    /// Runs `f` against the host for `channel`, if there is one.
+    ///
+    /// The host stays in the map while `f` runs, so this is where attach and send
+    /// belong; anything that removes the host takes it out itself.
+    pub async fn with_host<R>(&self, channel: uuid::Uuid, f: impl FnOnce(&Host) -> R) -> Option<R> {
+        let hosts = self.hosts.lock().await;
+        hosts.get(&channel).map(f)
+    }
+}

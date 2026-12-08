@@ -861,7 +861,7 @@ pub const TOOL_DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const CODEMODE_DEFAULT_INLINE_BUDGET: usize = 3000;
 
 /// How `codemode` presents the roster to the model.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CodemodeMode {
     /// Tools stay in the model's roster and are described as scriptable, so the
     /// model picks between a script and a direct call.
@@ -909,7 +909,7 @@ impl CodemodeMode {
 /// and only pays that back when there is something worth scripting, so `auto`
 /// remains available as an opt-in for exactly the turns where a configured
 /// source gives it a job.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CodemodeEnabled {
     /// Offered on every turn, configured sources or not. The default: the tool
     /// appears without the user having to ask for it.
@@ -3430,6 +3430,91 @@ pub fn data_dir_from(override_dir: Option<std::ffi::OsString>) -> Result<PathBuf
         ))
     })?;
     Ok(dir.join(DATA_DIR_NAME))
+}
+
+/// The environment variable that relocates the runtime dir. Tests set it (with
+/// [`DATA_DIR_ENV`]) so a daemon they start never touches the real one.
+pub const RUNTIME_DIR_ENV: &str = "SHUVARIE_RUNTIME_DIR";
+
+/// The per-user runtime directory the server's socket and lock live in:
+/// `$XDG_RUNTIME_DIR/shuvarie[-dev]` where the platform has one (a `tmpfs`
+/// cleared at logout, which is exactly the lifetime wanted), else the data dir's
+/// `run` subdirectory.
+///
+/// The directory is the access control — the socket inside it is reachable only
+/// by this user — so [`runtime_dir`] creates it `0700` and refuses to hand back
+/// one that is more permissive.
+pub fn runtime_dir() -> Result<PathBuf> {
+    runtime_dir_from(
+        std::env::var_os(RUNTIME_DIR_ENV),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+/// [`runtime_dir`] with both inputs passed in rather than read from the
+/// environment, so the resolution is testable without mutating process state.
+pub fn runtime_dir_from(
+    override_dir: Option<std::ffi::OsString>,
+    xdg_runtime: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    if let Some(dir) = override_dir.filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(dir) = xdg_runtime.filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir).join(DATA_DIR_NAME));
+    }
+    Ok(data_dir()?.join("run"))
+}
+
+/// Creates `dir` if needed and makes sure only the current user can reach it.
+///
+/// The mode is asserted rather than enforced on an existing directory: tightening
+/// a directory someone else configured is not this process's call, and a socket
+/// in a world-writable directory is a security bug worth refusing to start over.
+#[cfg(unix)]
+pub fn ensure_private_dir(dir: &std::path::Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::create_dir_all(dir).map_err(|e| {
+        ConfigError::Io(std::io::Error::other(format!(
+            "create runtime dir {}: {e}",
+            dir.display()
+        )))
+    })?;
+    // Set the mode explicitly: `create_dir_all` honours the process umask, which
+    // is commonly 0022 and would leave the directory group-readable.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+        ConfigError::Io(std::io::Error::other(format!(
+            "restrict runtime dir {}: {e}",
+            dir.display()
+        )))
+    })?;
+    let mode = std::fs::metadata(dir)
+        .map_err(|e| ConfigError::Io(std::io::Error::other(e.to_string())))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(ConfigError::Io(std::io::Error::other(format!(
+            "runtime dir {} is mode {mode:o}; the server's socket must not be \
+             reachable by other users",
+            dir.display()
+        ))));
+    }
+    Ok(dir.to_path_buf())
+}
+
+/// Non-Unix platforms have no directory modes to assert; the named pipe's ACL is
+/// the access control there.
+#[cfg(not(unix))]
+pub fn ensure_private_dir(dir: &std::path::Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        ConfigError::Io(std::io::Error::other(format!(
+            "create runtime dir {}: {e}",
+            dir.display()
+        )))
+    })?;
+    Ok(dir.to_path_buf())
 }
 
 /// The sorted `*.kdl` drop-ins of `dir` (a missing or non-directory `dir`

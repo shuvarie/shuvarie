@@ -427,6 +427,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-polyfill"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
+dependencies = [
+ "critical-section",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -947,7 +956,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fef29b910ef2b9dbecc60168d1568d643c633b0518af970c17e83bd5f6e2c94f"
 dependencies = [
  "fnv",
- "uuid",
+ "uuid 1.29.3",
  "web-time",
 ]
 
@@ -1094,6 +1103,15 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "codepage"
@@ -1911,6 +1929,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "doctest-file"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1957,6 +1981,18 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encode_unicode"
@@ -3440,6 +3476,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hash32"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3516,6 +3561,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b4a22553d4242c49fddb9ba998a99962b5cc6f22cb5a3482bec22522403ce4"
 dependencies = [
  "http",
+]
+
+[[package]]
+name = "heapless"
+version = "0.7.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
+dependencies = [
+ "atomic-polyfill",
+ "hash32",
+ "rustc_version",
+ "serde",
+ "spin",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -4121,6 +4180,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "interprocess"
+version = "2.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3224ab05fe77e9d2dc7bb73963d0f6fdcac2df6cbc2f40d4fae55920193a7e3b"
+dependencies = [
+ "doctest-file",
+ "futures-core",
+ "libc",
+ "recvmsg",
+ "tokio",
+ "widestring",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "intrusive-collections"
 version = "0.9.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4147,6 +4221,25 @@ dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
  "libc",
+]
+
+[[package]]
+name = "ipc-channel"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf1d9c442a2ec790209da8a49f99f7dae0fad31ba24c9947b01ce5e8de8bddcb"
+dependencies = [
+ "crossbeam-channel",
+ "libc",
+ "mio",
+ "postcard",
+ "rand 0.10.4",
+ "rustc-hash 2.1.3",
+ "serde_core",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid 0.8.2",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -5730,6 +5823,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "heapless",
+ "serde",
+]
+
+[[package]]
 name = "postgres-protocol"
 version = "0.6.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5758,7 +5864,7 @@ dependencies = [
  "fallible-iterator 0.2.0",
  "jiff 0.2.46",
  "postgres-protocol",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -6479,6 +6585,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "recvmsg"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6685,7 +6797,7 @@ dependencies = [
  "tracing-futures",
  "tracing-subscriber",
  "url",
- "uuid",
+ "uuid 1.29.3",
  "web-time",
  "webpki-root-certs",
 ]
@@ -6734,7 +6846,7 @@ dependencies = [
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
- "uuid",
+ "uuid 1.29.3",
  "which 8.0.6",
 ]
 
@@ -7311,6 +7423,7 @@ dependencies = [
  "futures-util",
  "gix",
  "image",
+ "libc",
  "mimalloc-safe",
  "notify",
  "ratatui",
@@ -7324,7 +7437,9 @@ dependencies = [
  "shuvarie-core",
  "shuvarie-db",
  "shuvarie-highlight",
+ "shuvarie-ipc",
  "shuvarie-llm",
+ "shuvarie-server",
  "tachyonfx",
  "tar",
  "tempfile",
@@ -7334,7 +7449,7 @@ dependencies = [
  "tui-popup",
  "tui-scrollbar",
  "unicode-width 0.2.3",
- "uuid",
+ "uuid 1.29.3",
  "zip",
 ]
 
@@ -7355,6 +7470,7 @@ version = "0.6.7"
 dependencies = [
  "dirs",
  "kdl",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -7395,7 +7511,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unicode-normalization",
- "uuid",
+ "uuid 1.29.3",
  "yaml_serde",
 ]
 
@@ -7420,7 +7536,7 @@ dependencies = [
  "toasty-driver-turso",
  "tokio",
  "turso",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -7457,6 +7573,25 @@ dependencies = [
  "shuvarie-config",
  "syntect",
  "unicode-width 0.2.3",
+]
+
+[[package]]
+name = "shuvarie-ipc"
+version = "0.6.7"
+dependencies = [
+ "interprocess",
+ "ipc-channel",
+ "libc",
+ "postcard",
+ "serde",
+ "serde_json",
+ "shuvarie-config",
+ "shuvarie-core",
+ "shuvarie-db",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -7501,6 +7636,24 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "shuvarie-server"
+version = "0.6.7"
+dependencies = [
+ "anyhow",
+ "interprocess",
+ "ipc-channel",
+ "libc",
+ "serde",
+ "shuvarie-config",
+ "shuvarie-core",
+ "shuvarie-db",
+ "shuvarie-ipc",
+ "tempfile",
+ "tokio",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -7653,6 +7806,15 @@ name = "softaes"
 version = "0.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c63890bd112432d974bab5e562a256e2ea23c6b690c02f0e2210d774e6ead2b"
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
+dependencies = [
+ "lock_api 0.4.14",
+]
 
 [[package]]
 name = "spki"
@@ -8051,7 +8213,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "typetag",
- "uuid",
+ "uuid 1.29.3",
  "winapi",
 ]
 
@@ -8457,7 +8619,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "tracing",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -8498,7 +8660,7 @@ dependencies = [
  "tokio-stream",
  "toml",
  "tracing",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -8516,7 +8678,7 @@ dependencies = [
  "toasty-sql",
  "tokio",
  "tracing",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -8542,7 +8704,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-postgres-rustls",
  "tracing",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -8557,7 +8719,7 @@ dependencies = [
  "toasty-core",
  "toasty-sql",
  "tracing",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -8573,7 +8735,7 @@ dependencies = [
  "tokio",
  "tracing",
  "turso",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -9098,7 +9260,7 @@ dependencies = [
  "turso_parser",
  "twox-hash",
  "uncased",
- "uuid",
+ "uuid 1.29.3",
  "windows-sys 0.61.2",
 ]
 
@@ -9187,7 +9349,7 @@ dependencies = [
  "tracing",
  "turso_core",
  "turso_parser",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -9422,6 +9584,15 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "uuid"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc5cf98d8186244414c848017f0e2676b3fcb46807f6668a97dfe67359a3c4b7"
+dependencies = [
+ "getrandom 0.2.17",
+]
 
 [[package]]
 name = "uuid"
@@ -9696,7 +9867,7 @@ dependencies = [
  "mac_address",
  "sha2 0.10.9",
  "thiserror 1.0.69",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -9791,6 +9962,12 @@ dependencies = [
  "bytemuck",
  "safe_arch",
 ]
+
+[[package]]
+name = "widestring"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"

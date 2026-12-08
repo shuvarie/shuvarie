@@ -205,7 +205,7 @@ impl McpManager {
                 };
                 McpStatus {
                     name: name.clone(),
-                    transport: spec.transport_label(),
+                    transport: spec.transport_label().to_string(),
                     state,
                     tools,
                     error,

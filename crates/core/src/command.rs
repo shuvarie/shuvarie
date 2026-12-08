@@ -1,7 +1,7 @@
 use shuvarie_config::{CodemodeEnabled, CodemodeMode, ProviderConfig};
 use shuvarie_db::StoredScroll;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Command {
     Ping,
     ListModels {

@@ -4,7 +4,7 @@ use shuvarie_llm::{Attachment, Model, ShellStreams, TokenUsage};
 
 use crate::question::QuestionPrompt;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Event {
     Pong,
     ModelsLoaded {
@@ -451,7 +451,7 @@ pub enum Event {
 }
 
 /// One blob of a [`Event::AttachmentMedia`] reply.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LoadedAttachment {
     pub sha256: String,
     /// The blob's bytes, or `None` when the store cannot serve it (pruned by

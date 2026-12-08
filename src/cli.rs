@@ -12,6 +12,7 @@ use uuid::Uuid;
 mod mcp;
 mod migrate;
 mod provider;
+mod server;
 
 pub use self::mcp::run as run_mcp;
 pub use self::mcp::*;
@@ -19,6 +20,8 @@ pub use self::migrate::MigrateArgs;
 pub use self::migrate::run as run_migrate;
 pub use self::provider::ProviderArgs;
 pub use self::provider::run as run_provider;
+pub use self::server::{ChannelsArgs, ServerArgs};
+pub use self::server::{channels as run_channels, run as run_server};
 
 const STYLES: Styles = Styles::styled()
     .header(AnsiColor::BrightGreen.on_default().bold())
@@ -70,6 +73,10 @@ pub enum CliSubcommand {
     Provider(ProviderArgs),
     /// Fold this install's per-workspace databases into the global store
     Migrate(MigrateArgs),
+    /// Run and control the daemon that hosts channels
+    Server(ServerArgs),
+    /// List the durable channels, newest first
+    Channels(ChannelsArgs),
 }
 
 /// Arguments for the headless `run` subcommand.

@@ -11,7 +11,7 @@ use crate::tool_record::ToolRecord;
 /// the non-Default scene that first used it (`None` when the model has only
 /// served the Default scene). Deduped by code, ordered by first use; drives the
 /// `/assisted-by` popup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelUsage {
     pub code: String,
     pub scene: Option<String>,
@@ -40,7 +40,7 @@ fn request_usage_of(m: &StoredMessage) -> Option<TokenUsage> {
 /// as the dimmed footer under an assistant turn. Rebuilt from the stored rows
 /// on load and extended by live commits, so a reloaded session's turns keep
 /// their footer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MessageMeta {
     /// The model's assisted-by code: the catalog's `org/model`, or the
     /// configured id for a custom model; `None` when the row predates
@@ -68,7 +68,7 @@ impl MessageMeta {
 }
 
 /// One tool call attached to a tree node (popup display).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TreeNodeTool {
     pub name: String,
     pub ok: bool,
@@ -79,7 +79,7 @@ pub struct TreeNodeTool {
 /// A node of the session tree: one stored message (a user prompt, an
 /// assistant reply, or a compaction summary) with its parent link and tool
 /// calls. The active path runs from the leaf up through `parent` links.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TreeNode {
     pub id: u64,
     pub parent: Option<u64>,
@@ -96,7 +96,7 @@ pub struct TreeNode {
     pub on_path: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     pub id: Option<uuid::Uuid>,
     pub title: Option<String>,

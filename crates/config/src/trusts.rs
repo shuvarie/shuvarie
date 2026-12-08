@@ -9,7 +9,10 @@ use crate::Result;
 pub const TRUSTS_FILE_NAME: &str = "trusts.kdl";
 
 /// A workspace-trust category: what a granted workspace may load at startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Category {
     /// `AGENTS.md`/`CLAUDE.md` context files and `.shuvarie/context/*`.
     Contexts,
@@ -37,7 +40,7 @@ impl Category {
 
 /// The categories a workspace was trusted for. `all` subsumes every category,
 /// present and future; named entries list the granted ones.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrustGrants {
     all: bool,
     categories: BTreeSet<Category>,

@@ -13,7 +13,7 @@ const ARGUMENTS_PLACEHOLDER: &str = "{{arguments}}";
 /// The frontmatter records `title` (display fallback: the directory name) and
 /// an optional `model` override (`<provider_kind>/<model>`) the turn streams
 /// on.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CustomCommand {
     /// The directory name; also the slash alias.
     pub name: String,
@@ -25,7 +25,7 @@ pub struct CustomCommand {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CustomCommandWarning {
     pub path: PathBuf,
     pub message: String,

@@ -53,7 +53,7 @@ pub struct DecisionProviderConfig {
     pub base_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProviderConfig {
     /// The display name of the provider (e.g. `Ollama Cloud`).
     pub name: String,

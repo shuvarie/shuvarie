@@ -44,7 +44,10 @@ INSERT INTO "channels" (
     "last_active_at"
 )
 SELECT
-    "id", '', "title", X'00000000000000000000000000000000', "parent_id", "kind",
+    "id", '', "title", X'00000000000000000000000000000000', "parent_id",
+    -- `sessions.session_type` was ('main', 'worker'); `channels.kind` is
+    -- ('root', 'worker'). The rename needs the value mapped, not just the column.
+    CASE "session_type" WHEN 'main' THEN 'root' ELSE 'worker' END,
     'ask', "provider", "model", "scene", "leaf_id", "created_at", "updated_at",
     "updated_at"
 FROM "sessions";

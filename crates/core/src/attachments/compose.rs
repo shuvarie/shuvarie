@@ -17,7 +17,7 @@ pub const MAX_DIRECTORY_HINTS: usize = 20;
 /// time does the authoritative preparation). `kind: None` means a neutral chip
 /// (an unknown or plain-text file); `error` marks a hard fail the send would
 /// also reject.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentProbe {
     pub kind: Option<AttachmentKind>,
     pub size: Option<u64>,
@@ -27,7 +27,7 @@ pub struct AttachmentProbe {
 /// A clipboard image staged to a temp file, ready to enter the composer as a
 /// pending attachment: the staged path plus the same shallow probe the attach
 /// strip uses, computed from the bytes core has already sniffed and fitted.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClipboardAttachment {
     pub path: String,
     pub probe: AttachmentProbe,

@@ -1,0 +1,30 @@
+[package]
+name = "shuvarie-ipc"
+description = "Shuvarie's transport: the front door, the runtime dir, the control plane"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["ipc", "unix-socket", "daemon"]
+categories = ["development-tools"]
+
+[dependencies]
+interprocess = { version = "2.4.11", features = ["tokio"] }
+ipc-channel = "0.23.1"
+serde = { workspace = true }
+serde_json.workspace = true
+shuvarie-config.workspace = true
+shuvarie-core.workspace = true
+shuvarie-db.workspace = true
+thiserror = "2"
+tokio = { workspace = true, features = ["io-util"] }
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+postcard = { version = "1.1", features = ["use-std"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }

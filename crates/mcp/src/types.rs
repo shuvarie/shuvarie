@@ -30,7 +30,7 @@ pub struct McpToolOutput {
 }
 
 /// Connection state of one configured MCP server, for status lines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum McpStatusState {
     /// Configured but never connected (or intentionally disconnected).
     Configured,
@@ -55,11 +55,14 @@ impl McpStatusState {
 
 /// One line of an MCP status snapshot, mirroring the LSP manager's
 /// `LspStatus` shape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct McpStatus {
     pub name: String,
     /// `"stdio"` or `"http"`.
-    pub transport: &'static str,
+    ///
+    /// A `String`, not a `&'static str`: the status crosses the wire, and a
+    /// `'static` borrow cannot be deserialized from arbitrary bytes.
+    pub transport: String,
     pub state: McpStatusState,
     /// Number of tools advertised (0 unless connected).
     pub tools: usize,

@@ -69,8 +69,10 @@ serde_json.workspace = true
 sha2 = "0.11"
 shuvarie-core.workspace = true
 shuvarie-db.workspace = true
+shuvarie-ipc.workspace = true
 shuvarie-highlight.workspace = true
 shuvarie-llm.workspace = true
+shuvarie-server.workspace = true
 # The scene's entrance is a shader-style effect over the finished buffer, which
 # is what `tachyonfx` is for. Only `std` and `std-duration` are wanted: the
 # default `dsl` feature pulls in `anpa` for a macro DSL nothing here uses, and
@@ -94,6 +96,7 @@ default = []
 mimalloc = ["dep:mimalloc-safe"]
 
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
@@ -168,12 +171,14 @@ shuvarie-db = { path = "crates/db",               version = "=0.6.7" }
 shuvarie-decision = { path = "crates/decision",   version = "=0.6.7" }
 shuvarie-doc = { path = "crates/doc",             version = "=0.6.7" }
 shuvarie-highlight = { path = "crates/highlight", version = "=0.6.7" }
+shuvarie-ipc = { path = "crates/ipc",         version = "=0.6.7" }
 shuvarie-llm = { path = "crates/llm",             version = "=0.6.7" }
+shuvarie-server = { path = "crates/server",      version = "=0.6.7" }
 shuvarie-lsp = { path = "crates/lsp",             version = "=0.6.7" }
 shuvarie-mcp = { path = "crates/mcp",             version = "=0.6.7" }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync"] }
 unicode-width = "0.2"
-uuid = { version = "1", features = ["fast-rng", "v7"] }
+uuid = { version = "1", features = ["fast-rng", "serde", "v7"] }
 yaml_serde = "0.10"

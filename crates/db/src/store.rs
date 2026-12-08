@@ -54,13 +54,25 @@ pub enum LockAcquire {
     Held,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChannelSummary {
     pub id: uuid::Uuid,
     pub title: String,
     pub message_count: u64,
     pub updated_at_epoch_ms: i64,
     pub in_use: bool,
+}
+
+/// A workspace as the catalogue lists it, with how many channels it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSummary {
+    pub id: uuid::Uuid,
+    /// The canonicalized root; empty only for the unclaimed workspace, which is
+    /// filtered out of listings.
+    pub path: String,
+    pub name: String,
+    pub last_used_at: jiff::Timestamp,
+    pub channel_count: usize,
 }
 
 /// Persisted chat scroll position of a channel: whether the viewport was
@@ -167,13 +179,13 @@ pub struct StoredToolCall {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SearchSource {
     Fts,
     Semantic,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SearchHit {
     pub message_id: u64,
     pub channel_id: uuid::Uuid,
@@ -310,6 +322,57 @@ impl Store {
     /// The workspace this handle is scoped to, or `None` when unscoped.
     pub fn workspace_id(&self) -> Option<uuid::Uuid> {
         self.workspace
+    }
+
+    /// The store the *catalogue* uses: one file, no workspace scope, so listings
+    /// answer "everything that exists" rather than "what this directory contains".
+    ///
+    /// This is what a server opens. It still adopts a pre-global-store dir map,
+    /// because the daemon is likely to be the first thing an upgraded install runs.
+    pub async fn open_catalogue_in(data_dir: &Path, db: &DbConfig) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| DbError::Open(format!("create dir {}: {e}", data_dir.display())))?;
+        let mut store = Self::open_turso(&Self::resolve_path(data_dir, db)).await?;
+        store.adopt_legacy_dir_map(data_dir).await?;
+        Ok(store)
+    }
+
+    /// The `workspaces` row for `root`, creating it on first sight — the same
+    /// resolution [`Self::open_scoped_in`] does, exposed for a caller that keeps one
+    /// unscoped handle and creates channels in several workspaces.
+    pub async fn workspace_for(&mut self, root: &Path) -> Result<uuid::Uuid> {
+        self.ensure_workspace(root).await
+    }
+
+    /// Creates a channel in an explicit workspace, ignoring this handle's scope.
+    ///
+    /// The catalogue's path: a server creating a channel for a client that named a
+    /// directory other than the daemon's own.
+    pub async fn create_channel_in(
+        &mut self,
+        workspace: uuid::Uuid,
+        title: &str,
+        provider: Option<&str>,
+        model: Option<&str>,
+        scene: Option<&str>,
+    ) -> Result<uuid::Uuid> {
+        let id = uuid::Uuid::now_v7();
+        toasty::create!(Channel {
+            id,
+            name: channel_name(id),
+            title: title.to_string(),
+            workspace_id: workspace,
+            provider: provider.map(str::to_string),
+            model: model.map(str::to_string),
+            scene: scene.map(str::to_string),
+            kind: ChannelKind::Root,
+            parent_id: None,
+            last_active_at: jiff::Timestamp::now(),
+        })
+        .exec(&mut self.db)
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?;
+        Ok(id)
     }
 
     /// The client id view state is keyed by: the process's client id when it has
@@ -623,6 +686,76 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Every workspace, with how many channels it holds, most recently used first.
+    ///
+    /// The catalogue's "recent projects" list. Counted in one pass over the channel
+    /// rows rather than a query per workspace: there are hundreds of channels and a
+    /// handful of workspaces, so the loop is the cheap direction.
+    pub async fn list_workspaces(&mut self) -> Result<Vec<WorkspaceSummary>> {
+        let workspaces = Workspace::all()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        let channels = Channel::all()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+
+        let mut counts: HashMap<uuid::Uuid, usize> = HashMap::new();
+        for channel in &channels {
+            *counts.entry(channel.workspace_id).or_default() += 1;
+        }
+        let mut out: Vec<WorkspaceSummary> = workspaces
+            .into_iter()
+            // The unclaimed workspace is where legacy rows land; it is not a project
+            // anyone chose, so it is not listed as one.
+            .filter(|workspace| workspace.id != UNCLAIMED_WORKSPACE && !workspace.path.is_empty())
+            .map(|workspace| WorkspaceSummary {
+                id: workspace.id,
+                path: workspace.path,
+                name: workspace.name,
+                last_used_at: workspace.last_used_at,
+                channel_count: counts.get(&workspace.id).copied().unwrap_or(0),
+            })
+            .collect();
+        out.sort_by_key(|workspace| std::cmp::Reverse(workspace.last_used_at));
+        Ok(out)
+    }
+
+    /// Each channel's workspace path, for a listing that has to show which project a
+    /// channel belongs to.
+    ///
+    /// A channel whose workspace row is gone (or is the unclaimed one) maps to an
+    /// empty path, which the picker renders as no project rather than a wrong one.
+    pub async fn channel_workspace_paths(&mut self) -> Result<Vec<(uuid::Uuid, String)>> {
+        let channels = Channel::all()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        let workspaces = Workspace::all()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        let paths: HashMap<uuid::Uuid, String> = workspaces
+            .into_iter()
+            .map(|workspace| (workspace.id, workspace.path))
+            .collect();
+        Ok(channels
+            .into_iter()
+            .map(|channel| {
+                let path = if channel.workspace_id == UNCLAIMED_WORKSPACE {
+                    String::new()
+                } else {
+                    paths
+                        .get(&channel.workspace_id)
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                (channel.id, path)
+            })
+            .collect())
     }
 
     pub async fn load_channel(&mut self, id: uuid::Uuid) -> Result<StoredChannel> {

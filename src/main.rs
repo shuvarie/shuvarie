@@ -45,6 +45,12 @@ async fn main() -> color_eyre::Result<()> {
         Some(cli::CliSubcommand::Migrate(migrate)) => {
             return cli::run_migrate(migrate, args.config.as_ref()).await;
         }
+        Some(cli::CliSubcommand::Server(server)) => {
+            return cli::run_server(server, args.config.as_ref()).await;
+        }
+        Some(cli::CliSubcommand::Channels(channels)) => {
+            return cli::run_channels(channels, args.config.as_ref()).await;
+        }
         None => None,
     };
 

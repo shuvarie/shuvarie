@@ -890,6 +890,55 @@ a server but still spawns in-process gives two owners per channel and two databa
 `/open` finds it; a second terminal can watch and cannot type; `kill-server` leaves no process
 behind.
 
+#### Landed so far: the daemon side
+
+The phase split cleanly into two halves, and only the first is in. What exists now:
+
+| Piece | Where | What it does |
+| --- | --- | --- |
+| the front door, framing, paths | `crates/ipc` | one socket, length-delimited JSON, `sun_path` fallback, `0700`/`0600` tightening, peer-uid check |
+| `server.lock` | `crates/ipc/src/lock.rs` | the authority on "running vs crashed vs starting" |
+| the control plane | `crates/ipc/src/control.rs` | `Control`, protocol range, negotiation, golden packets |
+| the typed stream | `crates/ipc/src/wire.rs` | `ChannelWire`, `ChannelSnapshot`, pinned postcard layout |
+| the catalogue | `crates/server/src/catalogue.rs` | one unscoped store, workspace + channel listings |
+| the host registry | `crates/server/src/registry.rs` | in-memory ownership; replaces `session_locks` |
+| the pump | `crates/server/src/pump.rs` | 16 ms / 8 KiB delta coalescing, per-view fan-out |
+| the connection | `crates/server/src/connection.rs` | hello, catalogue, create, attach, detach, shutdown |
+| lifecycle | `crates/server/src/lifecycle.rs` | foreground serve, lock, `status`, `stop`, `Client` |
+| CLI | `src/cli/server.rs` | `server start\|stop\|status\|restart`, `channels`, detached spawn, lock-aware auto-start |
+
+Verified by ten integration tests that run the daemon over a real socket in temp dirs
+(`crates/server/tests/daemon.rs`): handshake and status, cross-workspace catalogue, attach →
+snapshot → streamed events, watch-versus-control, one-controller-per-channel, detach keeps
+hosting, honest `status` with nothing running, shutdown unlinking the socket, a second daemon
+refused, two daemons coexisting. Plus a CLI smoke test: `start` → `status` → `channels` → `stop`,
+and a `SIGKILL`ed daemon recovered by the next command (the socket file remains, the lock is
+free, the next client unlinks and respawns).
+
+Things that were not obvious and are now in the code:
+
+- **The command direction is a proxy.** The core takes a `tokio::mpsc::Receiver<Command>`, not an
+  `ipc::IpcReceiver`, so `ChannelWire::Hello`'s `commands` sender is one the server creates, and
+  a spawned forwarder copies its messages into the core's mpsc. That is also where a `Watch`
+  view's input is dropped — server-side, so a buggy client cannot type by ignoring its snapshot.
+- **`IpcOneShotServer::accept` blocks**, and it blocks the thread it runs on, which deadlocks a
+  single-threaded test whose daemon shares the runtime. Tests that call it use
+  `flavor = "multi_thread"` plus `block_in_place`. The client half has the same constraint: that
+  is why `Views` needs a `spawn_blocking` reader thread rather than a `select!`.
+- **`&'static str` fields cannot cross the wire.** `Skill::builtin` and `McpStatus::transport`
+  became `String` (and `Option<String>`); a deserializer cannot invent a `'static` borrow.
+- **A daemon must be handed its data dir.** `HostSpawner` resolves `Store` through the data dir
+  the daemon started with; re-resolving per host made a test daemon write to the developer's real
+  database. Caught by making the daemon's directories explicit (`Dirs`) instead of ambient.
+- **The postcard fixture earns its keep.** `Event::ModelsError` is discriminant **2**, not 1 — a
+  hand-written first attempt got it wrong, and only running it showed the shape.
+
+Not done, and the reason the checkpoint is not met: the client half. `src/spawn.rs` still spawns
+cores in-process, so `Cores`, `/detach`, `/kill-server`, `/open`, `shuvarie open` and the clipboard
+move all wait for it. Until then a TUI and a daemon can both host the same channel, which is
+exactly the two-owners state the phase exists to remove — so the daemon is not wired into the TUI's
+launch path yet, only onto the command line.
+
 ### Phase 3 — the server owns the database and the channel state
 
 1. Drop `session_locks`; `in_use` from the host registry; delete the client-id lock API.

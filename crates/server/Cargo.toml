@@ -1,0 +1,30 @@
+[package]
+name = "shuvarie-server"
+description = "Shuvarie's channel host: one daemon, every workspace, one database"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["daemon", "agent", "ipc"]
+categories = ["development-tools"]
+
+[dependencies]
+anyhow = "1"
+ipc-channel = "0.23.1"
+serde = { workspace = true }
+shuvarie-config.workspace = true
+shuvarie-core.workspace = true
+shuvarie-db.workspace = true
+shuvarie-ipc.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+uuid.workspace = true
+
+interprocess = { version = "2.4.11", features = ["tokio"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

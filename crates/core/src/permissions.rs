@@ -107,7 +107,7 @@ pub enum Decision {
 
 /// The user's answer to a permission ask, sent back through
 /// [`crate::Command::PermissionDecide`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PermissionAnswer {
     /// Allow this one call.
     Allow,

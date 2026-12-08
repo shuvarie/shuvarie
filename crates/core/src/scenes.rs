@@ -339,7 +339,7 @@ fn bench_worker(description: &str, prelude: &str) -> SubagentConfig {
 /// distinct from (and switchable next to) the built-in one. `switchable`
 /// marks scenes that may be entered mid-session (they carry an interlude);
 /// the rest can only start a session.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SceneListEntry {
     pub id: Option<String>,
     pub name: String,

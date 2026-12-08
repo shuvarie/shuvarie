@@ -1,7 +1,7 @@
 use shuvarie_db::StoredToolCall;
 use shuvarie_llm::FileChange;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolRecord {
     pub name: String,
     pub args_json: String,
