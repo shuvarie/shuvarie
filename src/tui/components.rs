@@ -64,6 +64,9 @@ pub struct InputBuffer {
     /// Selection anchor in `value` byte coordinates; the head is the cursor.
     sel_anchor: Cell<Option<usize>>,
     pastes: Vec<String>,
+    /// Input is refused, so the composer can show a channel this client is only
+    /// watching. Text already present may still be selected and copied.
+    read_only: bool,
 }
 
 impl InputBuffer {
@@ -74,7 +77,19 @@ impl InputBuffer {
             scroll_offset: Cell::new(0),
             sel_anchor: Cell::new(None),
             pastes: Vec::new(),
+            read_only: false,
         }
+    }
+
+    /// Whether this buffer refuses edits. Navigation and selection still work: a
+    /// watching client can scroll and copy, just not type.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Turns editing off (or back on) for a composer that is only watching.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     pub fn clear(&mut self) {
@@ -169,6 +184,9 @@ impl InputBuffer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        if self.read_only {
+            return;
+        }
         self.delete_selection();
         self.value.insert_str(self.cursor, s);
         self.cursor += s.len();
@@ -649,6 +667,7 @@ impl Default for InputBuffer {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextAreaMessage {
     Input(char),
     Paste(String),
@@ -676,6 +695,39 @@ pub enum TextAreaMessage {
     MouseUp,
     Submit,
     Clear,
+}
+
+impl TextAreaMessage {
+    /// Whether this message changes the text.
+    ///
+    /// The distinction a watching composer needs: navigation and selection are not
+    /// edits, so a client that may not type can still scroll, select and copy. Written
+    /// as a negative list — "everything that is not navigation or selection" — because
+    /// a new *editing* message should be refused by default. The failure it prevents is
+    /// text typed into a channel whose agent will never see it.
+    pub fn is_edit(&self) -> bool {
+        !matches!(
+            self,
+            TextAreaMessage::Left
+                | TextAreaMessage::Right
+                | TextAreaMessage::LeftWord
+                | TextAreaMessage::RightWord
+                | TextAreaMessage::Home
+                | TextAreaMessage::End
+                | TextAreaMessage::CursorUp
+                | TextAreaMessage::CursorDown
+                | TextAreaMessage::SelectLeft
+                | TextAreaMessage::SelectRight
+                | TextAreaMessage::SelectUp
+                | TextAreaMessage::SelectDown
+                | TextAreaMessage::SelectHome
+                | TextAreaMessage::SelectEnd
+                | TextAreaMessage::MouseDown { .. }
+                | TextAreaMessage::MouseDrag { .. }
+                | TextAreaMessage::MouseUp
+                | TextAreaMessage::Clear
+        )
+    }
 }
 
 pub enum TextAreaEffect {
@@ -707,6 +759,16 @@ impl TextArea {
             up_stack: Vec::new(),
             down_stack: Vec::new(),
         }
+    }
+
+    /// Makes the composer refuse input, and say why.
+    ///
+    /// The placeholder is a `&'static str`, so the explanation is static text rather
+    /// than one carrying a channel name — which is the right trade: a placeholder that
+    /// has to be allocated would need a lifetime escape for one line of dim text.
+    pub fn set_read_only_placeholder(&mut self, reason: &'static str) {
+        self.placeholder = reason;
+        self.buffer.set_read_only(true);
     }
 
     pub fn with_max_height(placeholder: &'static str, max_height: u16) -> Self {
@@ -803,6 +865,12 @@ impl TextArea {
 
     pub fn update(&mut self, msg: TextAreaMessage) -> Option<TextAreaEffect> {
         let width = self.width.get().max(1);
+        // A watching composer refuses every edit at one point, so no key path can
+        // slip past. Navigation and selection are not edits and still work: a
+        // watching client can scroll, select and copy.
+        if self.buffer.is_read_only() && msg.is_edit() {
+            return None;
+        }
         match msg {
             TextAreaMessage::Input(c) => {
                 self.buffer.push(c);
@@ -1880,5 +1948,44 @@ mod tests {
         select(&mut b, 0, 3);
         b.clear();
         assert_eq!(b.selection(), None);
+    }
+
+    /// A watching composer refuses every text change and allows navigation, selection
+    /// and copying. Written against `is_edit` so a new editing message is refused by
+    /// default rather than silently accepted.
+    #[test]
+    fn a_read_only_composer_refuses_edits_but_not_navigation() {
+        let mut area = TextArea::with_max_height("Type a message", 8);
+        area.update(TextAreaMessage::Input('a'));
+        assert_eq!(area.buffer.value, "a", "writable to begin with");
+
+        area.set_read_only_placeholder("Watching");
+        assert_eq!(area.placeholder, "Watching");
+        assert!(area.buffer.is_read_only());
+        for edit in [
+            TextAreaMessage::Input('b'),
+            TextAreaMessage::Paste("bc".to_string()),
+            TextAreaMessage::Newline,
+            TextAreaMessage::Backspace,
+            TextAreaMessage::Delete,
+            TextAreaMessage::KillToEnd,
+        ] {
+            assert!(edit.is_edit(), "{edit:?} must count as an edit");
+            area.update(edit);
+        }
+        assert_eq!(area.buffer.value, "a", "no edit may land");
+
+        // Navigation still works, so the text already there can be read and copied.
+        for nav in [
+            TextAreaMessage::Left,
+            TextAreaMessage::Right,
+            TextAreaMessage::Home,
+            TextAreaMessage::End,
+            TextAreaMessage::SelectHome,
+            TextAreaMessage::Clear,
+        ] {
+            assert!(!nav.is_edit(), "{nav:?} must not count as an edit");
+            area.update(nav);
+        }
     }
 }

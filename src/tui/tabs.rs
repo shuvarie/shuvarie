@@ -51,6 +51,9 @@ pub struct Tab {
     /// The tab's screen, parked while another tab is active. The active tab is
     /// staged into `App::session` instead, so its entry is `None`.
     pub screen: Option<SessionScreen>,
+    /// Whether this view may type. `false` = watching a channel another client
+    /// controls: the events and the history are the same, the composer is not.
+    pub can_type: bool,
 }
 
 /// The per-tab state the App keeps in its working slots while that tab is
@@ -64,6 +67,8 @@ pub struct Staged {
     pub scenes: Vec<SceneListEntry>,
     pub scene_default: Option<String>,
     pub cmd_tx: Sender<Command>,
+    /// The role of the view being parked (see [`Tab::can_type`]).
+    pub can_type: bool,
 }
 
 /// What the bar calls a tab: the session title when the tab has one, else the

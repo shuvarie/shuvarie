@@ -20,6 +20,7 @@ use self::app::{App, AppEffect, AppMessage};
 use self::tabs::ChannelId;
 use crate::spawn::{CoreHandle, CoreSpawner, View};
 use shuvarie_core::StartupChannel;
+use std::path::PathBuf;
 use tokio::sync::mpsc::Receiver;
 
 pub mod add_decision_provider;
@@ -647,30 +648,7 @@ async fn apply_loop_effect(
             // No path means "the same workspace as the tab I am looking at".
             let root = path.unwrap_or_else(|| app.active_root());
             match views.spawner.spawn(&root, StartupChannel::None).await {
-                Ok(core) => {
-                    let cmd_tx = core.cmd_tx.clone();
-                    let root = core.root().to_path_buf();
-                    // The tab has to exist before its core's first events are
-                    // dispatched, or they would be dropped for naming a tab
-                    // nothing knows. Registering the stream afterwards is safe:
-                    // the events are already queued in the channel.
-                    apply_msg(
-                        app,
-                        terminal,
-                        Some(AppMessage::TabOpened { root, cmd_tx }),
-                        &mut sink,
-                    );
-                    match app.take_opened_tab() {
-                        Some(id) => {
-                            views.add(id, core);
-                        }
-                        // The App refused the tab it just asked for; a core with
-                        // no tab behind it has nothing to drive.
-                        None => {
-                            let _ = core.shutdown().await;
-                        }
-                    }
-                }
+                Ok(core) => register_tab(app, views, terminal, &mut sink, core).await,
                 Err(error) => {
                     apply_msg(
                         app,
@@ -709,6 +687,27 @@ async fn apply_loop_effect(
             let msg = app.map_event(Event::Core { tab, event });
             apply_msg(app, terminal, msg, &mut sink);
         }
+        AppEffect::OpenChannel { name } => {
+            // The channel's workspace comes from the daemon's catalogue, not from the
+            // tab the user is looking at: `/open` is how you reach a channel belonging
+            // to a project you are not standing in.
+            match views.spawner.open_named(&name).await {
+                Ok(core) => {
+                    register_tab(app, views, terminal, &mut sink, core).await;
+                }
+                Err(error) => {
+                    apply_msg(
+                        app,
+                        terminal,
+                        Some(AppMessage::TabOpenFailed {
+                            root: PathBuf::from(&name),
+                            error,
+                        }),
+                        &mut sink,
+                    );
+                }
+            }
+        }
         AppEffect::KillServer { force } => {
             // The daemon holds every agent, so this is the one effect that reaches
             // past the current channel. Its reply is the acknowledgement the design
@@ -735,6 +734,48 @@ async fn apply_loop_effect(
             app.mark_quit();
         }
         _ => {}
+    }
+}
+
+/// Registers a freshly attached channel as a tab.
+///
+/// The tab has to exist before its channel's first events are dispatched, or they
+/// would be dropped for naming a tab nothing knows. Registering the stream afterwards
+/// is safe: the events are already queued in the channel.
+///
+/// Shared by `/newtab` (which creates a channel) and `/open` (which attaches to one),
+/// because the two differ only in which channel they end up attached to.
+async fn register_tab(
+    app: &mut App,
+    views: &mut Views,
+    terminal: &mut PlatformTerminal,
+    sink: &mut Vec<AppEffect>,
+    core: CoreHandle,
+) {
+    let cmd_tx = core.cmd_tx.clone();
+    let root = core.root().to_path_buf();
+    // A watching view is a real attachment with a real history and real events; the
+    // only difference is that it may not type.
+    let can_type = core.can_type();
+    apply_msg(
+        app,
+        terminal,
+        Some(AppMessage::TabOpened {
+            root,
+            cmd_tx,
+            can_type,
+        }),
+        sink,
+    );
+    match app.take_opened_tab() {
+        Some(id) => {
+            views.add(id, core);
+        }
+        // The App refused the tab it just asked for; a channel with no tab behind it
+        // has nothing to drive.
+        None => {
+            let _ = core.shutdown().await;
+        }
     }
 }
 
@@ -787,6 +828,7 @@ fn apply_msg(
                 effect @ (AppEffect::SpawnTab { .. }
                 | AppEffect::CloseTab { .. }
                 | AppEffect::ReadClipboard
+                | AppEffect::OpenChannel { .. }
                 | AppEffect::KillServer { .. }),
             ) => deferred.push(effect),
             // Notifications never travel through the return slot; they are

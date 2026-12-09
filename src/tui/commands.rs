@@ -47,10 +47,12 @@ pub enum CommandAction {
     Quit,
     /// Stop the daemon: every channel's agent ends, and this client exits.
     KillServer,
+    /// Attach to an existing channel, by id or by its readable handle.
+    OpenChannel,
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 34] = [
+    pub const ALL: [CommandAction; 35] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -85,6 +87,7 @@ impl CommandAction {
         CommandAction::Screensaver,
         CommandAction::Quit,
         CommandAction::KillServer,
+        CommandAction::OpenChannel,
     ];
 
     pub fn slash_name(self) -> &'static str {
@@ -123,6 +126,7 @@ impl CommandAction {
             CommandAction::Screensaver => "screensaver",
             CommandAction::Quit => "quit",
             CommandAction::KillServer => "kill-server",
+            CommandAction::OpenChannel => "open",
         }
     }
 
@@ -376,6 +380,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "Kill server",
             "Stop the daemon and every channel's agent, then exit",
             CommandAction::KillServer,
+        ),
+        CommandEntry::builtin(
+            "Open channel",
+            "Attach to an existing channel by id or name",
+            CommandAction::OpenChannel,
         ),
     ]
 }

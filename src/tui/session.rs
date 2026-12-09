@@ -378,6 +378,9 @@ pub struct SessionScreen {
     pub session_id: Option<uuid::Uuid>,
     pub session_title: Option<String>,
     pub error: Option<String>,
+    /// This screen is watching a channel another client controls: it renders the same
+    /// events and refuses the composer.
+    watching: bool,
     pub(crate) retry: Option<RetryWait>,
     last_escape: Option<Instant>,
     working_todos: Vec<shuvarie_core::tools::todos::TodoItem>,
@@ -425,6 +428,7 @@ impl SessionScreen {
             session_id: None,
             session_title: None,
             error: None,
+            watching: false,
             retry: None,
             last_escape: None,
             working_todos: Vec::new(),
@@ -836,6 +840,17 @@ impl SessionScreen {
         let effect = self.update_effect(msg);
         self.sync_compose();
         effect
+    }
+
+    /// Makes this a watching screen: a channel another client controls.
+    ///
+    /// The screen renders the same events and keeps the same history; the composer
+    /// says so instead of accepting text the server would drop. Set once, when the tab
+    /// is opened, because the role of an attachment never changes.
+    pub fn set_watching(&mut self) {
+        self.watching = true;
+        self.input
+            .set_read_only_placeholder("Watching — another client controls this channel");
     }
 
     /// Handle a composer submit: a bash-mode run, a builtin slash command, a

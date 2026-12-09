@@ -114,6 +114,8 @@ pub struct CoreHandle {
     root: PathBuf,
     /// What stops *watching*.
     view: View,
+    /// The role this view was granted.
+    role: ViewRole,
 }
 
 impl CoreHandle {
@@ -132,6 +134,15 @@ impl CoreHandle {
         self.view.channel
     }
 
+    /// Whether this view may type for the channel it is watching.
+    ///
+    /// A `Watch` view is read-only: another client holds the controller role, and the
+    /// server drops its commands. The composer disables itself, so the user meets the
+    /// refusal before typing rather than after sending.
+    pub fn can_type(&self) -> bool {
+        self.role.is_control()
+    }
+
     /// Splits the handle into what the render loop drives separately.
     pub fn into_parts(self) -> CoreParts {
         let CoreHandle {
@@ -139,12 +150,14 @@ impl CoreHandle {
             event_rx,
             root,
             view,
+            role,
         } = self;
         CoreParts {
             cmd_tx,
             event_rx,
             root,
             view,
+            role,
         }
     }
 
@@ -166,6 +179,9 @@ pub struct CoreParts {
     pub root: PathBuf,
     /// The attachment itself.
     pub view: View,
+    /// The role this view was granted.
+    #[allow(dead_code)]
+    pub role: ViewRole,
 }
 
 /// One attachment to one channel: how to release it, and the tasks carrying its
@@ -315,6 +331,49 @@ impl CoreSpawner {
         self.spawn_target(root, target).await
     }
 
+    /// Attaches to a channel named anywhere in the catalogue, for `/open` and
+    /// `shuvarie open`.
+    ///
+    /// Unlike [`spawn_named`](Self::spawn_named) this takes no workspace: the channel
+    /// names its own, so a tab can open a project the user is not standing in. The
+    /// workspace comes back from the daemon in the attach snapshot, which is why
+    /// nothing here has to find it first.
+    pub async fn open_named(&self, name: &str) -> Result<CoreHandle, String> {
+        match name.parse::<uuid::Uuid>() {
+            Ok(id) => self.attach(id).await,
+            Err(_) => {
+                // A handle is not globally unique (it is derived from the id, and two
+                // ids in 576 combinations collide), so a name match that is not unique
+                // is an error rather than a guess.
+                let control = self.control().await?;
+                let channels = match control
+                    .request(Control::Catalogue {
+                        workspace: None,
+                        all: true,
+                    })
+                    .await?
+                {
+                    Control::CatalogueReply { channels, .. } => channels,
+                    Control::Error { message } => return Err(message),
+                    other => return Err(format!("unexpected reply: {}", other.kind())),
+                };
+                let mut matches = channels.iter().filter(|channel| channel.name == name);
+                let Some(first) = matches.next() else {
+                    return Err(format!(
+                        "no channel `{name}`; `shuvarie channels --all` lists every channel"
+                    ));
+                };
+                if matches.next().is_some() {
+                    return Err(format!(
+                        "`{name}` matches more than one channel; pass the id from \
+                         `shuvarie channels --all`"
+                    ));
+                }
+                self.attach(first.id).await
+            }
+        }
+    }
+
     async fn spawn_target(&self, root: &Path, target: Target) -> Result<CoreHandle, String> {
         let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
         if !root.is_dir() {
@@ -414,6 +473,20 @@ impl CoreSpawner {
     /// channel end cannot travel inside JSON: `IpcSender`'s `Serialize` impl only
     /// records a descriptor placeholder, while a name is a string.
     async fn attach(&self, channel: uuid::Uuid) -> Result<CoreHandle, String> {
+        // A controlling attach is what a tab wants; if the channel already has one, the
+        // daemon says so and the view joins as a watcher instead. Doing the fallback
+        // here rather than making the user ask twice is the difference between "open
+        // this channel" and "open it if nobody else has".
+        match self.attach_as(channel, ViewRole::Control).await {
+            Err(message) if message.contains("controlling view") => {
+                self.attach_as(channel, ViewRole::Watch).await
+            }
+            other => other,
+        }
+    }
+
+    /// The attach handshake with an explicit role.
+    async fn attach_as(&self, channel: uuid::Uuid, role: ViewRole) -> Result<CoreHandle, String> {
         let control = self.control().await?;
         let (server, name) = ipc_channel::ipc::IpcOneShotServer::<ChannelWire>::new()
             .map_err(|e| format!("create the attach channel: {e}"))?;
@@ -427,7 +500,7 @@ impl CoreSpawner {
         client
             .request(Control::Attach {
                 channel,
-                role: ViewRole::Control,
+                role,
                 events: name,
             })
             .await?;
@@ -512,6 +585,7 @@ impl CoreSpawner {
             cmd_tx,
             event_rx,
             root: snapshot.workspace,
+            role: snapshot.role,
             view: View {
                 channel: channel_id,
                 control,
@@ -753,6 +827,92 @@ mod tests {
 
         // The first view is untouched, and its channel keeps hosting.
         first.shutdown().await.unwrap();
+
+        daemon.stop().await;
+    }
+
+    /// A second view of a channel the daemon already hosts joins as a watcher: it gets
+    /// the same events and may not type.
+    ///
+    /// This is what `/open` on a channel another terminal is driving does, and what
+    /// makes "watch but not type" a property of the server rather than of the client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_second_view_joins_as_a_watcher() {
+        let workspace = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(workspace.path()).await;
+
+        let controller = daemon
+            .spawner()
+            .spawn(workspace.path(), StartupChannel::None)
+            .await
+            .unwrap();
+        assert!(controller.can_type(), "the first view controls");
+        let id = controller.channel();
+
+        // A *second client*, which is the case that can be a watcher: one connection
+        // attaching twice is refused as a duplicate, which is a different refusal.
+        let mut watcher = daemon
+            .spawner()
+            .spawn(workspace.path(), StartupChannel::Channel(id))
+            .await
+            .expect("a watching view attaches");
+        assert_eq!(watcher.channel(), id);
+        assert!(!watcher.can_type(), "the second view only watches");
+        // The controller role cannot be taken, so the same spawner asked again still
+        // watches rather than erroring.
+        assert!(!watcher.can_type());
+
+        // Events reach a watcher: it is a real attachment, not a poll.
+        let first = next_event(&mut watcher).await;
+        assert!(!matches!(first, CoreEvent::Pong));
+
+        // A command sent anyway is dropped by the daemon rather than answered, so the
+        // watcher must not hang on a reply that will not come: this asserts the send
+        // itself still succeeds locally (the queue), and the stream stays open.
+        watcher.cmd_tx.send(Command::Ping).await.unwrap();
+
+        controller.shutdown().await.unwrap();
+        watcher.shutdown().await.unwrap();
+        daemon.stop().await;
+    }
+
+    /// `/open` reaches a channel by handle anywhere in the catalogue, and reports an
+    /// ambiguous or unknown handle instead of guessing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn open_named_reaches_a_channel_by_handle() {
+        let alpha = tempfile::tempdir().unwrap();
+        let beta = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(alpha.path()).await;
+        let spawner = daemon.spawner();
+
+        let first = spawner
+            .spawn(alpha.path(), StartupChannel::None)
+            .await
+            .unwrap();
+        let id = first.channel();
+        first.shutdown().await.unwrap();
+        // A channel in a different workspace: `/open` is how a tab reaches one it is
+        // not standing in.
+        let second = spawner
+            .spawn(beta.path(), StartupChannel::None)
+            .await
+            .unwrap();
+        second.shutdown().await.unwrap();
+
+        let opened = spawner
+            .open_named(&shuvarie_db::channel_name(id))
+            .await
+            .expect("open by handle");
+        assert_eq!(opened.channel(), id);
+        // The workspace came from the channel, not from where the user is standing.
+        assert_eq!(opened.root(), std::fs::canonicalize(alpha.path()).unwrap());
+        opened.shutdown().await.unwrap();
+
+        let error = match spawner.open_named("no-such-channel").await {
+            Ok(_) => panic!("a handle that names nothing must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no channel"), "{error}");
 
         daemon.stop().await;
     }

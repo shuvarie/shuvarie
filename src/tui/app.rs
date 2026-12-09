@@ -153,6 +153,9 @@ pub enum AppMessage {
     TabOpened {
         root: PathBuf,
         cmd_tx: Sender<shuvarie_core::Command>,
+        /// Whether this view may type. A watching view attached to a channel another
+        /// client controls: it renders the same events and refuses the composer.
+        can_type: bool,
     },
     /// A tab could not be opened (reply to [`AppEffect::SpawnTab`]): report why
     /// on the tab the user is looking at, and leave the strip alone.
@@ -341,6 +344,14 @@ pub enum AppEffect {
     KillServer {
         force: bool,
     },
+    /// Open a tab attached to an existing channel, named by id or readable handle.
+    ///
+    /// Distinct from `SpawnTab`, which *creates* a channel: `/open` attaches to one
+    /// that already exists, so the tab shows that channel's history and shares the
+    /// agent already running it.
+    OpenChannel {
+        name: String,
+    },
 }
 
 pub struct App {
@@ -355,6 +366,10 @@ pub struct App {
     pub tabs: Vec<Tab>,
     /// The tab whose screen is staged into `session`.
     active: ChannelId,
+    /// Whether the active view may type. A watching view renders a channel another
+    /// client controls: same events, same history, no composer. Parked into the tab on
+    /// a switch, like the sender next to it.
+    can_type: bool,
     /// The next id to hand out. Ids are never reused, so a message still in
     /// flight for a closed tab can never land in its successor.
     next_tab_id: usize,
@@ -741,10 +756,14 @@ impl App {
                 scene: None,
                 scenes: Vec::new(),
                 scene_default: None,
+                // The startup view is always the controller: it created (or
+                // resumed) the channel it is showing.
+                can_type: true,
                 cmd_tx,
                 screen: None,
             }],
             active: first_tab,
+            can_type: true,
             next_tab_id: 1,
             staged_tab: None,
             ui,
@@ -875,6 +894,7 @@ impl App {
                 self.tabs[position].scene_default.take(),
             ),
             cmd_tx: std::mem::replace(&mut self.ctx.cmd_tx, self.tabs[position].cmd_tx.clone()),
+            can_type: std::mem::replace(&mut self.can_type, self.tabs[position].can_type),
         };
         Some(staged)
     }
@@ -906,6 +926,7 @@ impl App {
         tab.scene = std::mem::replace(&mut self.current_scene, staged.scene);
         tab.scenes = std::mem::replace(&mut self.scene_entries, staged.scenes);
         tab.scene_default = std::mem::replace(&mut self.scene_default, staged.scene_default);
+        tab.can_type = std::mem::replace(&mut self.can_type, staged.can_type);
         self.ctx.cmd_tx = staged.cmd_tx;
     }
 
@@ -970,19 +991,26 @@ impl App {
         &mut self,
         root: PathBuf,
         cmd_tx: Sender<shuvarie_core::Command>,
+        can_type: bool,
     ) -> ChannelId {
         let id = ChannelId::new(self.next_tab_id);
         self.next_tab_id += 1;
-        let screen = build_screen(
+        let mut screen = build_screen(
             &self.ui,
             self.image_protocol,
             self.viewport_cols,
             WorkspaceInfo::detect_at(&root),
             self.screen_config(),
         );
+        if !can_type {
+            // A watching tab: the screen renders the same channel, so only the
+            // composer differs.
+            screen.set_watching();
+        }
         self.tabs.push(Tab {
             id,
             root,
+            can_type,
             scene: self.scene_default.clone(),
             // The new core re-reports its own set (`ScenesLoaded`) once its
             // config chain is loaded; until then the tab shows the roster the
@@ -2055,8 +2083,12 @@ impl App {
             }
             AppMessage::GotoTab { position } => self.switch_to_position(position),
             AppMessage::CycleScene { forward } => self.cycle_scene(forward),
-            AppMessage::TabOpened { root, cmd_tx } => {
-                let id = self.open_tab(root, cmd_tx);
+            AppMessage::TabOpened {
+                root,
+                cmd_tx,
+                can_type,
+            } => {
+                let id = self.open_tab(root, cmd_tx, can_type);
                 self.opened_tab = Some(id);
                 // Leaving the current tab: its scroll has to be persisted before
                 // its screen is parked.
@@ -3558,6 +3590,20 @@ impl App {
                 return Some(AppEffect::KillServer {
                     force: args.as_deref() == Some("force") || !busy,
                 });
+            }
+            CommandAction::OpenChannel => {
+                // The other half of `/detach`: a detached channel is still hosted and
+                // still in the catalogue, and this is how it comes back on screen.
+                let Some(name) = args else {
+                    self.session.update(SessionMessage::ShowError {
+                        error: "/open needs a channel: /open <id|name>".into(),
+                    });
+                    return None;
+                };
+                // No path: attach whatever workspace the channel belongs to. The
+                // daemon resolves that from the catalogue, so naming a workspace here
+                // would only be a second, wrong answer.
+                return Some(AppEffect::OpenChannel { name });
             }
             CommandAction::EditTitle => {
                 if self.session.session_id.is_none() {
@@ -6833,7 +6879,7 @@ mod tests {
         let mut receivers = vec![first];
         for i in 1..count {
             let (tx, rx) = tokio::sync::mpsc::channel(16);
-            app.open_tab(PathBuf::from(format!("/workspace/project-{i}")), tx);
+            app.open_tab(PathBuf::from(format!("/workspace/project-{i}")), tx, true);
             receivers.push(rx);
         }
         (app, receivers)
@@ -7251,6 +7297,7 @@ mod tests {
         app.update(AppMessage::TabOpened {
             root: PathBuf::from("/elsewhere/project"),
             cmd_tx: tx,
+            can_type: true,
         });
 
         assert_eq!(app.tabs.len(), 2);

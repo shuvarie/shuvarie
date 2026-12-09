@@ -989,6 +989,43 @@ Still open from this phase: `/open` and `shuvarie open` (the lookup exists — `
 tested — but nothing attaches from it yet), watch-mode views in the TUI (the server supports them
 and refuses a second controller, tested), and quiescence.
 
+#### Checkpoint met
+
+The last three items landed:
+
+- **`/open <id|name>` and `shuvarie open [CHANNEL]`** attach to a channel that already exists. They
+  are deliberately *not* the same scope as `--channel`: the flag names a channel of the directory
+  you are standing in, while `open` reaches the whole catalogue, because opening another project's
+  channel is the reason the subcommand exists. A handle that matches nothing, or matches more than
+  one channel (handles are derived from ids and can collide), is an error rather than a guess.
+  `shuvarie open` with no argument means "the most recent here", the same as bare `shuvarie`.
+- **Watch mode.** A view attaching to a channel that already has a controller joins as a `Watch`
+  rather than failing: same events, same history, no composer. The fallback lives in
+  `CoreSpawner::attach`, so `/open` and `shuvarie open` both get it without knowing about roles.
+  The composer refuses edits at one point (`TextAreaMessage::is_edit`, a negative list so a new
+  editing message is refused by default) and says why in its placeholder; navigation, selection
+  and copy still work, so a watching client can read the transcript properly. The server drops a
+  watcher's commands regardless, which is what makes this a property of the daemon rather than of
+  the client.
+
+Verified: seven `spawn::tests` against a real daemon (attach both directions, `-c` resuming, name
+resolution, duplicate controller refused, watch-mode join, cross-workspace `open_named`, shutdown
+acknowledged), a read-only-composer unit test, and a live check of `shuvarie open` by name from a
+different workspace.
+
+Two bugs this step caught, both in code written earlier in the phase:
+
+- **`CommandAction::ALL` was stale.** The array's length is part of its type, so adding `OpenChannel`
+  to the enum without adding it to `ALL` left the slash menu (built from `ALL`) a command short.
+  Two `tui::slash` tests failed on a count, which is exactly what they are for.
+- **`shuvarie open` was silently workspace-scoped.** It set `args.channel` and fell into the
+  `--channel` path, so opening a channel by name from another directory reported "no channel in
+  this workspace". The live check caught it: the error text named the wrong scope.
+
+**The phase 2 checkpoint now holds**: two terminals, two workspaces, one daemon; `/detach` leaves a
+turn running and `/open` finds it; a second terminal can watch and cannot type; `/kill-server`
+leaves no process behind.
+
 ### Phase 3 — the server owns the database and the channel state
 
 1. Drop `session_locks`; `in_use` from the host registry; delete the client-id lock API.

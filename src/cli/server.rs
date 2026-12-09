@@ -383,6 +383,17 @@ pub fn is_log(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()) == Some(shuvarie_ipc::LOG_FILE)
 }
 
+/// `shuvarie open [ID|NAME]`: attach the TUI to an existing channel.
+///
+/// The lookup is `resolve`, above; this type exists so the subcommand reads as a
+/// subcommand and `--channel` reads as a flag. Both end up in the same field.
+#[derive(clap::Args)]
+pub struct OpenArgs {
+    /// The channel to open: its id, or its readable name. Omitted = the most recent
+    /// channel in this directory
+    pub channel: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

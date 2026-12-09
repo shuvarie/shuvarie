@@ -27,6 +27,9 @@ async fn main() -> color_eyre::Result<()> {
     // The file-handling subcommands act on their own; `run` takes its args out
     // and falls through to the shared setup below, since it needs the resolved
     // config, trust, and a store exactly like the TUI does.
+    // `open` reaches the whole catalogue; `--channel` stays scoped to this directory.
+    // Declared before the subcommand match because that match is what sets it.
+    let mut open_anywhere = false;
     let run_args = match args.command.take() {
         Some(cli::CliSubcommand::Run(run)) => Some(run),
         Some(cli::CliSubcommand::Import { file }) => {
@@ -50,6 +53,13 @@ async fn main() -> color_eyre::Result<()> {
         }
         Some(cli::CliSubcommand::Channels(channels)) => {
             return cli::run_channels(channels, args.config.as_ref()).await;
+        }
+        Some(cli::CliSubcommand::Open(open)) => {
+            // The same request as `--channel`, spelled as a subcommand: both name the
+            // channel to attach. The difference is the scope — see `open_anywhere`.
+            args.channel = open.channel;
+            open_anywhere = true;
+            None
         }
         None => None,
     };
@@ -103,15 +113,28 @@ async fn main() -> color_eyre::Result<()> {
     let spawner = CoreSpawner::new(args.config.clone(), grants.clone(), transient);
     // `--channel` takes an id or a readable handle, so the resolution happens in the
     // spawner: it is the only place that can ask the daemon's catalogue.
-    let core = match args.channel.as_deref() {
-        Some(named) => spawner.spawn_named(&workspace_root, named).await,
-        None => {
+    //
+    // `open` and `--channel` differ in one way that matters: `--channel` names a
+    // channel of *this* workspace (it reads as a flag on "run here"), while `open`
+    // reaches the whole catalogue, because opening a project's channel from somewhere
+    // else is the reason the subcommand exists.
+    let core = match (open_anywhere, args.channel.as_deref()) {
+        (true, Some(named)) => spawner.open_named(named).await,
+        (_, Some(named)) => spawner.spawn_named(&workspace_root, named).await,
+        (false, None) => {
             let startup = if args.current {
                 shuvarie_core::StartupChannel::MostRecent
             } else {
                 shuvarie_core::StartupChannel::None
             };
             spawner.spawn(&workspace_root, startup).await
+        }
+        // `open` with no argument is "the most recent here", the same as running
+        // `shuvarie` in this directory.
+        (true, None) => {
+            spawner
+                .spawn(&workspace_root, shuvarie_core::StartupChannel::MostRecent)
+                .await
         }
     }
     .map_err(|e| color_eyre::eyre::eyre!(e))?;

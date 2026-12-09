@@ -20,6 +20,7 @@ pub use self::migrate::MigrateArgs;
 pub use self::migrate::run as run_migrate;
 pub use self::provider::ProviderArgs;
 pub use self::provider::run as run_provider;
+pub use self::server::OpenArgs;
 pub use self::server::{ChannelsArgs, ServerArgs};
 pub use self::server::{channels as run_channels, run as run_server};
 pub(crate) use self::server::{ensure_running, resolve as resolve_channel};
@@ -87,6 +88,8 @@ pub enum CliSubcommand {
     Server(ServerArgs),
     /// List the durable channels, newest first
     Channels(ChannelsArgs),
+    /// Open a channel in the TUI, by id or by its readable name
+    Open(OpenArgs),
 }
 
 /// Arguments for the headless `run` subcommand.
