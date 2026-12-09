@@ -405,6 +405,9 @@ pub struct Config {
     /// `db { … }` — where session data lives.
     pub db: DbConfig,
 
+    /// `channels { … }` — how the daemon treats an unattended channel.
+    pub channels: ChannelsConfig,
+
     pub embedding: EmbeddingConfig,
 
     pub agent: AgentConfig,
@@ -3383,6 +3386,28 @@ pub struct DbConfig {
     pub global_store: bool,
 }
 
+/// `channels { … }` — how the daemon treats a channel nobody is watching.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChannelsConfig {
+    /// `idle-minutes` — drop an unattended, idle channel's agent after this many
+    /// minutes. `None` (the default) never quiesces, which is right for a desktop; a
+    /// laptop wants a small number so a forgotten daemon stops holding memory and
+    /// child processes.
+    ///
+    /// Quiescing loses nothing: the channel row and its messages stay, and the next
+    /// turn pays startup again. A channel with a view attached, or one mid-turn, is
+    /// never quiesced.
+    pub idle_minutes: Option<u32>,
+}
+
+impl ChannelsConfig {
+    /// The idle window, or `None` when quiescence is off.
+    pub fn idle(&self) -> Option<std::time::Duration> {
+        self.idle_minutes
+            .map(|minutes| std::time::Duration::from_secs(u64::from(minutes) * 60))
+    }
+}
+
 impl DbConfig {
     /// The note to show once at startup when this section still carries the
     /// deprecated key, or `None` when there is nothing to say.
@@ -4104,6 +4129,36 @@ mod tests {
         let warning = deprecated.deprecation_warning().expect("a warning");
         assert!(warning.contains("global-store"), "{warning}");
         assert!(warning.contains("deprecated"), "{warning}");
+    }
+
+    #[test]
+    fn channels_idle_minutes_parses_and_round_trips() {
+        // Absent means "never quiesce", which is the right default for a desktop.
+        assert_eq!(
+            config_kdl::from_kdl("ui { frame-rate 30 }")
+                .unwrap()
+                .channels,
+            ChannelsConfig::default()
+        );
+        assert_eq!(ChannelsConfig::default().idle(), None);
+
+        let parsed = config_kdl::from_kdl("channels { idle-minutes 15 }").unwrap();
+        assert_eq!(parsed.channels.idle_minutes, Some(15));
+        assert_eq!(
+            parsed.channels.idle(),
+            Some(std::time::Duration::from_secs(15 * 60))
+        );
+
+        let text = config_kdl::to_kdl(&parsed).unwrap();
+        assert!(text.contains("idle-minutes 15"), "must serialize: {text}");
+        assert_eq!(config_kdl::from_kdl(&text).unwrap(), parsed);
+
+        // Zero would mean "quiesce instantly", which nobody types on purpose.
+        assert!(config_kdl::from_kdl("channels { idle-minutes 0 }").is_err());
+        assert!(config_kdl::from_kdl("channels { bogus 1 }").is_err());
+        // The default omits the section entirely.
+        let text = config_kdl::to_kdl(&Config::default()).unwrap();
+        assert!(!text.contains("channels"), "default must omit it: {text}");
     }
 
     #[test]

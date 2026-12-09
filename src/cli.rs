@@ -206,52 +206,41 @@ pub fn show_resume_hint(session_id: Uuid) {
     }
 }
 
-/// Opens the store a CLI subcommand acts on, scoped to the current workspace.
-/// The config loads non-interactively — no trust prompt runs here — from the
-/// explicit file when given, else from the usual chain.
-async fn open_channel_store(
-    config_path: Option<&PathBuf>,
-) -> color_eyre::Result<shuvarie_db::Store> {
-    let config = match config_path {
-        Some(path) => shuvarie_core::Config::load_explicit(path)?,
-        None => shuvarie_core::Config::load()?,
-    };
-    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    Ok(shuvarie_db::Store::for_workspace(&root, &config.db).await?)
-}
-
-/// Resolves a channel named on the command line: a id, or its readable handle.
-///
-/// The CLI works from the store directly, so the lookup is the same one
-/// `shuvarie channels` prints — no daemon round trip needed for `export`.
-async fn resolve_in_store(store: &mut shuvarie_db::Store, query: &str) -> color_eyre::Result<Uuid> {
-    if let Ok(id) = query.parse::<Uuid>() {
-        return Ok(id);
-    }
-    let channels = store.list_channels().await?;
-    channels
-        .iter()
-        .find(|channel| shuvarie_db::channel_name(channel.id) == query)
-        .map(|channel| channel.id)
-        .ok_or_else(|| {
-            color_eyre::eyre::eyre!(
-                "no channel `{query}` in this workspace; `shuvarie channels` lists them"
-            )
-        })
-}
-
 pub async fn import_channel(
     path: &std::path::Path,
     config_path: Option<&PathBuf>,
 ) -> color_eyre::Result<()> {
-    let mut store = open_channel_store(config_path).await?;
-
-    let json = std::fs::read_to_string(path)
-        .map_err(|e| color_eyre::eyre::eyre!("read {}: {e}", path.display()))?;
-    let file = shuvarie_db::ChannelFile::from_json(&json)?;
-    let id = store.import_channel(&file).await?;
-    println!("Imported channel \"{}\"", file.channel.title);
-    show_resume_hint(id);
+    // The daemon reads the file and writes the store: it is the only process that opens
+    // `data.db`, which is the whole point of the split. The path means the same thing on
+    // both sides because both run on one machine.
+    let _ = config_path;
+    let mut client = server::ensure_running().await?;
+    client
+        .request(shuvarie_ipc::Control::ImportSession {
+            path: path.to_path_buf(),
+        })
+        .await
+        .map_err(|message| color_eyre::eyre::eyre!(message))?;
+    match client
+        .read()
+        .await
+        .map_err(|message| color_eyre::eyre::eyre!(message))?
+    {
+        shuvarie_ipc::Control::Created { channel } => {
+            println!("Imported channel \"{}\"", channel.title);
+            show_resume_hint(channel.id);
+        }
+        shuvarie_ipc::Control::Notice { message } => println!("{message}"),
+        shuvarie_ipc::Control::Error { message } => {
+            return Err(color_eyre::eyre::eyre!(message));
+        }
+        other => {
+            return Err(color_eyre::eyre::eyre!(
+                "unexpected reply to import: {}",
+                other.kind()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -260,31 +249,81 @@ pub async fn export_channel(
     channel: Option<String>,
     config_path: Option<&PathBuf>,
 ) -> color_eyre::Result<()> {
-    let mut store = open_channel_store(config_path).await?;
-
-    let stored = match channel.as_deref() {
-        Some(query) => {
-            let id = resolve_in_store(&mut store, query).await?;
-            Some(store.load_channel(id).await?)
-        }
-        None => store.most_recent_channel().await?,
-    };
-    let Some(stored) = stored else {
-        return Err(color_eyre::eyre::eyre!(
-            "no channels to export in this workspace"
-        ));
+    let _ = config_path;
+    let mut client = server::ensure_running().await?;
+    // The channel is resolved by the daemon: a handle is only meaningful against the
+    // catalogue, and a client that looked it up from a store of its own would be a
+    // second answer to the same question.
+    let channel = match channel.as_deref() {
+        Some(query) => Some(resolve_against_catalogue(&mut client, query).await?),
+        None => None,
     };
     let explicit = (!dest.is_empty()).then(|| PathBuf::from(dest));
-    let path = shuvarie_db::channel_file::resolve_export_path(explicit.as_deref(), stored.id);
-    let mut file = shuvarie_db::ChannelFile::from_stored(&stored);
-    store.hydrate_attachment_blobs(&mut file).await?;
-    file.write_json(&path)?;
-    println!(
-        "Channel \"{}\" exported to {}",
-        stored.title,
-        path.display()
-    );
-    Ok(())
+    client
+        .request(shuvarie_ipc::Control::ExportChannel {
+            channel,
+            dest: explicit,
+        })
+        .await
+        .map_err(|message| color_eyre::eyre::eyre!(message))?;
+    match client
+        .read()
+        .await
+        .map_err(|message| color_eyre::eyre::eyre!(message))?
+    {
+        shuvarie_ipc::Control::Exported { path, .. } => {
+            println!("Exported to {}", path.display());
+            Ok(())
+        }
+        shuvarie_ipc::Control::Error { message } => Err(color_eyre::eyre::eyre!(message)),
+        other => Err(color_eyre::eyre::eyre!(
+            "unexpected reply to export: {}",
+            other.kind()
+        )),
+    }
+}
+
+/// Resolves a channel named on the command line against the daemon's catalogue.
+///
+/// The catalogue is the one place a handle means something, and it reaches every
+/// workspace, so `export brisk-falcon` works from anywhere.
+async fn resolve_against_catalogue(
+    client: &mut shuvarie_server::Client,
+    query: &str,
+) -> color_eyre::Result<Uuid> {
+    if let Ok(id) = query.parse::<Uuid>() {
+        return Ok(id);
+    }
+    client
+        .request(shuvarie_ipc::Control::Catalogue {
+            workspace: None,
+            all: true,
+        })
+        .await
+        .map_err(|message| color_eyre::eyre::eyre!(message))?;
+    let channels = match client
+        .read()
+        .await
+        .map_err(|message| color_eyre::eyre::eyre!(message))?
+    {
+        shuvarie_ipc::Control::CatalogueReply { channels, .. } => channels,
+        shuvarie_ipc::Control::Error { message } => {
+            return Err(color_eyre::eyre::eyre!(message));
+        }
+        other => {
+            return Err(color_eyre::eyre::eyre!(
+                "unexpected reply to catalogue: {}",
+                other.kind()
+            ));
+        }
+    };
+    server::resolve(&channels, query)
+        .map(|channel| channel.id)
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "no channel `{query}`; `shuvarie channels --all` lists every channel"
+            )
+        })
 }
 
 #[cfg(test)]

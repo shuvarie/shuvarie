@@ -22,6 +22,7 @@ pub(crate) fn from_kdl_with_sections(contents: &str) -> Result<(Config, Vec<Stri
         match node.name().value() {
             "ui" => config.ui = parse_ui(node, contents)?,
             "db" => config.db = parse_db(node, contents)?,
+            "channels" => config.channels = parse_channels(node, contents)?,
             "embedding" => config.embedding = parse_embedding(node, contents)?,
             "agent" => config.agent = parse_agent(node, contents)?,
             "attachments" => config.attachments = parse_attachments(node, contents)?,
@@ -602,6 +603,41 @@ fn parse_sidebar(input: &str, node: &KdlNode) -> Result<Option<SidebarPref>> {
             )),
         },
     }
+}
+
+/// `channels { idle-minutes <n> }` — how the daemon treats an unattended channel.
+fn parse_channels(node: &KdlNode, input: &str) -> Result<ChannelsConfig> {
+    let mut idle_minutes = None;
+    for child in child_nodes(node) {
+        match child.name().value() {
+            "idle-minutes" => {
+                let value: Option<i128> = scalar_int(input, child)?;
+                idle_minutes = match value {
+                    // Zero would mean "quiesce instantly", which is never what someone
+                    // means by typing it; the knob is absent or positive.
+                    Some(n) if n > 0 && n <= u32::MAX as i128 => Some(n as u32),
+                    Some(n) => {
+                        return Err(node_error(
+                            input,
+                            child,
+                            format!("`idle-minutes` must be positive, found {n}"),
+                            None,
+                        ));
+                    }
+                    None => None,
+                };
+            }
+            other => {
+                return Err(node_error(
+                    input,
+                    child,
+                    format!("unknown node `{other}` in `channels` (expected `idle-minutes`)"),
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(ChannelsConfig { idle_minutes })
 }
 
 fn parse_db(node: &KdlNode, input: &str) -> Result<DbConfig> {
@@ -3680,6 +3716,7 @@ pub(crate) fn to_kdl(config: &Config) -> Result<String> {
     let sections = [
         ui_node(&config.ui),
         db_node(&config.db),
+        channels_node(&config.channels),
         embedding_node(&config.embedding),
         agent_node(&config.agent),
         attachments_node(&config.attachments),
@@ -3849,6 +3886,19 @@ fn db_node(cfg: &DbConfig) -> Option<KdlNode> {
         children.push(value_node("global-store", cfg.global_store));
     }
     section_node("db", children)
+}
+
+/// Builds `channels { … }` — how the daemon treats an unattended channel; omitted
+/// when every field is at its default (which is: never quiesce).
+fn channels_node(cfg: &ChannelsConfig) -> Option<KdlNode> {
+    let defaults = ChannelsConfig::default();
+    let mut children = Vec::new();
+    if cfg.idle_minutes != defaults.idle_minutes
+        && let Some(minutes) = cfg.idle_minutes
+    {
+        children.push(value_node("idle-minutes", i128::from(minutes)));
+    }
+    section_node("channels", children)
 }
 
 /// Builds `title { … }` — the session title settings. Only called with a

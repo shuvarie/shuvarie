@@ -188,6 +188,12 @@ pub enum Control {
         dest: Option<PathBuf>,
     },
     Status,
+    /// Delete the channels of workspaces whose directory has gone. `dry_run` counts
+    /// them without deleting.
+    Vacuum {
+        #[serde(default)]
+        dry_run: bool,
+    },
     /// Stop hosting and exit. `force` interrupts in-flight turns.
     Shutdown {
         #[serde(default)]
@@ -208,11 +214,20 @@ pub enum Control {
     Created {
         channel: ChannelEntry,
     },
+    /// A successful export: where the file landed.
+    Exported {
+        channel: uuid::Uuid,
+        path: PathBuf,
+    },
     Detached {
         channel: uuid::Uuid,
     },
     StatusReply {
         info: ServerInfo,
+    },
+    /// The `Vacuum` reply: how many channels were (or would be) removed.
+    Vacuumed {
+        channels: usize,
     },
     Ok,
     Error {
@@ -242,12 +257,15 @@ impl Control {
             Control::ImportSession { .. } => "import_session",
             Control::ExportChannel { .. } => "export_channel",
             Control::Status => "status",
+            Control::Vacuum { .. } => "vacuum",
             Control::Shutdown { .. } => "shutdown",
             Control::Welcome { .. } => "welcome",
             Control::CatalogueReply { .. } => "catalogue_reply",
             Control::Created { .. } => "created",
+            Control::Exported { .. } => "exported",
             Control::Detached { .. } => "detached",
             Control::StatusReply { .. } => "status_reply",
+            Control::Vacuumed { .. } => "vacuumed",
             Control::Ok => "ok",
             Control::Error { .. } => "error",
             Control::ChannelGone { .. } => "channel_gone",
@@ -268,6 +286,7 @@ impl Control {
                 | Control::ImportSession { .. }
                 | Control::ExportChannel { .. }
                 | Control::Status
+                | Control::Vacuum { .. }
                 | Control::Shutdown { .. }
         )
     }
@@ -315,6 +334,7 @@ mod tests {
                 dest: None,
             },
             Control::Status,
+            Control::Vacuum { dry_run: false },
             Control::Shutdown { force: true },
             Control::Welcome {
                 protocol: PROTOCOL_MAX,
@@ -354,9 +374,14 @@ mod tests {
                 },
             },
             Control::Detached { channel },
+            Control::Exported {
+                channel,
+                path: PathBuf::from("/tmp/c.json"),
+            },
             Control::StatusReply {
                 info: ServerInfo::default(),
             },
+            Control::Vacuumed { channels: 2 },
             Control::Ok,
             Control::Error {
                 message: "boom".into(),
@@ -397,6 +422,7 @@ mod tests {
                     | Control::ImportSession { .. }
                     | Control::ExportChannel { .. }
                     | Control::Status
+                    | Control::Vacuum { .. }
                     | Control::Shutdown { .. }
             );
             assert_eq!(control.is_request(), expect_request, "{control:?}");

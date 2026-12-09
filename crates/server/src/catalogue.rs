@@ -150,6 +150,70 @@ impl Catalogue {
     pub async fn store(&self) -> tokio::sync::MutexGuard<'_, Store> {
         self.store.lock().await
     }
+
+    /// Restores a channel from a checked-in `ChannelFile`.
+    ///
+    /// The user-facing import: a channel whose id is already taken lands under a fresh
+    /// one rather than being refused. `migrate` wants the opposite
+    /// (`import_channel_if_absent`), which is why the store offers both.
+    pub async fn import(&self, file: &shuvarie_db::ChannelFile) -> Result<uuid::Uuid, String> {
+        let mut store = self.store.lock().await;
+        store
+            .import_channel(file)
+            .await
+            .map_err(|e| format!("import: {e}"))
+    }
+
+    /// Writes a channel to `dest` (or a default name in `dest`'s directory).
+    ///
+    /// The blob hydration happens here because the bytes live in the store: a client
+    /// cannot assemble the file without the attachment contents.
+    pub async fn export(
+        &self,
+        channel: Option<uuid::Uuid>,
+        dest: Option<&Path>,
+    ) -> Result<(uuid::Uuid, PathBuf), String> {
+        let mut store = self.store.lock().await;
+        let stored = match channel {
+            Some(id) => store
+                .load_channel(id)
+                .await
+                .map_err(|e| format!("channel {id}: {e}"))?,
+            None => store
+                .most_recent_channel()
+                .await
+                .map_err(|e| format!("most recent channel: {e}"))?
+                .ok_or_else(|| "no channels to export in this workspace".to_string())?,
+        };
+        let path = shuvarie_db::channel_file::resolve_export_path(dest, stored.id);
+        let mut file = shuvarie_db::ChannelFile::from_stored(&stored);
+        store
+            .hydrate_attachment_blobs(&mut file)
+            .await
+            .map_err(|e| format!("attachments: {e}"))?;
+        file.write_json(&path)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok((stored.id, path))
+    }
+
+    /// Deletes the channels of workspaces whose directory has gone.
+    pub async fn vacuum(&self) -> Result<usize, String> {
+        let mut store = self.store.lock().await;
+        store.vacuum().await.map_err(|e| format!("vacuum: {e}"))
+    }
+
+    /// How many channels [`vacuum`](Self::vacuum) would remove.
+    ///
+    /// Counted through the same filter `vacuum` uses, so the number a `--dry-run` prints
+    /// is the number the real run deletes — a preview that disagrees with its action is
+    /// worse than no preview.
+    pub async fn vacuum_candidates(&self) -> Result<usize, String> {
+        let mut store = self.store.lock().await;
+        store
+            .vacuum_candidates()
+            .await
+            .map_err(|e| format!("vacuum: {e}"))
+    }
 }
 
 /// Each listed channel's workspace path, from the channel rows themselves.

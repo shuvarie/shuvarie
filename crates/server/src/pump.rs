@@ -28,6 +28,17 @@ use tokio::time::Instant;
 
 use crate::registry::Sink;
 
+/// The channels the daemon is hosting, as the pump's batch filter sees them.
+///
+/// `in_use` used to be a database column fed by a heartbeat. It is the registry's
+/// answer now, and the pump is where it is applied: every `SessionsLoaded` the TUI
+/// renders passes through here, so a channel's "in use" chip is right without the
+/// client knowing what a host is.
+///
+/// `None` when the pump was built without a registry (tests, and a host that is not
+/// served by this daemon's catalogue): the summaries keep the store's `false`.
+pub type Hosted = Option<crate::registry::Registry>;
+
 /// How long a batch stays open.
 pub const TICK: Duration = Duration::from_millis(16);
 /// A batch is flushed early once its payload reaches this size, so a burst is not
@@ -42,6 +53,7 @@ pub async fn run(
     mut events: Receiver<Event>,
     sinks: Arc<Mutex<HashMap<u64, Sink>>>,
     streaming: watch::Sender<bool>,
+    hosted: Hosted,
 ) {
     let mut batch: Vec<Event> = Vec::new();
     let mut bytes = 0usize;
@@ -59,7 +71,7 @@ pub async fn run(
             None => Some(events.recv().await),
         };
 
-        let event = match received {
+        let mut event = match received {
             // The tick fired: flush what has accumulated and wait for more.
             None => {
                 flush(&sinks, &mut batch, &mut bytes).await;
@@ -74,6 +86,7 @@ pub async fn run(
             Some(Some(event)) => event,
         };
 
+        stamp_hosted(&mut event, hosted.as_ref()).await;
         publish_streaming(&event, &streaming);
         if !is_additive(&event) {
             // A boundary: whatever came before must land first, and this event is its
@@ -239,6 +252,24 @@ fn publish_streaming(event: &Event, streaming: &watch::Sender<bool>) {
     }
 }
 
+/// Marks each channel in a `SessionsLoaded` as hosted or not, from the registry.
+///
+/// The one event that carries a channel list, so the one place the daemon's ownership
+/// meets the store's facts. Doing it here rather than in the core is what lets
+/// `crates/db` forget that clients exist at all.
+async fn stamp_hosted(event: &mut Event, hosted: Option<&crate::registry::Registry>) {
+    let Event::SessionsLoaded { sessions } = event else {
+        return;
+    };
+    let Some(registry) = hosted else {
+        return;
+    };
+    let ids: std::collections::HashSet<_> = registry.hosted_ids().await.into_iter().collect();
+    for session in sessions.iter_mut() {
+        session.in_use = ids.contains(&session.id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,7 +401,7 @@ mod tests {
         let (sinks, receiver) = sink();
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(16);
         let (streaming, _rx) = tokio::sync::watch::channel(false);
-        let pump = tokio::spawn(run(rx, sinks, streaming));
+        let pump = tokio::spawn(run(rx, sinks, streaming, None));
 
         tx.send(token("he")).await.unwrap();
         tx.send(token("llo")).await.unwrap();
@@ -392,7 +423,7 @@ mod tests {
         let (sinks, receiver) = sink();
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(16);
         let (streaming, _rx) = tokio::sync::watch::channel(false);
-        let pump = tokio::spawn(run(rx, sinks, streaming));
+        let pump = tokio::spawn(run(rx, sinks, streaming, None));
 
         tx.send(token("a")).await.unwrap();
         tx.send(Event::Pong).await.unwrap();

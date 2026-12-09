@@ -61,6 +61,10 @@ pub struct Host {
     next_view: AtomicU64,
     /// Whether a turn is streaming right now, for `Attach`'s snapshot.
     streaming: watch::Receiver<bool>,
+    /// When a person last did something to this channel (attached, detached, sent a
+    /// command). The input to quiescence, which asks "has anyone needed this agent
+    /// lately?" rather than "how long since the last token?".
+    last_active: std::sync::Mutex<std::time::Instant>,
     pump: JoinHandle<()>,
     core: JoinHandle<()>,
 }
@@ -70,6 +74,7 @@ impl Host {
     pub async fn attach(&self, sink: Sink) -> u64 {
         let id = self.next_view.fetch_add(1, Ordering::Relaxed);
         self.sinks.lock().await.insert(id, sink);
+        self.touch();
         id
     }
 
@@ -78,7 +83,10 @@ impl Host {
     pub async fn detach(&self, id: u64) -> usize {
         let mut sinks = self.sinks.lock().await;
         sinks.remove(&id);
-        sinks.len()
+        let remaining = sinks.len();
+        drop(sinks);
+        self.touch();
+        remaining
     }
 
     /// Whether a controlling view is attached.
@@ -108,10 +116,26 @@ impl Host {
         if !role.is_control() {
             return Err("this view is only watching; attach with control to type".to_string());
         }
+        self.touch();
         self.commands
             .send(command)
             .await
             .map_err(|_| "the channel's agent is no longer running".to_string())
+    }
+
+    /// Records that someone needed this channel.
+    fn touch(&self) {
+        if let Ok(mut last) = self.last_active.lock() {
+            *last = std::time::Instant::now();
+        }
+    }
+
+    /// How long since anyone attached, detached, or sent a command.
+    pub fn idle_for(&self) -> std::time::Duration {
+        self.last_active
+            .lock()
+            .map(|last| last.elapsed())
+            .unwrap_or_default()
     }
 
     /// Stops the host: cancels any in-flight turn, lets the core reach a persist
@@ -140,6 +164,9 @@ pub struct HostSpawner {
     config_path: Option<PathBuf>,
     /// `--transient`: every channel runs on its own in-memory database.
     transient: bool,
+    /// The daemon's registry, so a host's pump can report which channels are in use.
+    /// `None` in a test that builds a spawner without one.
+    registry: Option<Registry>,
     /// The data dir the daemon resolved at startup. Passing it down rather than
     /// re-resolving per channel is what makes a daemon's own `SHUVARIE_DATA_DIR` (or a
     /// test's temp dir) authoritative for every host it starts.
@@ -152,7 +179,15 @@ impl HostSpawner {
             config_path,
             transient,
             data_dir,
+            registry: None,
         }
+    }
+
+    /// Gives the spawner the daemon's registry, so each host's pump can report which
+    /// channels are in use.
+    pub fn with_registry(mut self, registry: Registry) -> Self {
+        self.registry = Some(registry);
+        self
     }
 
     /// Starts a core task for `root` and the pump that fans it out.
@@ -213,7 +248,12 @@ impl HostSpawner {
 
         let sinks: Arc<Mutex<HashMap<u64, Sink>>> = Arc::new(Mutex::new(HashMap::new()));
         let (streaming, streaming_rx) = watch::channel(false);
-        let pump = tokio::spawn(pump::run(events, sinks.clone(), streaming));
+        let pump = tokio::spawn(pump::run(
+            events,
+            sinks.clone(),
+            streaming,
+            self.registry.clone(),
+        ));
         Ok(Host {
             channel: channel_id,
             root,
@@ -221,6 +261,7 @@ impl HostSpawner {
             sinks,
             next_view: AtomicU64::new(0),
             streaming: streaming_rx,
+            last_active: std::sync::Mutex::new(std::time::Instant::now()),
             pump,
             core,
         })
@@ -324,5 +365,38 @@ impl Registry {
     pub async fn with_host<R>(&self, channel: uuid::Uuid, f: impl FnOnce(&Host) -> R) -> Option<R> {
         let hosts = self.hosts.lock().await;
         hosts.get(&channel).map(f)
+    }
+
+    /// Drops every host that has been unattended and idle for `idle` — the
+    /// `channels { idle-minutes }` knob.
+    ///
+    /// Quiescing is invisible apart from the next turn paying startup again: the
+    /// channel row and every message stay, so nothing is lost. It is what keeps the
+    /// daemon cheap when its channels are quiesced, which is why the *daemon* has no
+    /// idle timeout of its own.
+    ///
+    /// A host with a view attached is never quiesced, and neither is one mid-turn: the
+    /// two cases where dropping the agent would interrupt something a person can see.
+    /// Returns how many were quiesced.
+    pub async fn quiesce(&self, idle: std::time::Duration) -> usize {
+        let mut candidates = Vec::new();
+        {
+            let hosts = self.hosts.lock().await;
+            for (channel, host) in hosts.iter() {
+                if host.view_count().await == 0 && !host.streaming() && host.idle_for() >= idle {
+                    candidates.push(*channel);
+                }
+            }
+        }
+        let mut quiesced = 0;
+        for channel in candidates {
+            // Removed first, so a client attaching during the shutdown finds no host and
+            // starts a fresh one instead of racing a closing one.
+            if let Some(host) = self.remove(channel).await {
+                host.shutdown().await;
+                quiesced += 1;
+            }
+        }
+        quiesced
     }
 }

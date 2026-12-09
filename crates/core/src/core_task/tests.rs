@@ -3093,7 +3093,6 @@ async fn resume_ctx(store: Store, session: Session) -> (CoreCtx, Receiver<Event>
         context_announced: false,
         skills: crate::skills::Skills::default(),
         session: Some(Arc::new(tokio::sync::Mutex::new(session))),
-        locked_session: None,
         manager_turns,
         worker_turns,
         max_output_chars,

@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use shuvarie_config::DbConfig;
 use shuvarie_db::Store;
@@ -28,6 +28,9 @@ use tokio::sync::broadcast;
 use crate::catalogue::Catalogue;
 use crate::connection::{self, Ctx};
 use crate::registry::{HostSpawner, Registry};
+
+/// How often the quiescence sweep runs.
+const QUIESCE_TICK: Duration = Duration::from_secs(30);
 
 /// What `server status` reports, whether or not a server answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,7 +232,8 @@ pub async fn run_foreground(options: RunOptions) -> Result<(), String> {
             options.config_path,
             options.transient,
             Some(data_dir.clone()),
-        ),
+        )
+        .with_registry(registry.clone()),
         started: Instant::now(),
         data_dir: data_dir.clone(),
         socket: socket.clone(),
@@ -237,6 +241,15 @@ pub async fn run_foreground(options: RunOptions) -> Result<(), String> {
     });
     let mut shutdown = ctx.shutdown.subscribe();
     eprintln!("shuvarie server: listening on {}", socket.display());
+
+    // `channels { idle-minutes }`: drop an unattended, idle channel's agent. The tick
+    // is shorter than any sane idle window, so the knob is honoured within a tick.
+    let idle = shuvarie_core::Config::load()
+        .ok()
+        .and_then(|config| config.channels.idle());
+    let mut quiesce_tick = tokio::time::interval(QUIESCE_TICK);
+    quiesce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    quiesce_tick.reset();
 
     loop {
         tokio::select! {
@@ -271,6 +284,13 @@ pub async fn run_foreground(options: RunOptions) -> Result<(), String> {
             _ = shutdown.recv() => {
                 eprintln!("shuvarie server: shutting down");
                 break;
+            }
+            _ = quiesce_tick.tick(), if idle.is_some() => {
+                let Some(window) = idle else { continue };
+                let quiesced = registry.quiesce(window).await;
+                if quiesced > 0 {
+                    eprintln!("shuvarie server: quiesced {quiesced} idle channel(s)");
+                }
             }
         }
     }
@@ -371,6 +391,16 @@ impl Client {
         self.request(Control::Shutdown { force }).await?;
         match self.read().await? {
             Control::Ok => Ok(()),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
+    /// `Vacuum` → how many channels were (or would be) removed.
+    pub async fn vacuum(&mut self, dry_run: bool) -> Result<usize, String> {
+        self.request(Control::Vacuum { dry_run }).await?;
+        match self.read().await? {
+            Control::Vacuumed { channels } => Ok(channels),
             Control::Error { message } => Err(message),
             other => Err(format!("unexpected reply: {}", other.kind())),
         }

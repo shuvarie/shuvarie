@@ -39,6 +39,8 @@ pub enum ServerSubcommand {
     /// Run the daemon in the foreground, logging to the terminal
     #[command(hide = true)]
     Run(RunArgs),
+    /// Delete the channels of workspaces whose directory has gone
+    Vacuum(VacuumArgs),
 }
 
 #[derive(clap::Args)]
@@ -62,6 +64,13 @@ pub struct StopArgs {
 pub struct RunArgs {
     #[arg(long)]
     pub transient: bool,
+}
+
+#[derive(clap::Args)]
+pub struct VacuumArgs {
+    /// Report what would be deleted without deleting anything
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// A `String` error from the daemon client, in `color_eyre`'s report type.
@@ -99,6 +108,18 @@ pub async fn run(args: ServerArgs, config_path: Option<&PathBuf>) -> color_eyre:
             })
             .await
             .map_err(|message| color_eyre::eyre::eyre!(message))
+        }
+        ServerSubcommand::Vacuum(vacuum) => {
+            // A destructive command goes through the daemon, because the daemon is the
+            // one process allowed to open the store.
+            let mut client = ensure_running().await?;
+            let channels = client.vacuum(vacuum.dry_run).await.map_err(eyre)?;
+            if vacuum.dry_run {
+                println!("{channels} channel(s) would be deleted");
+            } else {
+                println!("{channels} channel(s) deleted");
+            }
+            Ok(())
         }
     }
 }

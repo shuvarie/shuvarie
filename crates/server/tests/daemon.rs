@@ -482,6 +482,112 @@ async fn two_daemons_on_separate_dirs_coexist() {
     two.stop().await;
 }
 
+/// A channel round-trips through the daemon: export writes a file the client names,
+/// import restores it. Neither side opens the store, which is the point of Phase 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_and_import_go_through_the_daemon() {
+    let root = workspace();
+    let daemon = Daemon::start().await;
+    let mut client = daemon.client().await;
+
+    client
+        .request(Control::CreateChannel {
+            workspace: root.path().to_path_buf(),
+            config: None,
+            grants: shuvarie_config::TrustGrants::all(),
+            transient: false,
+            parent: None,
+        })
+        .await
+        .unwrap();
+    let channel = match client.read().await.unwrap() {
+        Control::Created { channel } => channel,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+
+    let dest = root.path().join("exported.json");
+    client
+        .request(Control::ExportChannel {
+            channel: Some(channel.id),
+            dest: Some(dest.clone()),
+        })
+        .await
+        .unwrap();
+    match client.read().await.unwrap() {
+        Control::Exported { channel: id, path } => {
+            assert_eq!(id, channel.id);
+            assert_eq!(path, dest);
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+    let json = std::fs::read_to_string(&dest).expect("the daemon wrote the file");
+    assert!(
+        json.contains(&channel.id.to_string()),
+        "the file names its channel"
+    );
+
+    // Importing it again succeeds: the store is reachable only through the daemon, and
+    // its `import_channel` mints a fresh id when the original is taken.
+    client
+        .request(Control::ImportSession { path: dest })
+        .await
+        .unwrap();
+    match client.read().await.unwrap() {
+        Control::Created { channel: imported } => assert_ne!(imported.id, channel.id),
+        other => panic!("unexpected reply to import: {other:?}"),
+    }
+
+    daemon.stop().await;
+}
+
+/// `vacuum --dry-run` counts exactly what `vacuum` then deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vacuum_counts_then_deletes_the_same_channels() {
+    let data = tempfile::tempdir().unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start().await;
+    let mut client = daemon.client().await;
+
+    // A channel in a directory that then goes away, and one that stays.
+    let doomed = tempfile::tempdir().unwrap();
+    for root in [doomed.path().to_path_buf(), kept.path().to_path_buf()] {
+        client
+            .request(Control::CreateChannel {
+                workspace: root,
+                config: None,
+                grants: shuvarie_config::TrustGrants::all(),
+                transient: false,
+                parent: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.read().await.unwrap(),
+            Control::Created { .. }
+        ));
+    }
+    let doomed_path = doomed.path().to_path_buf();
+    drop(doomed);
+    assert!(!doomed_path.exists());
+
+    assert_eq!(
+        client.vacuum(true).await.unwrap(),
+        1,
+        "the preview counts it"
+    );
+    assert_eq!(
+        client.vacuum(false).await.unwrap(),
+        1,
+        "and the run deletes it"
+    );
+    // Nothing left to remove, and the surviving channel is untouched.
+    assert_eq!(client.vacuum(true).await.unwrap(), 0);
+    let (_, channels) = client.catalogue(None, true).await.unwrap();
+    assert_eq!(channels.len(), 1);
+
+    daemon.stop().await;
+}
+
 /// `Arc` the daemon's context so the type is exercised the way the accept loop uses it.
 #[allow(dead_code)]
 fn assert_ctx_is_shareable(ctx: std::sync::Arc<shuvarie_server::Ctx>) {

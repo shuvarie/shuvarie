@@ -1039,6 +1039,52 @@ leaves no process behind.
 **Checkpoint**: exactly one process opens `data.db`. `crates/db` has no notion of a client id, a
 heartbeat, or a sidecar file.
 
+#### Landed
+
+The checkpoint holds. `crates/db` no longer has any concept of a client, a heartbeat, or an
+ownership table, and the only processes that open `data.db` are the daemon and `migrate` (which
+refuses while the daemon is up, checking both the control plane and the lock so a daemon that is
+still starting is caught too).
+
+What went:
+
+- **`channel_locks`, `LockAcquire`, `acquire/touch/release_channel_lock`, `locked_by_other`,
+  `lock_row`, `takeover_channel_lock`, `locked_channel_ids`, `CHANNEL_LOCK_TTL_MS`,
+  `CHANNEL_LOCK_HEARTBEAT_MS`, `Store::with_client_id`** — all of it, from `crates/db`, plus the
+  core's heartbeat interval and its four acquire sites. The registry already refuses a second host
+  for a channel, so within one daemon the lock was checking a fact that could not be false. The
+  `lock_probe` binary and the multiprocess coordination test went with it: they existed to test the
+  thing that no longer exists.
+- **`in_use` from the database.** The field survives on `ChannelSummary` (the picker's chip is still
+  meaningful) but the store always reports `false`; the daemon stamps it in the pump, where every
+  `SessionsLoaded` the TUI renders passes through and the registry is already in hand. That is what
+  lets `crates/db` forget that clients exist while the chip stays correct.
+- **`import` and `export` opening the store.** Both are `Control` requests now, handled by the
+  catalogue: the daemon reads the file and writes the store, and a channel named by handle is
+  resolved against the catalogue (which reaches every workspace) rather than against a local store.
+
+What arrived:
+
+- **`channels { idle-minutes <n> }`** and quiescence. The sweep drops an unattended, idle host's
+  agent; the channel row and its messages stay, so the next turn pays startup and nothing is lost.
+  A host with a view attached or a turn streaming is never quiesced — the two cases where dropping
+  the agent would interrupt something a person can see. Absent means never, which is right for a
+  desktop; the daemon has no idle timeout of its own, because quiesced channels make it cheap.
+- **`shuvarie server vacuum [--dry-run]`**, through the daemon. `vacuum_candidates` and `vacuum`
+  express the same filter, so a preview always agrees with its action.
+
+Tests: two new daemon integration tests (`export`/`import` round trip through the control plane;
+`vacuum --dry-run` counting exactly what `vacuum` then deletes), a `channels { idle-minutes }`
+config test, and the removal of the lock tests. Live check: `migrate` refusing under a daemon,
+`export` writing through it, `vacuum --dry-run` reporting from the daemon's own store.
+
+**Still open in this phase: ask routing.** `Event::PermissionRequested` already crosses the wire, but
+the daemon does not yet offer an ask to every controlling view with first-answer-wins, nor answer
+from `channels.approval` when a channel has no controller. `Control::CreateChannel` accepts the
+policy and the catalogue reports it; nothing consults it. That is the one item from Phase 3's list
+that needs the client's permission UI to change shape, so it is better as its own step than bolted
+onto the process split.
+
 ### Phase 4 — channels as a place, not a tab
 
 1. Picker and welcome screen read the durable catalogue: recent projects, channels across

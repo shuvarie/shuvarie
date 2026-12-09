@@ -40,6 +40,11 @@ pub struct MigrateArgs {
 /// Runs `migrate`. `config_path` is the top-level `--config` file, which decides
 /// where the global store lives (`db { path }`).
 pub async fn run(args: MigrateArgs, config_path: Option<&PathBuf>) -> color_eyre::Result<()> {
+    // `migrate` is the one command that opens the store itself, so it is the one
+    // command that has to refuse while a daemon holds the file. Two processes writing
+    // one database is the arrangement this whole split exists to end.
+    refuse_if_running().await?;
+
     let config = match config_path {
         Some(path) => Config::load_explicit(path)?,
         None => Config::load()?,
@@ -120,6 +125,32 @@ pub async fn run(args: MigrateArgs, config_path: Option<&PathBuf>) -> color_eyre
         println!("Re-running `migrate` is harmless: present channels are skipped.");
     }
     Ok(())
+}
+
+/// Refuses to migrate under a live daemon.
+///
+/// Checks the lock as well as the control plane: a daemon that is starting has bound
+/// nothing yet, and migrating underneath it would corrupt the file it is about to open.
+async fn refuse_if_running() -> color_eyre::Result<()> {
+    let running = shuvarie_server::Client::connect().await.is_ok();
+    if !running {
+        let lock = shuvarie_ipc::paths::lock_path()
+            .ok()
+            .and_then(|path| shuvarie_ipc::ServerLock::holder(&path).ok().flatten());
+        if let Some(holder) = lock {
+            return Err(color_eyre::eyre::eyre!(
+                "a server (pid {}) has the store open; run `shuvarie server stop` before \
+                 migrating",
+                holder.pid
+            ));
+        }
+        return Ok(());
+    }
+    Err(color_eyre::eyre::eyre!(
+        "a server has the store open; run `shuvarie server stop` before migrating. \
+         `shuvarie migrate` wants exclusive access to `data.db`, which is exactly what \
+         the daemon also wants."
+    ))
 }
 
 #[derive(Default)]

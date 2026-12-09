@@ -218,16 +218,53 @@ where
             true
         }
 
-        // Import and export stay on the CLI until the client half lands; refusing them
-        // explicitly beats a silent no-op.
-        Control::ImportSession { .. } | Control::ExportChannel { .. } => {
-            let _ = reply(
-                stream,
-                Control::Error {
-                    message: "import and export run on the command line for now".to_string(),
-                },
-            )
-            .await;
+        Control::Vacuum { dry_run } => {
+            // Removing a workspace's channels is destructive, so `dry_run` is the mode a
+            // cautious user reaches for first: it counts exactly what the real run would
+            // delete.
+            let channels = if dry_run {
+                match ctx.catalogue.vacuum_candidates().await {
+                    Ok(count) => count,
+                    Err(message) => {
+                        let _ = reply(stream, Control::Error { message }).await;
+                        return false;
+                    }
+                }
+            } else {
+                match ctx.catalogue.vacuum().await {
+                    Ok(count) => count,
+                    Err(message) => {
+                        let _ = reply(stream, Control::Error { message }).await;
+                        return false;
+                    }
+                }
+            };
+            let _ = reply(stream, Control::Vacuumed { channels }).await;
+            false
+        }
+
+        Control::ImportSession { path } => {
+            // The file is read here, on the daemon, because the daemon is the only
+            // process that opens the store. The client names the path; both run on one
+            // machine, so the path means the same thing on both sides.
+            match import(stream, ctx, &path).await {
+                Ok(()) => {}
+                Err(message) => {
+                    let _ = reply(stream, Control::Error { message }).await;
+                }
+            }
+            false
+        }
+
+        Control::ExportChannel { channel, dest } => {
+            match ctx.catalogue.export(channel, dest.as_deref()).await {
+                Ok((channel, path)) => {
+                    let _ = reply(stream, Control::Exported { channel, path }).await;
+                }
+                Err(message) => {
+                    let _ = reply(stream, Control::Error { message }).await;
+                }
+            }
             false
         }
 
@@ -236,8 +273,10 @@ where
         Control::Welcome { .. }
         | Control::CatalogueReply { .. }
         | Control::Created { .. }
+        | Control::Exported { .. }
         | Control::Detached { .. }
         | Control::StatusReply { .. }
+        | Control::Vacuumed { .. }
         | Control::Ok
         | Control::Error { .. }
         | Control::ChannelGone { .. }
@@ -294,6 +333,35 @@ where
         }
         Err(message) => {
             let _ = reply(stream, Control::Error { message }).await;
+        }
+    }
+    Ok(())
+}
+
+/// Imports a `ChannelFile` from disk and reports the channel it became.
+async fn import<S>(stream: &mut S, ctx: &Arc<Ctx>, path: &PathBuf) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let json =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let file = shuvarie_db::ChannelFile::from_json(&json)
+        .map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let id = ctx.catalogue.import(&file).await?;
+    match ctx.catalogue.channel(id).await? {
+        Some(channel) => {
+            let _ = reply(stream, Control::Created { channel }).await;
+        }
+        // The import succeeded but the channel is not listable (its workspace row is
+        // unclaimed); naming it is still better than a bare `Ok`.
+        None => {
+            let _ = reply(
+                stream,
+                Control::Notice {
+                    message: format!("imported channel {id}"),
+                },
+            )
+            .await;
         }
     }
     Ok(())

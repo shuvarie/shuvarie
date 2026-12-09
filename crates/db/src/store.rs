@@ -1,7 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use crate::{
@@ -20,12 +19,11 @@ static MIGRATIONS: toasty::migration::MigrationSet = toasty::embed_migrations!()
 
 pub use shuvarie_config::WORKSPACE_DIR_NAME;
 
-pub const CHANNEL_LOCK_TTL_MS: i64 = 30_000;
+/// The client id [`ChannelView`] rows are keyed by: the install, not the process.
+const LOCAL_CLIENT: &str = "local";
 
 /// The global store's DB file name inside the data dir.
 pub const GLOBAL_DB_FILE: &str = "data.db";
-
-pub const CHANNEL_LOCK_HEARTBEAT_MS: u64 = 10_000;
 
 /// Marker within a [`DbError::Open`] message for the failure Turso reports
 /// when the multiprocess-WAL authority file (`-tshm`) claims WAL frames the
@@ -47,19 +45,17 @@ const WAL_SUFFIX: &str = "-wal";
 /// and never 0.
 pub const EMPTY_LEAF: u64 = 0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LockAcquire {
-    Acquired,
-    Ours,
-    Held,
-}
-
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChannelSummary {
     pub id: uuid::Uuid,
     pub title: String,
     pub message_count: u64,
     pub updated_at_epoch_ms: i64,
+    /// Whether a process is hosting this channel right now.
+    ///
+    /// Always `false` from the store: ownership is the daemon's in-memory registry,
+    /// not a table with a heartbeat, and a store handle has no way to know. The
+    /// daemon fills it in as the summary passes through its pump.
     pub in_use: bool,
 }
 
@@ -257,7 +253,6 @@ impl From<ToolCall> for StoredToolCall {
 #[derive(Clone)]
 pub struct Store {
     db: toasty::Db,
-    client_id: Option<Arc<str>>,
     /// The workspace this handle is scoped to: listings, creations and orphan
     /// checks all use it. `None` = unscoped (a plain file opened by a test or
     /// `--transient`), where every channel is visible.
@@ -375,10 +370,15 @@ impl Store {
         Ok(id)
     }
 
-    /// The client id view state is keyed by: the process's client id when it has
-    /// one, else `local` (one client per install until the daemon lands).
+    /// The client id view state is keyed by.
+    ///
+    /// `local` — the install — rather than a per-process id: `ChannelView` is per
+    /// *install*, so two terminals in one install share a strip, which is what a
+    /// person working in one place expects. A daemon that ever serves more than one
+    /// user would key on something else, and `Control::Attach` is where that id would
+    /// arrive.
     fn client_key(&self) -> &str {
-        self.client_id.as_deref().unwrap_or("local")
+        LOCAL_CLIENT
     }
 
     pub async fn open(path: &Path) -> Result<Self> {
@@ -455,17 +455,10 @@ impl Store {
             .map_err(|e| DbError::Migration(e.to_string()))?;
         let mut store = Self {
             db,
-            client_id: None,
             workspace: None,
         };
-        store.ensure_channel_locks().await?;
         store.backfill().await?;
         Ok(store)
-    }
-
-    pub fn with_client_id(mut self, client_id: impl Into<Arc<str>>) -> Self {
-        self.client_id = Some(client_id.into());
-        self
     }
 
     /// [`Self::open_scoped_in`] on the default store file — the entry point for
@@ -635,6 +628,32 @@ impl Store {
         Ok(removed)
     }
 
+    /// How many channels [`vacuum`](Self::vacuum) would delete.
+    ///
+    /// The same filter, expressed once: a preview that could disagree with its action
+    /// would be worse than no preview.
+    pub async fn vacuum_candidates(&mut self) -> Result<usize> {
+        let workspaces = Workspace::all()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        let mut count = 0;
+        for workspace in workspaces {
+            if workspace.id == UNCLAIMED_WORKSPACE
+                || workspace.path.is_empty()
+                || Path::new(&workspace.path).is_dir()
+            {
+                continue;
+            }
+            count += Channel::filter(Channel::fields().workspace_id().eq(workspace.id))
+                .exec(&mut self.db)
+                .await
+                .map_err(|e| DbError::Query(e.to_string()))?
+                .len();
+        }
+        Ok(count)
+    }
+
     /// Removes every row of a purged channel (its messages, tool calls,
     /// attachments and embeddings included) — the shared store must not
     /// accumulate garbage behind deleted channel rows.
@@ -644,7 +663,9 @@ impl Store {
             "DELETE FROM message_attachments WHERE channel_id = ?1",
             "DELETE FROM message_embeddings WHERE channel_id = ?1",
             "DELETE FROM messages WHERE channel_id = ?1",
-            "DELETE FROM channel_locks WHERE channel_id = ?1",
+            // The per-client view rows hang off the channel the same way the lock
+            // rows used to; nothing else would ever collect them.
+            "DELETE FROM channel_views WHERE channel_id = ?1",
             "DELETE FROM channels WHERE id = ?1",
         ] {
             toasty::sql::statement(sql)
@@ -658,7 +679,6 @@ impl Store {
     }
 
     pub async fn list_channels(&mut self) -> Result<Vec<ChannelSummary>> {
-        let locked = self.locked_channel_ids(now_ms()).await?;
         let workspace = self.workspace_channels().await?;
         let channels = Channel::filter(Channel::fields().kind().eq(ChannelKind::Root))
             .latest_by(Channel::fields().updated_at())
@@ -682,7 +702,7 @@ impl Store {
                 title: s.title,
                 message_count: count,
                 updated_at_epoch_ms: s.updated_at.as_millisecond(),
-                in_use: locked.contains(&s.id),
+                in_use: false,
             });
         }
         Ok(out)
@@ -1369,11 +1389,6 @@ impl Store {
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-        toasty::sql::statement("DELETE FROM channel_locks WHERE channel_id = ?1")
-            .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
-            .exec(&mut self.db)
-            .await
-            .map_err(|e| DbError::Query(e.to_string()))?;
         Ok(())
     }
 
@@ -1906,185 +1921,6 @@ impl Store {
             .map_err(|e| DbError::Query(e.to_string()))?;
         Ok(())
     }
-
-    pub async fn acquire_channel_lock(
-        &mut self,
-        channel_id: uuid::Uuid,
-        now_ms: i64,
-    ) -> Result<LockAcquire> {
-        let Some(client_id) = self.client_id.clone() else {
-            return Ok(LockAcquire::Acquired);
-        };
-        let cutoff = now_ms - CHANNEL_LOCK_TTL_MS;
-        if let Some((holder, beat)) = self.lock_row(channel_id).await? {
-            if holder == client_id.as_ref() {
-                self.touch_channel_lock(channel_id, now_ms).await?;
-                return Ok(LockAcquire::Ours);
-            }
-            if beat >= cutoff {
-                return Ok(LockAcquire::Held);
-            }
-            let taken = self
-                .takeover_channel_lock(channel_id, &client_id, now_ms, cutoff)
-                .await?;
-            return Ok(if taken > 0 {
-                LockAcquire::Acquired
-            } else {
-                LockAcquire::Held
-            });
-        }
-        match toasty::sql::statement(
-            "INSERT INTO channel_locks (channel_id, client_id, beat) VALUES (?1, ?2, ?3)",
-        )
-        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
-        .bind_typed(client_id.to_string(), db::Type::Text)
-        .bind(now_ms)
-        .exec(&mut self.db)
-        .await
-        {
-            Ok(_) => Ok(LockAcquire::Acquired),
-            Err(_) => {
-                let taken = self
-                    .takeover_channel_lock(channel_id, &client_id, now_ms, cutoff)
-                    .await?;
-                Ok(if taken > 0 {
-                    LockAcquire::Acquired
-                } else {
-                    LockAcquire::Held
-                })
-            }
-        }
-    }
-
-    pub async fn touch_channel_lock(
-        &mut self,
-        channel_id: uuid::Uuid,
-        now_ms: i64,
-    ) -> Result<bool> {
-        let Some(client_id) = self.client_id.clone() else {
-            return Ok(true);
-        };
-        let updated = toasty::sql::statement(
-            "UPDATE channel_locks SET beat = ?1 WHERE channel_id = ?2 AND client_id = ?3",
-        )
-        .bind(now_ms)
-        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
-        .bind_typed(client_id.to_string(), db::Type::Text)
-        .exec(&mut self.db)
-        .await
-        .map_err(|e| DbError::Query(e.to_string()))?;
-        Ok(updated > 0)
-    }
-
-    pub async fn release_channel_lock(&mut self, channel_id: uuid::Uuid) -> Result<()> {
-        let Some(client_id) = self.client_id.clone() else {
-            return Ok(());
-        };
-        toasty::sql::statement(
-            "DELETE FROM channel_locks WHERE channel_id = ?1 AND client_id = ?2",
-        )
-        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
-        .bind_typed(client_id.to_string(), db::Type::Text)
-        .exec(&mut self.db)
-        .await
-        .map_err(|e| DbError::Query(e.to_string()))?;
-        Ok(())
-    }
-
-    pub async fn locked_by_other(&mut self, channel_id: uuid::Uuid, now_ms: i64) -> Result<bool> {
-        let cutoff = now_ms - CHANNEL_LOCK_TTL_MS;
-        Ok(match self.lock_row(channel_id).await? {
-            Some((holder, beat)) => {
-                beat >= cutoff && Some(holder.as_str()) != self.client_id.as_deref()
-            }
-            None => false,
-        })
-    }
-
-    async fn ensure_channel_locks(&mut self) -> Result<()> {
-        toasty::sql::statement(
-            "CREATE TABLE IF NOT EXISTS channel_locks ( \
-                 channel_id BLOB PRIMARY KEY, \
-                 client_id TEXT NOT NULL, \
-                 beat INTEGER NOT NULL)",
-        )
-        .exec(&mut self.db)
-        .await
-        .map_err(|e| DbError::Query(e.to_string()))?;
-        Ok(())
-    }
-
-    async fn lock_row(&mut self, channel_id: uuid::Uuid) -> Result<Option<(String, i64)>> {
-        let rows =
-            toasty::sql::query("SELECT client_id, beat FROM channel_locks WHERE channel_id = ?1")
-                .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
-                .column_types([Type::String, Type::I64])
-                .exec(&mut self.db)
-                .await
-                .map_err(|e| DbError::Query(e.to_string()))?;
-        Ok(rows.into_iter().next().and_then(|row| match row {
-            toasty::stmt::Value::Record(fields) => Some((
-                match &fields[0] {
-                    toasty::stmt::Value::String(s) => s.clone(),
-                    _ => String::new(),
-                },
-                match &fields[1] {
-                    toasty::stmt::Value::I64(v) => *v,
-                    _ => 0,
-                },
-            )),
-            _ => None,
-        }))
-    }
-
-    async fn takeover_channel_lock(
-        &mut self,
-        channel_id: uuid::Uuid,
-        client_id: &str,
-        now_ms: i64,
-        cutoff: i64,
-    ) -> Result<u64> {
-        toasty::sql::statement(
-            "UPDATE channel_locks SET client_id = ?2, beat = ?3 \
-             WHERE channel_id = ?1 AND client_id != ?2 AND beat < ?4",
-        )
-        .bind_typed(channel_id.as_bytes().to_vec(), db::Type::Blob)
-        .bind_typed(client_id.to_string(), db::Type::Text)
-        .bind(now_ms)
-        .bind(cutoff)
-        .exec(&mut self.db)
-        .await
-        .map_err(|e| DbError::Query(e.to_string()))
-    }
-
-    async fn locked_channel_ids(&mut self, now_ms: i64) -> Result<HashSet<uuid::Uuid>> {
-        let cutoff = now_ms - CHANNEL_LOCK_TTL_MS;
-        let client_id = self.client_id.clone();
-        let query = match &client_id {
-            Some(client) => toasty::sql::query(
-                "SELECT channel_id FROM channel_locks WHERE beat >= ?1 AND client_id != ?2",
-            )
-            .bind(cutoff)
-            .bind_typed(client.to_string(), db::Type::Text),
-            None => toasty::sql::query("SELECT channel_id FROM channel_locks WHERE beat >= ?1")
-                .bind(cutoff),
-        };
-        let rows = query
-            .column_types([Type::Bytes])
-            .exec(&mut self.db)
-            .await
-            .map_err(|e| DbError::Query(e.to_string()))?;
-        let mut out = HashSet::new();
-        for row in rows {
-            if let toasty::stmt::Value::Record(fields) = row
-                && let toasty::stmt::Value::Bytes(b) = &fields[0]
-                && let Ok(id) = uuid::Uuid::from_slice(b)
-            {
-                out.insert(id);
-            }
-        }
-        Ok(out)
-    }
 }
 
 /// The readable handle for a channel, derived from its id: the same id always
@@ -2139,10 +1975,6 @@ pub fn channel_name(id: uuid::Uuid) -> String {
     let adjective = ADJECTIVES[a as usize % ADJECTIVES.len()];
     let noun = NOUNS[b as usize % NOUNS.len()];
     format!("{adjective}-{noun}")
-}
-
-fn now_ms() -> i64 {
-    jiff::Timestamp::now().as_millisecond()
 }
 
 /// Whether an open failure is the WAL-short-read corruption
