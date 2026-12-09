@@ -246,6 +246,36 @@ async fn every_channel_gets_a_name_derived_from_its_id() {
     );
 }
 
+/// Channels created in the same millisecond must not share a handle.
+///
+/// A UUIDv7 begins with a 48-bit timestamp, so an index off the *first* bytes gave
+/// every channel in a given minute the same adjective: two channels created in a row
+/// were both `quiet-lattice`. The name has to mix the whole id to be worth showing.
+#[tokio::test]
+async fn channels_created_together_get_different_names() {
+    let data = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut store = Store::open_scoped_in(data.path(), workspace.path(), &DbConfig::default())
+        .await
+        .unwrap();
+
+    let mut names = std::collections::HashSet::new();
+    for n in 0..8 {
+        let id = store
+            .create_channel(&format!("channel {n}"), None, None, None)
+            .await
+            .unwrap();
+        names.insert(shuvarie_db::channel_name(id));
+    }
+    // Not a uniqueness guarantee (576 combinations), but eight collisions in a row
+    // would mean the mix is broken again.
+    assert!(
+        names.len() >= 6,
+        "eight channels produced only {} distinct handles: {names:?}",
+        names.len()
+    );
+}
+
 /// A store handle scoped to a root that no longer exists still opens: its
 /// channels land in the unclaimed workspace instead of failing the launch.
 #[tokio::test]

@@ -33,7 +33,7 @@ async fn main() -> color_eyre::Result<()> {
             return cli::import_channel(&file, args.config.as_ref()).await;
         }
         Some(cli::CliSubcommand::Export { dest }) => {
-            return cli::export_channel(&dest, args.session, args.config.as_ref()).await;
+            return cli::export_channel(&dest, args.channel.clone(), args.config.as_ref()).await;
         }
         Some(cli::CliSubcommand::Update) => return update::run().await,
         Some(cli::CliSubcommand::Mcp(mcp)) => {
@@ -58,7 +58,7 @@ async fn main() -> color_eyre::Result<()> {
     // usage error rather than a silent no-op.
     if let Some(run) = &run_args
         && run.transient
-        && (args.session.is_some() || args.current)
+        && (args.channel.is_some() || args.current)
     {
         return Err(color_eyre::eyre::eyre!(
             "--transient uses an in-memory DB, which has no session to resume; \
@@ -101,17 +101,20 @@ async fn main() -> color_eyre::Result<()> {
     let transient = run_args.as_ref().is_some_and(|run| run.transient);
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let spawner = CoreSpawner::new(args.config.clone(), grants.clone(), transient);
-    let startup = if let Some(id) = args.session {
-        shuvarie_core::StartupChannel::Channel(id)
-    } else if args.current {
-        shuvarie_core::StartupChannel::MostRecent
-    } else {
-        shuvarie_core::StartupChannel::None
-    };
-    let core = spawner
-        .spawn(&workspace_root, startup)
-        .await
-        .map_err(|e| color_eyre::eyre::eyre!(e))?;
+    // `--channel` takes an id or a readable handle, so the resolution happens in the
+    // spawner: it is the only place that can ask the daemon's catalogue.
+    let core = match args.channel.as_deref() {
+        Some(named) => spawner.spawn_named(&workspace_root, named).await,
+        None => {
+            let startup = if args.current {
+                shuvarie_core::StartupChannel::MostRecent
+            } else {
+                shuvarie_core::StartupChannel::None
+            };
+            spawner.spawn(&workspace_root, startup).await
+        }
+    }
+    .map_err(|e| color_eyre::eyre::eyre!(e))?;
 
     if let Some(run) = run_args {
         return run::run_cli(run, core).await;

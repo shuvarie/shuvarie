@@ -18,8 +18,7 @@ use crate::tui::event::Event;
 
 use self::app::{App, AppEffect, AppMessage};
 use self::tabs::ChannelId;
-use crate::spawn::CoreHandle;
-use crate::spawn::CoreSpawner;
+use crate::spawn::{CoreHandle, CoreSpawner, View};
 use shuvarie_core::StartupChannel;
 use tokio::sync::mpsc::Receiver;
 
@@ -101,50 +100,56 @@ pub enum TuiResponse {
     SessionSaved { session_id: uuid::Uuid },
 }
 
-/// Every core the TUI drives: one per tab, plus the spawner that makes more.
+/// Every view the TUI holds: one attachment per tab, plus the spawner that makes
+/// more.
 ///
-/// The cores are held apart from the [`App`] because they are not model state:
-/// each one is a running task with a command channel and an event stream, and
-/// the loop multiplexes those streams. The App holds a sender per tab (to address
-/// one agent) and the ids that name them.
-struct Cores {
+/// The views are held apart from the [`App`] because they are not model state: each
+/// one is an attachment to a daemon-hosted channel with a command channel and an
+/// event stream, and the loop multiplexes those streams. The App holds a sender per
+/// tab (to address one agent) and the ids that name them.
+///
+/// The rename from `Cores` is the semantic change of the split, not a tidy-up:
+/// closing a tab now *detaches* a view and leaves the channel hosted, so a turn in
+/// flight keeps running. Stopping the agent is `/kill-server`, or nothing at all.
+struct Views {
     spawner: CoreSpawner,
-    /// Events from every tab's core, each tagged with the tab it came from.
-    /// `SelectAll` retires a stream by itself once its core stops, so a closed
+    /// Events from every attached channel, each tagged with the tab it came from.
+    /// `SelectAll` retires a stream by itself once its view is dropped, so a closed
     /// tab leaves nothing behind here.
     events: SelectAll<BoxStream<'static, (ChannelId, shuvarie_core::Event)>>,
     /// Workspace watch wakeups, tagged the same way: a tab's sidebar refreshes
     /// its own branch label when its `.git/HEAD` moves. Unlike the event
     /// streams, these have no natural end, so closing a tab retires its stream
-    /// through that tab's stop signal (see [`Cores::close`]).
+    /// through that tab's stop signal (see [`Views::detach`]).
     branches: SelectAll<BoxStream<'static, ChannelId>>,
-    /// What stops each tab's core: its command sender and its task. The event
-    /// receiver went into `events`, and the branch watch into `branches`.
-    live: HashMap<ChannelId, LiveCore>,
+    /// What releases each tab's attachment: its command sender and the view
+    /// itself. The event receiver went into `events`, and the branch watch into
+    /// `branches`.
+    live: HashMap<ChannelId, LiveView>,
 }
 
-struct LiveCore {
+struct LiveView {
     cmd_tx: tokio::sync::mpsc::Sender<shuvarie_core::Command>,
-    join: tokio::task::JoinHandle<()>,
+    view: View,
     /// Ends this tab's branch-watch stream. A dropped sender resolves the
     /// receiver with an error, which the stream reads as "stop" — so dropping
     /// this releases the filesystem watch behind it.
     stop_watch: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-impl Cores {
+impl Views {
     fn new(spawner: CoreSpawner, tab: ChannelId, core: CoreHandle) -> Self {
-        let mut cores = Self {
+        let mut views = Self {
             spawner,
             events: SelectAll::new(),
             branches: SelectAll::new(),
             live: HashMap::new(),
         };
-        cores.add(tab, core);
-        cores
+        views.add(tab, core);
+        views
     }
 
-    /// Takes over a freshly spawned core for `tab`.
+    /// Takes over a freshly attached channel for `tab`.
     fn add(&mut self, tab: ChannelId, core: CoreHandle) {
         let parts = core.into_parts();
         let (stop_watch, stopped) = tokio::sync::oneshot::channel();
@@ -156,54 +161,52 @@ impl Cores {
         ));
         self.live.insert(
             tab,
-            LiveCore {
+            LiveView {
                 cmd_tx: parts.cmd_tx,
-                join: parts.join,
+                view: parts.view,
                 stop_watch: Some(stop_watch),
             },
         );
     }
 
-    /// Stops one tab's core and waits for it, which is where its session lock is
-    /// released and its LSP and MCP managers stop.
+    /// Detaches one tab's view and waits for it.
     ///
-    /// The App has already dropped its own sender for the tab by the time this
-    /// runs; the sender dropped here is the last one.
-    async fn close(&mut self, tab: ChannelId) -> Result<(), String> {
+    /// The App has already dropped its own sender for the tab by the time this runs;
+    /// the sender dropped here is the last one. The channel keeps hosting: a turn in
+    /// flight keeps running and a later attach finds it where it got to.
+    async fn detach(&mut self, tab: ChannelId) {
         let Some(live) = self.live.remove(&tab) else {
-            return Ok(());
+            return;
         };
-        let LiveCore {
+        let LiveView {
             cmd_tx,
-            join,
+            view,
             stop_watch,
         } = live;
-        // Cut a live turn first. Dropping the sender ends the core's select loop,
-        // but a turn already streaming runs in its own task: without the cancel
-        // it would keep the model talking (and billing) with nowhere to deliver.
-        // Unlike a quit, the process carries on, so this one is worth the send.
-        let _ = cmd_tx.try_send(shuvarie_core::Command::CancelStream);
+        // Dropping the sender ends the forwarder, which closes the daemon's command
+        // receiver. No `CancelStream`: the turn belongs to the channel now, not to
+        // the tab that happened to be looking at it.
         drop(cmd_tx);
         // End the tab's branch stream, which drops the `.git/HEAD` watch it
         // holds. `BranchWatch::next` parks instead of resolving its channel, so
         // this signal is the only end the stream has; `unfold` drops its state
         // (watch included) the moment the stream yields `None`.
         drop(stop_watch);
-        join.await.map_err(|e| format!("core task failed: {e}"))
+        view.detach().await;
     }
 
-    /// Stops every core, once the App (and so its senders) is gone.
+    /// Detaches every view, once the App (and so its senders) is gone.
     async fn shutdown_all(self) {
         let Self { live, .. } = self;
-        let mut joins = Vec::with_capacity(live.len());
-        for (_, core) in live {
-            drop(core.cmd_tx);
-            joins.push(core.join);
+        let mut views = Vec::with_capacity(live.len());
+        for (_, live) in live {
+            drop(live.cmd_tx);
+            views.push(live.view);
         }
-        // One task failing must not keep the others from being waited on, so
-        // every handle is awaited and only then are the failures dropped: by
-        // this point the process is exiting and there is no one left to tell.
-        futures_util::future::join_all(joins).await;
+        // Detaching tells the daemon, so a channel nobody watches stops sending
+        // rather than failing to deliver until the socket error surfaces. The agents
+        // keep running — quitting a TUI is not a reason to cancel a turn.
+        futures_util::future::join_all(views.into_iter().map(View::detach)).await;
     }
 }
 
@@ -323,7 +326,7 @@ pub async fn run_tui(
     // One tab so far. Every later tab is spawned by a `SpawnTab` effect and
     // registered by the loop (see `Cores::add`); the watch on this tab's
     // workspace `HEAD` goes in with it.
-    let cores = Cores::new(spawner, app.first_tab(), core);
+    let views = Views::new(spawner, app.first_tab(), core);
 
     init_terminal(rat.backend_mut().terminal_mut())?;
 
@@ -332,7 +335,18 @@ pub async fn run_tui(
     // during the wait stay buffered and are delivered by the stream later.
     let modify_other_keys = probe_keyboard_protocol(rat.backend_mut().terminal_mut(), &reader)?;
 
-    let (session_id, cores) = render_tui(app, &mut rat, cores, event_stream, frame_budget).await?;
+    // The clipboard read is the client's now, and its limits are the same config the
+    // core used: one place to change them.
+    let attachments = shuvarie_core::attachments::AttachmentSettings::from(&config.attachments);
+    let (session_id, views) = render_tui(
+        app,
+        &mut rat,
+        views,
+        event_stream,
+        frame_budget,
+        attachments,
+    )
+    .await?;
 
     let deinit = deinit_terminal(rat.backend_mut().terminal_mut(), modify_other_keys);
     deinit?;
@@ -340,7 +354,7 @@ pub async fn run_tui(
     // command senders with it, so each core's select loop has already broken;
     // waiting on them releases the session locks and stops LSP and MCP before the
     // terminal is handed back.
-    cores.shutdown_all().await;
+    views.shutdown_all().await;
 
     if let Some(session_id) = session_id {
         return Ok(Some(TuiResponse::SessionSaved { session_id }));
@@ -369,10 +383,11 @@ fn frame_budget(frame_rate: u32) -> Option<Duration> {
 async fn render_tui(
     mut app: App,
     rat: &mut ratatui::Terminal<TerminaBackend<PlatformTerminal>>,
-    mut cores: Cores,
+    mut views: Views,
     mut event_stream: EventStream,
     frame_budget: Option<Duration>,
-) -> io::Result<(Option<uuid::Uuid>, Cores)>
+    attachments: shuvarie_core::attachments::AttachmentSettings,
+) -> io::Result<(Option<uuid::Uuid>, Views)>
 where
     io::Error: From<<TerminaBackend<PlatformTerminal> as Backend>::Error>,
 {
@@ -532,7 +547,7 @@ where
                 // From any tab, already-queued ones drained as one batch, and
                 // tagged with the tab whose core produced it — so a background
                 // agent's stream keeps filling its own chat pane.
-                ev = cores.events.next() => {
+                ev = views.events.next() => {
                     let Some((tab, event)) = ev else {
                         // Every core is gone: nothing is left to drive.
                         break 'render_loop app.session.session_id;
@@ -548,7 +563,7 @@ where
                 // Git branch watcher — one tab's `.git/HEAD` was touched (a
                 // checkout or branch switch elsewhere), so that tab's sidebar
                 // re-reads its own branch label.
-                tab = cores.branches.next(), if !cores.branches.is_empty() => {
+                tab = views.branches.next(), if !views.branches.is_empty() => {
                     let Some(tab) = tab else { break 'render_loop app.session.session_id };
                     apply_msg(
                         &mut app,
@@ -569,9 +584,10 @@ where
             for effect in deferred.drain(..) {
                 apply_loop_effect(
                     &mut app,
-                    &mut cores,
+                    &mut views,
                     rat.backend_mut().terminal_mut(),
                     effect,
+                    &attachments,
                 )
                 .await;
             }
@@ -607,7 +623,7 @@ where
     // Empty the terminal's kitty image cache: images the session displayed
     // outlive the process otherwise.
     app.write_kitty_shutdown_deletes(rat.backend_mut().terminal_mut())?;
-    Ok((session_id, cores))
+    Ok((session_id, views))
 }
 
 /// Runs an effect that needs the cores.
@@ -617,9 +633,10 @@ where
 /// holding no other reference to it).
 async fn apply_loop_effect(
     app: &mut App,
-    cores: &mut Cores,
+    views: &mut Views,
     terminal: &mut PlatformTerminal,
     effect: AppEffect,
+    attachments: &shuvarie_core::attachments::AttachmentSettings,
 ) {
     // The two arms below report back through `apply_msg`, which can itself defer
     // an effect; nothing either arm reports asks for a core, so the sink is
@@ -629,7 +646,7 @@ async fn apply_loop_effect(
         AppEffect::SpawnTab { path } => {
             // No path means "the same workspace as the tab I am looking at".
             let root = path.unwrap_or_else(|| app.active_root());
-            match cores.spawner.spawn(&root, StartupChannel::None).await {
+            match views.spawner.spawn(&root, StartupChannel::None).await {
                 Ok(core) => {
                     let cmd_tx = core.cmd_tx.clone();
                     let root = core.root().to_path_buf();
@@ -645,7 +662,7 @@ async fn apply_loop_effect(
                     );
                     match app.take_opened_tab() {
                         Some(id) => {
-                            cores.add(id, core);
+                            views.add(id, core);
                         }
                         // The App refused the tab it just asked for; a core with
                         // no tab behind it has nothing to drive.
@@ -669,7 +686,53 @@ async fn apply_loop_effect(
             // only sees its channel close once every clone is gone, and the App
             // hands the screen to a neighbour as part of closing.
             apply_msg(app, terminal, Some(AppMessage::TabClosed { id }), &mut sink);
-            let _ = cores.close(id).await;
+            views.detach(id).await;
+        }
+        AppEffect::ReadClipboard => {
+            // Reading the clipboard shells out to `wl-paste`/`xclip`/`pngpaste`, so it
+            // is blocking and cannot run on the render loop's thread.
+            let settings = attachments.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                shuvarie_core::clipboard::fetch_image(&settings)
+            })
+            .await;
+            // Report it the way the core used to, so the routing into the composer is
+            // the one that already existed rather than a second copy of it.
+            let event = match result {
+                Ok(Ok(attachment)) => shuvarie_core::Event::ClipboardImage { attachment },
+                Ok(Err(error)) => shuvarie_core::Event::AttachmentNotice { text: error },
+                Err(error) => shuvarie_core::Event::AttachmentNotice {
+                    text: format!("clipboard: {error}"),
+                },
+            };
+            let tab = app.active_tab();
+            let msg = app.map_event(Event::Core { tab, event });
+            apply_msg(app, terminal, msg, &mut sink);
+        }
+        AppEffect::KillServer { force } => {
+            // The daemon holds every agent, so this is the one effect that reaches
+            // past the current channel. Its reply is the acknowledgement the design
+            // asks for: the command does not return until the server has said it
+            // heard, so there is no guessing whether the shutdown arrived.
+            match views.spawner.shutdown_server(force).await {
+                Ok(()) => {}
+                Err(message) => {
+                    // A server that will not answer is not a reason to trap the user
+                    // in a TUI whose agents it can no longer reach.
+                    apply_msg(
+                        app,
+                        terminal,
+                        Some(AppMessage::Session(
+                            self::session::SessionMessage::ShowError {
+                                error: format!("server: {message}"),
+                            },
+                        )),
+                        &mut sink,
+                    );
+                }
+            }
+            apply_msg(app, terminal, None, &mut sink);
+            app.mark_quit();
         }
         _ => {}
     }
@@ -720,9 +783,12 @@ fn apply_msg(
                 let _ = terminal.flush();
             }
             Some(AppEffect::OpenBrowser(url)) => auth::open_in_browser(&url),
-            Some(effect @ (AppEffect::SpawnTab { .. } | AppEffect::CloseTab { .. })) => {
-                deferred.push(effect)
-            }
+            Some(
+                effect @ (AppEffect::SpawnTab { .. }
+                | AppEffect::CloseTab { .. }
+                | AppEffect::ReadClipboard
+                | AppEffect::KillServer { .. }),
+            ) => deferred.push(effect),
             // Notifications never travel through the return slot; they are
             // drained below.
             Some(AppEffect::Notify { .. }) | None => {}

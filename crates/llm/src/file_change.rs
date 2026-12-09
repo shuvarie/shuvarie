@@ -143,7 +143,12 @@ pub struct DiffLine {
     /// Byte ranges within the row's text of the partially-edited runs to
     /// highlight with a background; empty when the whole row changed. The
     /// ranges never cover the trailing row break.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ///
+    /// Not `skip_serializing_if`: this type crosses the typed stream, and postcard
+    /// is not self-describing, so an omitted `Vec` writes no length byte and the
+    /// decoder reads the next field's as one. `#[serde(default)]` alone still lets a
+    /// JSON producer leave the field out.
+    #[serde(default)]
     pub edits: Vec<(u32, u32)>,
 }
 

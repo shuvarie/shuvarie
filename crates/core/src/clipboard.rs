@@ -42,7 +42,7 @@ const STAGED_NAME: &str = "clipboard";
 /// Read an image off the system clipboard, stage it to a temp file, and return
 /// it as a pending attachment. `Err` carries a user-facing reason (no reader
 /// configured or found, an empty or non-image clipboard, an oversized image).
-pub(crate) fn fetch_image(settings: &AttachmentSettings) -> Result<ClipboardAttachment, String> {
+pub fn fetch_image(settings: &AttachmentSettings) -> Result<ClipboardAttachment, String> {
     sweep_stale(&std::env::temp_dir());
     let reader = reader(settings)?;
     let bytes = run_reader(&reader)?;

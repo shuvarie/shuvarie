@@ -335,6 +335,9 @@ pub async fn channels(
         println!("No channels here yet. Start one with `shuvarie`.");
         return Ok(());
     }
+    // The listed count, not the catalogue's total: with a workspace scope the two
+    // differ, and reporting the total under a scoped listing reads as a bug.
+    let listed = channels.len();
     // Newest first, the same order every picker uses.
     channels.sort_by_key(|channel| std::cmp::Reverse(channel.updated_at_ms));
     for channel in channels {
@@ -350,23 +353,15 @@ pub async fn channels(
         );
     }
     println!(
-        "\n{} channel(s) in {} workspace(s)",
-        channels_len_hint(&workspaces),
-        workspaces.len()
+        "\n{listed} channel(s) in {} workspace(s)",
+        if args.all { workspaces.len() } else { 1 }
     );
     Ok(())
-}
-
-fn channels_len_hint(workspaces: &[shuvarie_ipc::WorkspaceEntry]) -> usize {
-    workspaces.iter().map(|w| w.channel_count).sum()
 }
 
 /// Resolves a channel by UUID or by its readable name, for a command that takes
 /// `[ID|NAME]`.
 ///
-/// `shuvarie open` lands in the next phase, when a client can attach; the lookup is
-/// here because it is the part worth testing on its own.
-#[allow(dead_code)]
 pub fn resolve<'a>(
     channels: &'a [shuvarie_ipc::ChannelEntry],
     query: &str,
@@ -383,9 +378,6 @@ pub fn resolve<'a>(
 }
 
 /// Whether `path` looks like the daemon log, for a caller that wants to tail it.
-///
-/// Unused today; it is the guard the next phase's `/log` viewer will need, and it is
-/// cheaper to keep correct next to the constant than to re-derive.
 #[allow(dead_code)]
 pub fn is_log(path: &Path) -> bool {
     path.file_name().and_then(|name| name.to_str()) == Some(shuvarie_ipc::LOG_FILE)

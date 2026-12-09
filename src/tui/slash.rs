@@ -444,7 +444,10 @@ mod tests {
     #[test]
     fn selected_action_resolves() {
         let mut menu = SlashMenu::new();
-        menu.sync(":se");
+        // `:cha` is the channel catalogue's prefix now that the action is called
+        // `/channels`; `/sessions` survives as an alias, handled by `parse_command`
+        // rather than by this menu, which lists canonical names only.
+        menu.sync(":cha");
         assert_eq!(
             menu.selected_action(),
             Some(CommandRef::Builtin(CommandAction::OpenSessionPicker))

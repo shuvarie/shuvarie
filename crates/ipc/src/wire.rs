@@ -228,4 +228,80 @@ mod tests {
         snapshot.role = ViewRole::Control;
         assert!(snapshot.can_type());
     }
+
+    /// The seam's payload types, each round-tripped through postcard.
+    ///
+    /// This is the guard rail that matters, and the reason it exists: postcard is not
+    /// self-describing, so a `#[serde(skip_serializing_if)]` — harmless in JSON, where
+    /// a field may simply be absent — shifts every field after it, because a skipped
+    /// `Option` writes no tag byte and the decoder reads the next field's bytes as one.
+    /// The failure is not a nice error at the call site: it is `DeserializeBadOption`
+    /// on a live socket, mid-turn.
+    ///
+    /// The earlier version of this module only round-tripped `Pong` and two variants,
+    /// which is exactly why `TokenUsage` shipped broken: its `Option` fields carried
+    /// `skip_serializing_if`, so every turn's terminal event failed to decode on the
+    /// client and the client saw a dead stream instead of a finished answer.
+    #[test]
+    fn the_seams_payload_types_round_trip_through_postcard() {
+        fn round_trip<T>(value: T, what: &str)
+        where
+            T: Serialize + serde::de::DeserializeOwned,
+        {
+            let bytes = postcard::to_stdvec(&value).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let back: T = postcard::from_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("{what}: {e} ({} bytes)", bytes.len()));
+            assert_eq!(
+                postcard::to_stdvec(&back).unwrap(),
+                bytes,
+                "{what} does not round trip"
+            );
+        }
+
+        // The turn's terminal events: where this first broke.
+        round_trip(
+            shuvarie_llm::TokenUsage::new()
+                .input_tokens(12)
+                .output_tokens(3)
+                .total_tokens(15),
+            "TokenUsage (all reported)",
+        );
+        round_trip(
+            shuvarie_llm::TokenUsage::new().input_tokens(1),
+            "TokenUsage (mostly absent)",
+        );
+        round_trip(
+            Event::StreamDone {
+                text: "hi".into(),
+                usage: shuvarie_llm::TokenUsage::new().input_tokens(1),
+            },
+            "Event::StreamDone",
+        );
+        round_trip(
+            Event::TurnMeta {
+                meta: shuvarie_core::MessageMeta {
+                    model_code: Some("org/model".into()),
+                    scene: None,
+                    duration_ms: Some(42),
+                },
+            },
+            "Event::TurnMeta",
+        );
+        // A tool call's display payloads, whose diff rows carry the other
+        // `skip_serializing_if` in the tree.
+        round_trip(
+            Event::ToolFinished {
+                name: "read_file".into(),
+                ok: true,
+                output: "x".into(),
+                worker: None,
+                spawn: None,
+                file_change: None,
+                streams: Some(shuvarie_llm::ShellStreams::default()),
+                duration_ms: 5,
+                call_id: "c1".into(),
+            },
+            "Event::ToolFinished",
+        );
+    }
 }

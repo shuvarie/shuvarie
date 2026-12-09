@@ -45,10 +45,12 @@ pub enum CommandAction {
     AssistedBy,
     Screensaver,
     Quit,
+    /// Stop the daemon: every channel's agent ends, and this client exits.
+    KillServer,
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 33] = [
+    pub const ALL: [CommandAction; 34] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -82,6 +84,7 @@ impl CommandAction {
         CommandAction::AssistedBy,
         CommandAction::Screensaver,
         CommandAction::Quit,
+        CommandAction::KillServer,
     ];
 
     pub fn slash_name(self) -> &'static str {
@@ -92,7 +95,7 @@ impl CommandAction {
             CommandAction::AddDecisionProvider => "decision-provider",
             CommandAction::Attach => "attach",
             CommandAction::ManageAttachments => "manage-attachments",
-            CommandAction::OpenSessionPicker => "sessions",
+            CommandAction::OpenSessionPicker => "channels",
             CommandAction::OpenTree => "tree",
             CommandAction::OpenTodos => "todo",
             CommandAction::Images => "images",
@@ -104,7 +107,7 @@ impl CommandAction {
             CommandAction::OpenCodemode => "codemode",
             CommandAction::NewSession => "new",
             CommandAction::NewTab => "newtab",
-            CommandAction::CloseTab => "closetab",
+            CommandAction::CloseTab => "detach",
             CommandAction::EditTitle => "title",
             CommandAction::GenTitle => "gen-title",
             CommandAction::Export => "export",
@@ -119,6 +122,7 @@ impl CommandAction {
             CommandAction::AssistedBy => "assisted-by",
             CommandAction::Screensaver => "screensaver",
             CommandAction::Quit => "quit",
+            CommandAction::KillServer => "kill-server",
         }
     }
 
@@ -368,6 +372,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             CommandAction::Screensaver,
         ),
         CommandEntry::builtin("Quit", "Exit the program", CommandAction::Quit),
+        CommandEntry::builtin(
+            "Kill server",
+            "Stop the daemon and every channel's agent, then exit",
+            CommandAction::KillServer,
+        ),
     ]
 }
 
@@ -418,6 +427,21 @@ pub struct ParsedCommand {
 /// of the form `<trigger><alias>` matching a known command
 /// (case-insensitive), optionally followed by an argument string for commands
 /// that take one. Escaped prefixes (`//`, `::`) never parse.
+/// Names kept working after the split renamed their action.
+///
+/// A table rather than a second name per action: `slash_name` stays the one canonical
+/// spelling (it is what the help list and the command menu print), and muscle memory
+/// survives the rename.
+const ALIASES: &[(&str, CommandAction)] = &[
+    // `/closetab` used to *stop* a tab's agent. It now detaches the view and leaves
+    // the channel hosted, which is what `/detach` says plainly.
+    ("closetab", CommandAction::CloseTab),
+    // The list was always the durable catalogue; it now says so.
+    ("sessions", CommandAction::OpenSessionPicker),
+    // `/newtab` and `/new` both mean "another channel".
+    ("newtab", CommandAction::NewTab),
+];
+
 pub fn parse_command(text: &str) -> Option<ParsedCommand> {
     let text = text.trim();
     let first = text.chars().next()?;
@@ -432,10 +456,16 @@ pub fn parse_command(text: &str) -> Option<ParsedCommand> {
     if alias.is_empty() {
         return None;
     }
-    let action = CommandAction::ALL
+    let action = ALIASES
         .iter()
-        .copied()
-        .find(|a| a.slash_name().eq_ignore_ascii_case(alias))?;
+        .find(|(name, _)| name.eq_ignore_ascii_case(alias))
+        .map(|(_, action)| *action)
+        .or_else(|| {
+            CommandAction::ALL
+                .iter()
+                .copied()
+                .find(|a| a.slash_name().eq_ignore_ascii_case(alias))
+        })?;
     if !args.is_empty() && !action.takes_args() {
         return None;
     }

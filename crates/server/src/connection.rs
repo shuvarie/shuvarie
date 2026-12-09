@@ -174,7 +174,10 @@ where
         }
 
         Control::CreateChannel {
-            workspace, grants, ..
+            workspace,
+            grants,
+            config,
+            ..
         } => {
             if connection.protocol == 0 {
                 let _ = reply(
@@ -186,7 +189,7 @@ where
                 .await;
                 return false;
             }
-            let _ = create(stream, ctx, workspace, grants).await;
+            let _ = create(stream, ctx, workspace, grants, config).await;
             false
         }
 
@@ -248,6 +251,7 @@ async fn create<S>(
     ctx: &Arc<Ctx>,
     workspace: PathBuf,
     grants: TrustGrants,
+    config: Option<PathBuf>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -262,7 +266,7 @@ where
     // Host it before replying, so the client's immediate attach finds an agent.
     let host = match ctx
         .spawner
-        .spawn(id, &workspace, &grants, StartupChannel::Channel(id))
+        .spawn(id, &workspace, &grants, StartupChannel::Channel(id), config)
         .await
     {
         Ok(host) => host,
@@ -342,6 +346,7 @@ where
                 &entry.workspace,
                 &grants,
                 StartupChannel::Channel(channel),
+                None,
             )
             .await
         {

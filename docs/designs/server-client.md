@@ -939,6 +939,56 @@ move all wait for it. Until then a TUI and a daemon can both host the same chann
 exactly the two-owners state the phase exists to remove — so the daemon is not wired into the TUI's
 launch path yet, only onto the command line.
 
+#### The client half landed
+
+`spawn.rs` no longer spawns anything. `CoreSpawner::spawn` attaches: it connects (auto-starting the
+daemon), resolves the channel, performs the one-shot handshake, and hands back the same
+`CoreHandle` shape — a tokio command sender and a tokio event receiver — with two blocking tasks
+behind it. Everything above that module is unchanged, which was the point of keeping the shape.
+
+`Cores` is now `Views`, and the rename is the semantic change: closing a tab **detaches** a view.
+The agent keeps running, `/closetab` is `/detach`, and the canonical name says so (the old names
+survive in an alias table rather than as second spellings, so `slash_name` stays the one name the
+menus print). `/kill-server` stops the daemon after persisting every attached channel's view state,
+and confirms only when an agent is busy. The clipboard read moved to the client, because after the
+split `clipboard::fetch_image` would run in a process with no display.
+
+Five client tests run against a real daemon on a temp socket: attach and both traffic directions,
+`-c` resuming, name resolution, a duplicate controller refused, and an acknowledged shutdown. A
+live check covers the rest: two workspaces, one daemon, one catalogue, correctly scoped listings.
+
+**The bug this phase existed to find, and did.** The first headless run printed a whole reply and
+then died with `DeserializeBadOption`. `TokenUsage` — `riglite`'s `Usage` — carries
+`#[serde(skip_serializing_if = "Option::is_none")]` on its fields, plus
+`skip_serializing_if = "Not::not"` on a bool. That is harmless in JSON and fatal in postcard: a
+non-self-describing codec has no field names, so a skipped field writes nothing and the decoder
+reads the *next* field's bytes as this one's tag. The turn's terminal event therefore never
+decoded, and the client saw a dead stream instead of a finished answer. The same pattern was in
+`ModelInfo` (the model picker) and `DiffLine.edits` (every diff). Fixed by dropping the attribute —
+`#[serde(default)]` alone still lets a JSON producer omit the field.
+
+Which is a story about the guard rail, not just the bug: the round-trip test existed but only
+covered `Pong` and two variants, so it proved nothing about the types that actually travel. It now
+round-trips the seam's payload types — `TokenUsage` with mixed present/absent fields, `StreamDone`,
+`TurnMeta`, `ToolFinished`, `ModelsLoaded` — through postcard. **Any type added to `Command` or
+`Event` belongs in that test**, and a `skip_serializing_if` anywhere in the tree is a bug.
+
+Two smaller real bugs the live run surfaced:
+
+- **`channel_name` was nearly constant.** It indexed the first two UUID bytes, and a v7 UUID starts
+  with a 48-bit millisecond timestamp — so `bytes[0]` changes about once a minute and every channel
+  created in the same minute got the same adjective. Two channels in a row were both
+  `quiet-lattice`. It now mixes all sixteen bytes, with a test that eight channels give eight
+  (mostly) distinct handles.
+- **A refused attach hung the client.** When the daemon declines an attach it replies and never
+  connects, so the client's `IpcOneShotServer::accept` waited forever. The reply is now read
+  *first*, which is safe because the daemon sends `Hello` before its reply and `IpcSender::send`
+  never waits for a reader. The regression test asserts a refusal returns.
+
+Still open from this phase: `/open` and `shuvarie open` (the lookup exists — `cli::resolve_channel`,
+tested — but nothing attaches from it yet), watch-mode views in the TUI (the server supports them
+and refuses a second controller, tested), and quiescence.
+
 ### Phase 3 — the server owns the database and the channel state
 
 1. Drop `session_locks`; `in_use` from the host registry; delete the client-id lock API.

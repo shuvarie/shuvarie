@@ -2125,8 +2125,19 @@ pub fn channel_name(id: uuid::Uuid) -> String {
         "lattice", "meteor", "nimbus", "otter", "prism", "quarry",
     ];
     let bytes = id.as_bytes();
-    let adjective = ADJECTIVES[bytes[0] as usize % ADJECTIVES.len()];
-    let noun = NOUNS[bytes[1] as usize % NOUNS.len()];
+    // Mixed from *all* sixteen bytes, not indexed off the first two: a v7 UUID
+    // starts with a 48-bit millisecond timestamp, so `bytes[0]` changes about once a
+    // minute and `bytes[1]` every few seconds. Indexing straight into those gave every
+    // channel created in the same minute the same adjective — "quiet-lattice" twice in
+    // a row, which is exactly the readability the name exists for.
+    let (mut a, mut b) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
+    for (index, byte) in bytes.iter().enumerate() {
+        let byte = u64::from(*byte);
+        a = (a ^ byte).wrapping_mul(0x0000_0100_0000_01b3);
+        b = (b ^ byte.rotate_left(index as u32 % 32)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let adjective = ADJECTIVES[a as usize % ADJECTIVES.len()];
+    let noun = NOUNS[b as usize % NOUNS.len()];
     format!("{adjective}-{noun}")
 }
 

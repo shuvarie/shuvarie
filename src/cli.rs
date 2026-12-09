@@ -12,7 +12,7 @@ use uuid::Uuid;
 mod mcp;
 mod migrate;
 mod provider;
-mod server;
+pub(crate) mod server;
 
 pub use self::mcp::run as run_mcp;
 pub use self::mcp::*;
@@ -22,6 +22,7 @@ pub use self::provider::ProviderArgs;
 pub use self::provider::run as run_provider;
 pub use self::server::{ChannelsArgs, ServerArgs};
 pub use self::server::{channels as run_channels, run as run_server};
+pub(crate) use self::server::{ensure_running, resolve as resolve_channel};
 
 const STYLES: Styles = Styles::styled()
     .header(AnsiColor::BrightGreen.on_default().bold())
@@ -32,12 +33,21 @@ const STYLES: Styles = Styles::styled()
 #[derive(Parser)]
 #[command(about, version, styles = STYLES)]
 pub struct Cli {
-    /// Resume the most recent session
+    /// Resume the most recent channel in this workspace
     #[arg(short, long)]
     pub current: bool,
-    /// Resume a session
-    #[arg(short, long, conflicts_with = "current", value_name = "UUID")]
-    pub session: Option<uuid::Uuid>,
+    /// Resume a channel, by id or by its readable name
+    ///
+    /// `--session` still works: it was the flag's name before channels had names of
+    /// their own.
+    #[arg(
+        short = 's',
+        long = "channel",
+        visible_alias = "session",
+        conflicts_with = "current",
+        value_name = "ID|NAME"
+    )]
+    pub channel: Option<String>,
     /// Use a certain config file
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
@@ -207,6 +217,26 @@ async fn open_channel_store(
     Ok(shuvarie_db::Store::for_workspace(&root, &config.db).await?)
 }
 
+/// Resolves a channel named on the command line: a id, or its readable handle.
+///
+/// The CLI works from the store directly, so the lookup is the same one
+/// `shuvarie channels` prints — no daemon round trip needed for `export`.
+async fn resolve_in_store(store: &mut shuvarie_db::Store, query: &str) -> color_eyre::Result<Uuid> {
+    if let Ok(id) = query.parse::<Uuid>() {
+        return Ok(id);
+    }
+    let channels = store.list_channels().await?;
+    channels
+        .iter()
+        .find(|channel| shuvarie_db::channel_name(channel.id) == query)
+        .map(|channel| channel.id)
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "no channel `{query}` in this workspace; `shuvarie channels` lists them"
+            )
+        })
+}
+
 pub async fn import_channel(
     path: &std::path::Path,
     config_path: Option<&PathBuf>,
@@ -224,13 +254,16 @@ pub async fn import_channel(
 
 pub async fn export_channel(
     dest: &str,
-    session: Option<Uuid>,
+    channel: Option<String>,
     config_path: Option<&PathBuf>,
 ) -> color_eyre::Result<()> {
     let mut store = open_channel_store(config_path).await?;
 
-    let stored = match session {
-        Some(id) => Some(store.load_channel(id).await?),
+    let stored = match channel.as_deref() {
+        Some(query) => {
+            let id = resolve_in_store(&mut store, query).await?;
+            Some(store.load_channel(id).await?)
+        }
         None => store.most_recent_channel().await?,
     };
     let Some(stored) = stored else {

@@ -326,6 +326,21 @@ pub enum AppEffect {
         body: Option<String>,
         sounds: Vec<PathBuf>,
     },
+    /// Read an image off the terminal's clipboard and stage it on the composer.
+    ///
+    /// The read moved to the client when the agent moved to the daemon: a process
+    /// with no display cannot see the user's clipboard. The loop performs it (it is
+    /// blocking) and reports back as if the core had answered.
+    ReadClipboard,
+    /// Stop the daemon — which ends every channel's agent — and leave the TUI.
+    ///
+    /// `force` interrupts in-flight turns. The loop owns the connection, so this is
+    /// an effect rather than something the App can do; the reply is the daemon's
+    /// acknowledgement, which is what makes "the server stopped" a fact rather than
+    /// a hope.
+    KillServer {
+        force: bool,
+    },
 }
 
 pub struct App {
@@ -925,6 +940,12 @@ impl App {
     /// render loop reads, so they are tagged with this id.
     pub fn first_tab(&self) -> ChannelId {
         self.tabs.first().map_or(self.active, |tab| tab.id)
+    }
+
+    /// The tab whose screen is staged into `session`, for a loop-side effect that has
+    /// to address the channel the user is looking at.
+    pub fn active_tab(&self) -> ChannelId {
+        self.active
     }
 
     /// The scene a tab starts its sessions under, read from whichever copy is
@@ -2960,6 +2981,21 @@ impl App {
         }
     }
 
+    /// Whether any attached channel has an agent in flight — the one fact that
+    /// decides whether `/kill-server` is worth confirming.
+    ///
+    /// Every tab, not just the visible one: killing the server interrupts all of them,
+    /// so a busy background channel counts exactly as much as a busy foreground one.
+    fn any_agent_busy(&self) -> bool {
+        if self.session.is_busy() {
+            return true;
+        }
+        self.tabs
+            .iter()
+            .filter_map(|tab| tab.screen.as_ref())
+            .any(SessionScreen::is_busy)
+    }
+
     /// Shows onboarding's closing page: the next key press hands the screen
     /// over to the session.
     fn enter_all_set(&mut self) {
@@ -3508,6 +3544,21 @@ impl App {
                     return Some(AppEffect::CloseTab { id: self.active });
                 }
             }
+            CommandAction::KillServer => {
+                // Every attached channel's view state is persisted before the server
+                // goes, not just the visible one: the rule `save_scroll` already
+                // follows, and the only rule that matters when the store is about to
+                // be the last thing that survives.
+                self.save_scroll();
+                // A turn in flight is the case worth confirming: everything already
+                // committed is persisted per message, so only the tokens in flight
+                // would be lost — and losing them silently is what the confirm is
+                // for.
+                let busy = self.any_agent_busy();
+                return Some(AppEffect::KillServer {
+                    force: args.as_deref() == Some("force") || !busy,
+                });
+            }
             CommandAction::EditTitle => {
                 if self.session.session_id.is_none() {
                     self.session.update(SessionMessage::ShowError {
@@ -3767,8 +3818,11 @@ impl App {
                 None
             }
             SessionEffect::AttachClipboard => {
-                self.ctx.send(shuvarie_core::Command::AttachClipboard);
-                None
+                // The clipboard belongs to the *terminal*, not to the daemon: after the
+                // split `crates/core/src/clipboard.rs` runs in a process that may have
+                // no display and no `WAYLAND_DISPLAY`, so the read happens here and only
+                // the staged path crosses the wire (as any other attachment).
+                Some(AppEffect::ReadClipboard)
             }
             SessionEffect::OpenMediaViewer { items, selected } => {
                 let items = items
@@ -7295,9 +7349,16 @@ mod tests {
             CommandRef::Builtin(CommandAction::NewTab).slash_alias(),
             "newtab"
         );
+        // `/closetab` still parses, but the canonical name says what it now does:
+        // detach the view and leave the channel hosted.
         assert_eq!(
             CommandRef::Builtin(CommandAction::CloseTab).slash_alias(),
-            "closetab"
+            "detach"
+        );
+        assert_eq!(
+            parse_command("/closetab").map(|parsed| parsed.action),
+            Some(CommandAction::CloseTab),
+            "the old name is kept as an alias"
         );
     }
 

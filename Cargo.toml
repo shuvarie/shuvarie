@@ -44,6 +44,7 @@ gix = { version = "0.91", default-features = false, features = ["sha1", "status"
 frizbee.workspace = true
 notify = "9.0"
 image.workspace = true
+ipc-channel = "0.23.1"
 # The global allocator (`main.rs`). `optional` here so that nothing but the
 # `mimalloc` feature pulls it into a non-musl build; musl gets it through the
 # target section below instead.

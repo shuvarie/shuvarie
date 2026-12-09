@@ -1,115 +1,237 @@
-//! Spawning and stopping core tasks: one per workspace, which is one per TUI
-//! tab.
+//! The client half of the split: attaching a view to a channel the daemon hosts.
 //!
-//! The process starts with a single core task in the directory it was launched
-//! from. Every further tab spawns another through [`CoreSpawner`]: the same
-//! `shuvarie_core::run` loop, but with everything the core used to read from
-//! the process for itself — the workspace root, the permission rules, the
-//! config chain, the store — resolved for that tab's directory instead. The
-//! core reaches its root through its `Permissions`, so a second core needs no
-//! process-wide state (`crates/core/src/permissions.rs`).
+//! Before the split this module *spawned* an agent in the TUI process. Now it
+//! *attaches* to one: the daemon owns the agent, the store and the LSP/MCP
+//! children, and a view owns the screen and the keyboard. The public shape is
+//! deliberately unchanged — [`CoreHandle`] still hands the App a command sender and
+//! an event stream — because everything above this module talks to `Command`s and
+//! `Event`s, not to processes.
 //!
-//! Two pieces stay process-global on purpose:
+//! What sits behind that shape:
 //!
-//! - the Selune catalog: `catalog::init` is idempotent per registry id, and the
-//!   TUI reads the same catalog for its model pickers. Tabs are expected to
-//!   agree on `registries`; a tab whose config disagrees changes lookups in
-//!   every tab rather than only its own.
-//! - `connections.kdl` and the `ui` prefs: the active provider, model, and theme
-//!   are the user's, not a tab's. Each core loads `connections.kdl` itself, so
-//!   the file remains the one authority.
+//! ```text
+//! App ──Command──▶ tokio mpsc ──▶ forwarder ──▶ IpcSender<Command> ──▶ daemon
+//! App ◀──Event──── tokio mpsc ◀── reader   ◀── IpcReceiver<ChannelWire> ◀─ daemon
+//! ```
+//!
+//! Two blocking tasks per view, because `ipc-channel`'s receiver is blocking and
+//! `!Sync`: one reads the typed stream, one drains the command queue into it. Both
+//! end when their channel closes, so a detached view leaves nothing behind.
+//!
+//! One control connection is shared by every view: it carries catalogue lookups,
+//! attach/detach and the server-wide commands. The hot traffic never touches it.
+//!
+//! Two things the old module knew are still known here, for good reasons: the trust
+//! decision belongs to the client (it is the authority for a workspace it creates a
+//! channel in) and travels with `CreateChannel`; and the config path is a user
+//! override, so a create passes it along.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use shuvarie_core::permissions::Permissions;
-use shuvarie_core::{
-    Command, Config, Connections, Event as CoreEvent, StartupChannel, TrustFile, TrustGrants,
-};
+// `shuvarie_config` is re-exported by `shuvarie_core`; the binary depends on the
+// core, not on the config crate, so reach it the way every other module does.
+use shuvarie_core::TrustGrants;
+use shuvarie_core::{Command, Event as CoreEvent, StartupChannel};
+use shuvarie_ipc::{ChannelSnapshot, ChannelWire, Control, ViewRole};
+use shuvarie_server::Client;
+use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
 use tokio::task::JoinHandle;
 
-/// Depth of the command and event channels a core is driven through.
+/// Depth of the command queue in front of the IPC sender. A view that stops draining
+/// blocks its own forwarder, not the daemon.
 const COMMAND_BUFFER: usize = 64;
+/// Depth of the event queue behind the reader. When the render loop falls behind, the
+/// reader blocks here and the pressure reaches the pump and the core, which is the
+/// backpressure story the design asks for.
 const EVENT_BUFFER: usize = 64;
 
-/// One running core task: the channels that drive it and the task itself.
+/// The daemon's control connection, opened on first use and shared by every view.
+///
+/// The link carries *how* to connect as well as the connection, so a reconnect after
+/// a daemon restart lands in the same place the first one did — including a socket an
+/// embedded server chose instead of the platform default.
+///
+/// A connection that dies is replaced by the next request, so a client outlives its
+/// server.
+#[derive(Clone)]
+struct ControlLink {
+    /// `None` = the platform default, and auto-start when nothing answers.
+    socket: Option<PathBuf>,
+    client: Arc<Mutex<Option<Client>>>,
+}
+
+impl ControlLink {
+    fn new(socket: Option<PathBuf>) -> Self {
+        Self {
+            socket,
+            client: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// A connection, starting a daemon when there is none — unless a socket was named,
+    /// in which case whoever embedded that server owns its lifetime.
+    async fn connect(&self) -> Result<Client, String> {
+        match &self.socket {
+            Some(socket) => Client::connect_at(socket).await.map_err(|e| e.to_string()),
+            None => crate::cli::ensure_running()
+                .await
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, Option<Client>> {
+        self.client.lock().await
+    }
+
+    /// One request and its reply, reconnecting when the daemon has been restarted
+    /// underneath the client.
+    async fn request(&self, message: Control) -> Result<Control, String> {
+        let mut guard = self.lock().await;
+        if let Some(client) = guard.as_mut()
+            && let Ok(reply) = exchange(client, &message).await
+        {
+            return Ok(reply);
+        }
+        *guard = Some(self.connect().await?);
+        let client = guard
+            .as_mut()
+            .ok_or_else(|| "no control connection".to_string())?;
+        exchange(client, &message).await
+    }
+}
+
+/// One attached view: the channels that drive it and the attachment behind them.
 pub struct CoreHandle {
-    /// Commands into this core.
+    /// Commands into the channel's agent.
     pub cmd_tx: Sender<Command>,
     /// Events out of it.
     pub event_rx: Receiver<CoreEvent>,
-    /// The workspace the core resolves paths against. Canonicalized, so the
-    /// permission rules (which canonicalize their own paths) and every resolved
-    /// tool path agree on the same base.
+    /// The workspace the channel resolves paths against. Canonicalized, so the
+    /// permission rules (which canonicalize their own paths) and every resolved tool
+    /// path agree on the same base.
     root: PathBuf,
-    join: JoinHandle<()>,
+    /// What stops *watching*.
+    view: View,
 }
 
 impl CoreHandle {
-    /// The workspace this core runs in: what its tab's sidebar shows and what
+    /// The workspace this channel runs in: what its tab's sidebar shows and what
     /// `/newtab` inherits when it is given no directory.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Splits the handle into what the render loop drives separately: the
-    /// command sender (shared with the App), the event receiver (turned into the
-    /// loop's stream), and the task that stops it. [`Self::shutdown`] is the
-    /// fused form of the same thing, for the single-core callers.
+    /// The channel this view is attached to.
+    ///
+    /// The durable identity, as opposed to the tab id the App hands around: `/open`
+    /// and the status row need the former, and a tab is only ever the latter.
+    #[allow(dead_code)]
+    pub fn channel(&self) -> uuid::Uuid {
+        self.view.channel
+    }
+
+    /// Splits the handle into what the render loop drives separately.
     pub fn into_parts(self) -> CoreParts {
         let CoreHandle {
             cmd_tx,
             event_rx,
             root,
-            join,
+            view,
         } = self;
         CoreParts {
             cmd_tx,
             event_rx,
             root,
-            join,
+            view,
         }
     }
 
-    /// Stops this core: drops its command sender and waits for the task, which
-    /// releases its session lock and shuts its LSP and MCP managers down.
-    ///
-    /// Every other clone of `cmd_tx` must be gone first — the App holds one —
-    /// or the core's select loop never sees its channel close.
+    /// Detaches this view. The channel keeps hosting, so a turn in flight keeps
+    /// running and a later attach finds it where it got to.
     pub async fn shutdown(self) -> Result<(), String> {
-        let CoreParts { cmd_tx, join, .. } = self.into_parts();
+        let CoreParts { cmd_tx, view, .. } = self.into_parts();
         drop(cmd_tx);
-        join.await.map_err(|e| format!("core task failed: {e}"))
+        view.detach().await;
+        Ok(())
     }
 }
 
-/// A core's pieces, separated (see [`CoreHandle::into_parts`]).
+/// A handle's pieces, separated (see [`CoreHandle::into_parts`]).
 pub struct CoreParts {
     pub cmd_tx: Sender<Command>,
     pub event_rx: Receiver<CoreEvent>,
-    /// The workspace the core was spawned for.
+    /// The workspace the channel runs in.
     pub root: PathBuf,
-    pub join: JoinHandle<()>,
+    /// The attachment itself.
+    pub view: View,
 }
 
-/// Builds core tasks for workspaces other than the one the process started in.
+/// One attachment to one channel: how to release it, and the tasks carrying its
+/// traffic.
+pub struct View {
+    pub channel: uuid::Uuid,
+    control: ControlLink,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl View {
+    /// Releases the attachment.
+    ///
+    /// The daemon's `Detach` is best effort — a client that has already gone away
+    /// needs no telling — so a failure here is not worth surfacing: the tasks are
+    /// dropped either way, and the daemon sees its command channel close.
+    pub async fn detach(self) {
+        let View {
+            channel,
+            control,
+            tasks,
+        } = self;
+        control.request(Control::Detach { channel }).await.ok();
+        for task in tasks {
+            // A blocking task still parked in `recv` only ends when the daemon closes
+            // the stream, which the detach just did; aborting covers the rest and
+            // cannot leave the attachment half-open.
+            task.abort();
+        }
+    }
+}
+
+/// What channel a spawn should land on.
+enum Target {
+    /// Resume this channel.
+    Id(uuid::Uuid),
+    /// Resume the channel the user named by its readable handle.
+    Name(String),
+    /// The most recent channel in the workspace, or a new one if there is none.
+    MostRecent,
+    /// A new channel.
+    New,
+}
+
+/// Attaches views to daemon-hosted channels.
 ///
 /// Everything a spawn needs that is a property of the *process* rather than of a
-/// workspace is captured here at startup; everything that is a property of the
-/// workspace is resolved per spawn from the tab's directory.
+/// workspace is captured here; a workspace property is resolved per spawn from the
+/// directory the tab names.
 #[derive(Clone)]
 pub struct CoreSpawner {
-    /// The `--config` file the process was started with, if any. An explicit
-    /// file is a user override, so every tab reads it rather than discovering
-    /// the chain of its own directory.
+    /// The `--config` file the process was started with, if any. An explicit file is
+    /// a user override, so every tab reads it rather than discovering the chain of
+    /// its own directory.
     config_path: Option<PathBuf>,
-    /// The grants a workspace with no recorded trust decision starts under. A
-    /// tab never prompts — opening one must not yank the terminal into a dialog
-    /// from a key press — so an unrecorded workspace inherits the startup
-    /// workspace's decision.
+    /// The grants a channel in an unrecorded workspace is created under. A tab never
+    /// prompts — opening one must not yank the terminal into a dialog from a key
+    /// press — so an unrecorded workspace inherits the startup decision.
     fallback_grants: TrustGrants,
-    /// `--transient`: every core runs on its own in-memory database.
+    /// `--transient`: channels run on in-memory stores.
     transient: bool,
+    /// The shared control connection.
+    ///
+    /// It also carries *where* to connect, so a socket chosen by an embedded daemon
+    /// (a test) is the one every view and every reconnect of this spawner uses.
+    control: ControlLink,
 }
 
 impl CoreSpawner {
@@ -122,81 +244,287 @@ impl CoreSpawner {
             config_path,
             fallback_grants,
             transient,
+            control: ControlLink::new(None),
         }
     }
 
-    /// Starts a core task whose workspace is `root`.
+    /// Points this spawner at `socket` instead of the platform default.
     ///
-    /// `startup` is the session to resume; a new tab passes
-    /// [`StartupChannel::None`] and starts on an empty transcript. The error is
-    /// the user-facing reason the tab could not start (an unreadable directory,
-    /// an unparseable config), which the TUI shows instead of opening the tab.
+    /// Tests use it to talk to a daemon they started themselves — one socket chosen by
+    /// the test, without either side touching the process environment (which parallel
+    /// tests cannot share). Nothing stops a production caller from doing the same,
+    /// which is why it is a plain builder rather than a `#[cfg(test)]` hook.
+    ///
+    /// A named socket also means "do not auto-start": whoever embedded that daemon owns
+    /// its lifetime.
+    #[allow(dead_code)]
+    pub fn with_socket(mut self, socket: PathBuf) -> Self {
+        self.control = ControlLink::new(Some(socket));
+        self
+    }
+
+    /// The daemon's pid, or `None` when no daemon is up.
+    ///
+    /// Unused by the render loop today; it is what the status row will show once it
+    /// reports where its agent is running, and what the tests assert against.
+    #[allow(dead_code)]
+    pub async fn server_pid(&self) -> Option<u32> {
+        let control = self.control().await.ok()?;
+        let reply = control.request(Control::Status).await.ok()?;
+        match reply {
+            Control::StatusReply { info } => Some(info.pid),
+            _ => None,
+        }
+    }
+
+    /// Stops the daemon, which ends every channel's agent.
+    ///
+    /// `force` interrupts in-flight turns. The daemon answers before it tears itself
+    /// down, so `Ok` means it heard the request — not merely that the bytes left.
+    pub async fn shutdown_server(&self, force: bool) -> Result<(), String> {
+        let control = self.control().await?;
+        match control.request(Control::Shutdown { force }).await? {
+            Control::Ok => Ok(()),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
+    /// Attaches a view to `root`'s channel, starting the daemon if it is not running.
+    ///
+    /// `startup` decides which channel: a specific one, the most recent, or a new
+    /// one. The error is the user-facing reason the tab could not open (an unreadable
+    /// directory, a workspace the daemon rejected, no server), which the TUI shows
+    /// instead of opening the tab.
     pub async fn spawn(&self, root: &Path, startup: StartupChannel) -> Result<CoreHandle, String> {
+        let target = match startup {
+            StartupChannel::Channel(id) => Target::Id(id),
+            StartupChannel::MostRecent => Target::MostRecent,
+            StartupChannel::None => Target::New,
+        };
+        self.spawn_target(root, target).await
+    }
+
+    /// [`spawn`](Self::spawn) for a channel named on the command line, which may be
+    /// either a id or a readable handle (`--channel brisk-falcon`).
+    pub async fn spawn_named(&self, root: &Path, name: &str) -> Result<CoreHandle, String> {
+        let target = match name.parse::<uuid::Uuid>() {
+            Ok(id) => Target::Id(id),
+            Err(_) => Target::Name(name.to_string()),
+        };
+        self.spawn_target(root, target).await
+    }
+
+    async fn spawn_target(&self, root: &Path, target: Target) -> Result<CoreHandle, String> {
         let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
         if !root.is_dir() {
             return Err(format!("{} is not a directory", root.display()));
         }
 
-        let grants = self.grants_for(&root)?;
-        let config = self.config_for(&root, &grants)?;
-        // The scene set is the tab's own: a workspace may drop scenes into its
-        // `.shuvarie/scene.d`, and the core runs the turns it is given.
-        let scenes = Config::load_scenes(&config, &root, &grants, self.config_path.as_deref())
-            .map_err(|e| format!("scenes: {e}"))?;
-        // Compiled against the tab's root, which is also where the core reads
-        // every relative tool path and starts `run_shell` from.
-        let permissions = Permissions::build(&config.permissions, &root)
-            .map_err(|e| format!("permissions: {e}"))?;
-        let store = if self.transient {
-            shuvarie_db::Store::open_in_memory().await
-        } else {
-            shuvarie_db::Store::for_workspace(&root, &config.db).await
-        }
-        .map_err(|e| format!("store: {e}"))?;
-        let connections = Connections::load().map_err(|e| format!("connections: {e}"))?;
+        let channel = match target {
+            Target::Id(id) => id,
+            Target::Name(name) => self.resolve_name(&root, &name).await?,
+            Target::MostRecent => match self.most_recent(&root).await? {
+                Some(id) => id,
+                None => self.create(&root).await?,
+            },
+            Target::New => self.create(&root).await?,
+        };
 
-        let (cmd_tx, cmd_rx) = channel::<Command>(COMMAND_BUFFER);
+        self.attach(channel).await
+    }
+
+    /// Connects the shared control link if it is not connected.
+    ///
+    /// `ensure_running` starts the daemon when there is none and waits for one that is
+    /// already starting, rather than racing it with a second.
+    async fn control(&self) -> Result<ControlLink, String> {
+        {
+            let mut guard = self.control.lock().await;
+            if guard.is_none() {
+                *guard = Some(self.control.connect().await?);
+            }
+        }
+        Ok(self.control.clone())
+    }
+
+    /// The workspace's channels, newest first.
+    async fn catalogue(&self, root: &Path) -> Result<Vec<shuvarie_ipc::ChannelEntry>, String> {
+        let control = self.control().await?;
+        match control
+            .request(Control::Catalogue {
+                workspace: Some(root.to_path_buf()),
+                all: false,
+            })
+            .await?
+        {
+            Control::CatalogueReply { channels, .. } => Ok(channels),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
+    async fn most_recent(&self, root: &Path) -> Result<Option<uuid::Uuid>, String> {
+        // Newest first, so the first channel is the most recent — the same channel
+        // `-c` meant before the split.
+        Ok(self.catalogue(root).await?.first().map(|c| c.id))
+    }
+
+    async fn resolve_name(&self, root: &Path, name: &str) -> Result<uuid::Uuid, String> {
+        let channels = self.catalogue(root).await?;
+        crate::cli::resolve_channel(&channels, name)
+            .map(|channel| channel.id)
+            .ok_or_else(|| {
+                format!("no channel `{name}` in this workspace; `shuvarie channels` lists them")
+            })
+    }
+
+    async fn create(&self, root: &Path) -> Result<uuid::Uuid, String> {
+        let control = self.control().await?;
+        match control
+            .request(Control::CreateChannel {
+                workspace: root.to_path_buf(),
+                config: self.config_path.clone(),
+                // The client is the trust authority: it decided before it got here,
+                // and the daemon records nothing.
+                grants: self.grants_for(root),
+                transient: self.transient,
+                parent: None,
+            })
+            .await?
+        {
+            Control::Created { channel } => Ok(channel.id),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
+    /// The grants a channel in `root` is created under: its recorded trust decision,
+    /// else the startup workspace's. Never prompts and never writes.
+    fn grants_for(&self, root: &Path) -> TrustGrants {
+        shuvarie_core::TrustFile::load()
+            .ok()
+            .and_then(|file| file.lookup_record(root).map(|record| record.grants.clone()))
+            .unwrap_or_else(|| self.fallback_grants.clone())
+    }
+
+    /// The attach handshake, and the traffic pump behind it.
+    ///
+    /// The one-shot name is created here and sent on the control plane, because a
+    /// channel end cannot travel inside JSON: `IpcSender`'s `Serialize` impl only
+    /// records a descriptor placeholder, while a name is a string.
+    async fn attach(&self, channel: uuid::Uuid) -> Result<CoreHandle, String> {
+        let control = self.control().await?;
+        let (server, name) = ipc_channel::ipc::IpcOneShotServer::<ChannelWire>::new()
+            .map_err(|e| format!("create the attach channel: {e}"))?;
+
+        // The whole handshake holds the control lock: two attaches interleaving on one
+        // connection would read each other's replies.
+        let mut guard = control.lock().await;
+        let client = guard
+            .as_mut()
+            .ok_or_else(|| "the control connection went away".to_string())?;
+        client
+            .request(Control::Attach {
+                channel,
+                role: ViewRole::Control,
+                events: name,
+            })
+            .await?;
+
+        // `accept` blocks its thread until the daemon connects, which it does while
+        // handling the request that has just been sent — *unless it refuses*, in which
+        // case it replies and never connects. So the reply is read first: it is the
+        // only thing that says whether an `accept` will ever return.
+        //
+        // Reading it first is safe because the daemon sends `Hello` on the typed
+        // channel and *then* replies, and `IpcSender::send` only writes to a socket the
+        // kernel has already accepted — it never waits for the client to consume.
+        let reply = client.read().await?;
+        drop(guard);
+
+        match reply {
+            Control::Ok => {}
+            // Dropping `server` here is what unlinks the one-shot name: a refused attach
+            // leaves nothing behind.
+            Control::Error { message } => return Err(message),
+            other => return Err(format!("unexpected reply: {}", other.kind())),
+        }
+
+        let accepted = tokio::task::spawn_blocking(move || server.accept())
+            .await
+            .map_err(|e| format!("the attach helper failed: {e}"))?;
+        let (events, hello) = accepted.map_err(|e| format!("attach: {e}"))?;
+
+        let (snapshot, commands) = match hello {
+            ChannelWire::Hello { snapshot, commands } => (snapshot, commands),
+            ChannelWire::Event(_) => {
+                return Err("the daemon sent an event instead of the handshake".to_string());
+            }
+        };
+
+        Ok(self.pump(channel, control.clone(), snapshot, commands, events))
+    }
+
+    /// Spawns the two blocking tasks that carry a view's traffic.
+    fn pump(
+        &self,
+        channel_id: uuid::Uuid,
+        control: ControlLink,
+        snapshot: ChannelSnapshot,
+        commands: ipc_channel::ipc::IpcSender<Command>,
+        events: ipc_channel::ipc::IpcReceiver<ChannelWire>,
+    ) -> CoreHandle {
+        let (cmd_tx, mut cmd_rx) = channel::<Command>(COMMAND_BUFFER);
         let (event_tx, event_rx) = channel::<CoreEvent>(EVENT_BUFFER);
-        let join = tokio::spawn(shuvarie_core::run(
-            config,
-            connections,
-            store,
-            startup,
-            self.config_path.clone(),
-            None,
-            std::sync::Arc::new(permissions),
-            grants,
-            scenes,
-            cmd_rx,
-            event_tx,
-        ));
-        Ok(CoreHandle {
+
+        // Commands: tokio queue → typed channel. Ends when every sender is dropped,
+        // which drops the IPC sender and closes the daemon's receiver with it.
+        let forwarder = tokio::task::spawn_blocking(move || {
+            while let Some(command) = cmd_rx.blocking_recv() {
+                if commands.send(command).is_err() {
+                    // The daemon is gone; ending drops the sender, and the App learns
+                    // from its own failed sends.
+                    return;
+                }
+            }
+        });
+
+        // Events: typed channel → tokio queue. Ends when the daemon closes the stream,
+        // which is a detach or a shutdown.
+        let reader = tokio::task::spawn_blocking(move || {
+            loop {
+                match events.recv() {
+                    Ok(ChannelWire::Event(event)) => {
+                        if event_tx.blocking_send(event).is_err() {
+                            return;
+                        }
+                    }
+                    // The handshake is consumed by `attach`; a second one is a protocol
+                    // bug, and skipping it is the harmless reading.
+                    Ok(ChannelWire::Hello { .. }) => continue,
+                    Err(_) => return,
+                }
+            }
+        });
+
+        CoreHandle {
             cmd_tx,
             event_rx,
-            root,
-            join,
-        })
-    }
-
-    /// The grants `root` runs under: its recorded trust decision, else the
-    /// startup workspace's. Never prompts and never writes.
-    fn grants_for(&self, root: &Path) -> Result<TrustGrants, String> {
-        let file = TrustFile::load().map_err(|e| format!("trusts: {e}"))?;
-        Ok(file
-            .lookup_record(root)
-            .map(|record| record.grants.clone())
-            .unwrap_or_else(|| self.fallback_grants.clone()))
-    }
-
-    /// The config chain `root` runs under: the explicit `--config` file when one
-    /// was given, else the chain discovered from the tab's own directory.
-    fn config_for(&self, root: &Path, grants: &TrustGrants) -> Result<Config, String> {
-        match &self.config_path {
-            Some(path) => Config::load_explicit(path),
-            None => Config::load_trusted(root, grants),
+            root: snapshot.workspace,
+            view: View {
+                channel: channel_id,
+                control,
+                tasks: vec![forwarder, reader],
+            },
         }
-        .map_err(|e| format!("config: {e}"))
     }
+}
+
+/// Sends one request and reads its reply.
+async fn exchange(client: &mut Client, message: &Control) -> Result<Control, String> {
+    client.request(message.clone()).await?;
+    client.read().await
 }
 
 #[cfg(test)]
@@ -204,116 +532,259 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use shuvarie_server::{Dirs, RunOptions, run_foreground};
 
-    /// How long a spawned core gets to report its startup before the test calls
-    /// it stuck (the cores announce these immediately; the slack is for a loaded
-    /// machine, not for real work).
-    const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How long a test waits for a daemon to bind, or for an event to arrive.
+    const PATIENCE: Duration = Duration::from_secs(30);
 
-    /// Seeds one custom command in `root`. The roster is loaded from
-    /// `<root>/.shuvarie/commands`, so which commands a core reports is a direct
-    /// probe of the root it resolved.
-    fn seed_command(root: &Path, command: &str) {
-        let dir = root
-            .join(shuvarie_core::WORKSPACE_DIR_NAME)
-            .join("commands")
-            .join(command);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("command.md"), "Do the thing.\n").unwrap();
+    /// A daemon on its own socket, lock and data dir, plus the workspace its channels
+    /// live in. Both are temp dirs, so no test touches a real install.
+    struct Daemon {
+        socket: PathBuf,
+        config: PathBuf,
+        data: tempfile::TempDir,
+        runtime: tempfile::TempDir,
+        task: tokio::task::JoinHandle<Result<(), String>>,
     }
 
-    /// A spawner reading an explicit empty config, so a test never picks up the
-    /// user's config chain, registries, or skills. The store is pinned into
-    /// `data` so the test never writes to (or reads from) the real data dir.
-    fn spawner(dir: &Path, data: &Path) -> CoreSpawner {
-        let config = dir.join("config.kdl");
-        let store = data.join("data.db");
-        std::fs::write(&config, format!("db {{ path \"{}\" }}\n", store.display())).unwrap();
-        CoreSpawner::new(Some(config), TrustGrants::all(), false)
-    }
-
-    /// The command names the core reports at startup.
-    async fn commands_of(core: &mut CoreHandle) -> Vec<String> {
-        loop {
-            let event = tokio::time::timeout(STARTUP_TIMEOUT, core.event_rx.recv())
-                .await
-                .expect("the core reports its startup")
-                .expect("the core is running");
-            if let CoreEvent::CustomCommandsLoaded { commands, .. } = event {
-                return commands.into_iter().map(|command| command.name).collect();
+    impl Daemon {
+        async fn start(workspace: &Path) -> Self {
+            let data = tempfile::tempdir().unwrap();
+            let runtime = tempfile::tempdir().unwrap();
+            let socket = runtime.path().join("server.sock");
+            // An empty config, in the daemon's data dir: a channel spawned here must not
+            // pick up the developer's config chain.
+            let config = data.path().join("config.kdl");
+            std::fs::write(&config, "").unwrap();
+            let options = RunOptions {
+                config_path: Some(config.clone()),
+                transient: false,
+                db: shuvarie_core::DbConfig::default(),
+                dirs: Some(Dirs {
+                    socket: socket.clone(),
+                    lock: runtime.path().join("server.lock"),
+                    data_dir: data.path().to_path_buf(),
+                }),
+            };
+            let task = tokio::spawn(run_foreground(options));
+            let deadline = std::time::Instant::now() + PATIENCE;
+            while !socket.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the daemon never bound {}",
+                    socket.display()
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            let _ = workspace;
+            Self {
+                socket,
+                config,
+                data,
+                runtime,
+                task,
+            }
+        }
+
+        /// A spawner pointed at this daemon, creating channels in its workspace under
+        /// its own config.
+        fn spawner(&self) -> CoreSpawner {
+            CoreSpawner::new(Some(self.config.clone()), TrustGrants::all(), false)
+                .with_socket(self.socket.clone())
+        }
+
+        async fn stop(self) {
+            if let Ok(mut client) = Client::connect_at(&self.socket).await {
+                let _ = client.shutdown(false).await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(10), self.task).await;
+            drop(self.runtime);
+            drop(self.data);
         }
     }
 
-    /// Two roots, two cores, one process: each resolves the workspace it was
-    /// spawned for, which is what makes a tab a separate agent.
-    #[tokio::test]
-    async fn each_core_resolves_the_workspace_it_was_spawned_for() {
-        let alpha = tempfile::TempDir::new().unwrap();
-        let beta = tempfile::TempDir::new().unwrap();
-        let config_dir = tempfile::TempDir::new().unwrap();
-        let data_dir = tempfile::TempDir::new().unwrap();
-        seed_command(alpha.path(), "alpha-only");
-        seed_command(beta.path(), "beta-only");
-        let spawner = spawner(config_dir.path(), data_dir.path());
-
-        let mut a = spawner
-            .spawn(alpha.path(), StartupChannel::None)
+    /// Waits for one event, or explains what the channel was doing instead.
+    async fn next_event(handle: &mut CoreHandle) -> CoreEvent {
+        tokio::time::timeout(PATIENCE, handle.event_rx.recv())
             .await
-            .unwrap();
-        let mut b = spawner
-            .spawn(beta.path(), StartupChannel::None)
-            .await
-            .unwrap();
-
-        assert_eq!(commands_of(&mut a).await, ["alpha-only"]);
-        assert_eq!(commands_of(&mut b).await, ["beta-only"]);
-
-        // The root is canonicalized, so it is the base the permission rules and
-        // the resolved tool paths share.
-        assert_eq!(a.root(), alpha.path().canonicalize().unwrap());
-        assert_eq!(b.root(), beta.path().canonicalize().unwrap());
-
-        a.shutdown().await.unwrap();
-        b.shutdown().await.unwrap();
+            .expect("the channel reports something")
+            .expect("the event stream is open")
     }
 
-    /// A tab pointed at somewhere that is not a usable directory is rejected with
-    /// the reason the user needs, instead of half-opening a session.
-    #[tokio::test]
-    async fn a_workspace_that_is_not_a_directory_is_rejected() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let data_dir = tempfile::TempDir::new().unwrap();
-        let spawner = spawner(dir.path(), data_dir.path());
+    /// The whole point of the client half: a spawn *attaches* to a daemon-hosted
+    /// channel, and the resulting handle carries traffic in both directions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_spawn_attaches_and_the_handle_carries_events() {
+        let workspace = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(workspace.path()).await;
+        let spawner = daemon.spawner();
 
-        let missing = dir.path().join("no-such-project");
-        let Err(error) = spawner.spawn(&missing, StartupChannel::None).await else {
-            panic!("a missing directory must not spawn a core");
-        };
-        assert!(error.contains("no-such-project"), "{error}");
+        let mut handle = spawner
+            .spawn(workspace.path(), StartupChannel::None)
+            .await
+            .expect("attach to a new channel");
 
-        let file = dir.path().join("a-file");
-        std::fs::write(&file, "x").unwrap();
-        let Err(error) = spawner.spawn(&file, StartupChannel::None).await else {
-            panic!("a file must not spawn a core");
-        };
-        assert!(error.contains("is not a directory"), "{error}");
-    }
-
-    /// A workspace with no recorded trust decision runs under the startup
-    /// workspace's grants: opening a tab never prompts.
-    #[tokio::test]
-    async fn an_unrecorded_workspace_inherits_the_startup_grants() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let workspace = tempfile::TempDir::new().unwrap();
-        let grants = TrustGrants::none();
-        let config = dir.path().join("config.kdl");
-        std::fs::write(&config, "").unwrap();
-        let spawner = CoreSpawner::new(Some(config), grants.clone(), false);
-
+        // The workspace came back from the daemon's snapshot, canonicalized.
         assert_eq!(
-            spawner.grants_for(workspace.path().canonicalize().unwrap().as_path()),
-            Ok(grants)
+            handle.root(),
+            std::fs::canonicalize(workspace.path()).unwrap()
         );
+        // And the channel exists in the daemon's catalogue under this id.
+        assert_ne!(handle.channel(), uuid::Uuid::nil());
+
+        // Events flow: the core announces a fresh session shortly after starting.
+        let first = next_event(&mut handle).await;
+        assert!(
+            !matches!(first, CoreEvent::Pong),
+            "the daemon's core speaks first"
+        );
+
+        // Commands flow too, in the other direction.
+        handle.cmd_tx.send(Command::Ping).await.unwrap();
+        loop {
+            if matches!(next_event(&mut handle).await, CoreEvent::Pong) {
+                break;
+            }
+        }
+
+        // Detaching leaves the channel hosted: the daemon still lists it.
+        let channel = handle.channel();
+        handle.shutdown().await.unwrap();
+        let mut client = Client::connect_at(&daemon.socket).await.unwrap();
+        let (_, channels) = client.catalogue(None, true).await.unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].id, channel);
+        assert!(channels[0].hosted, "a detached channel keeps its agent");
+
+        daemon.stop().await;
+    }
+
+    /// `-c`/`--current`: the most recent channel in the workspace, not a new one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resuming_the_most_recent_channel_reuses_it() {
+        let workspace = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(workspace.path()).await;
+        let spawner = daemon.spawner();
+
+        let first = spawner
+            .spawn(workspace.path(), StartupChannel::None)
+            .await
+            .unwrap();
+        let id = first.channel();
+        first.shutdown().await.unwrap();
+
+        let again = spawner
+            .spawn(workspace.path(), StartupChannel::MostRecent)
+            .await
+            .unwrap();
+        assert_eq!(again.channel(), id, "`-c` resumes rather than creates");
+        again.shutdown().await.unwrap();
+
+        daemon.stop().await;
+    }
+
+    /// A channel named by its readable handle resolves — the reason `--channel` accepts
+    /// a name at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_channel_resolves_by_its_readable_name() {
+        let workspace = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(workspace.path()).await;
+        let spawner = daemon.spawner();
+
+        let first = spawner
+            .spawn(workspace.path(), StartupChannel::None)
+            .await
+            .unwrap();
+        let id = first.channel();
+        first.shutdown().await.unwrap();
+        let name = shuvarie_db::channel_name(id);
+
+        let by_name = spawner.spawn_named(workspace.path(), &name).await.unwrap();
+        assert_eq!(by_name.channel(), id);
+        by_name.shutdown().await.unwrap();
+
+        // A name that names nothing is an error the user can act on, not a new channel.
+        let error = match spawner
+            .spawn_named(workspace.path(), "no-such-channel")
+            .await
+        {
+            Ok(_) => panic!("a name that names nothing must not create a channel"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no channel"), "{error}");
+
+        daemon.stop().await;
+    }
+
+    /// One controller per channel: a second controlling attach is refused with a
+    /// message — and, crucially, returns.
+    ///
+    /// Before the reply was read before the `accept`, this hung forever: the daemon
+    /// replies and never connects, so the one-shot server had nothing to accept. The
+    /// test is the regression guard for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_second_controlling_view_is_refused_rather_than_hanging() {
+        let workspace = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(workspace.path()).await;
+        let spawner = daemon.spawner();
+
+        let first = spawner
+            .spawn(workspace.path(), StartupChannel::None)
+            .await
+            .unwrap();
+        let id = first.channel();
+        let refused = tokio::time::timeout(
+            PATIENCE,
+            spawner.spawn(workspace.path(), StartupChannel::Channel(id)),
+        )
+        .await
+        .expect("a refusal must not hang");
+        match refused {
+            Ok(_) => panic!("a second controller must be refused"),
+            // Which refusal arrives depends on whether the second attach reuses this
+            // client's control connection: on it, the daemon answers "already attached";
+            // from another client, "already has a controlling view". Both are refusals,
+            // and both must come back rather than wait.
+            Err(message) => assert!(
+                message.contains("already attached") || message.contains("controlling view"),
+                "{message}"
+            ),
+        }
+
+        // The first view is untouched, and its channel keeps hosting.
+        first.shutdown().await.unwrap();
+
+        daemon.stop().await;
+    }
+
+    /// `/kill-server`'s path: the shutdown is acknowledged, and the socket is gone
+    /// afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shutting_the_server_down_is_acknowledged() {
+        let workspace = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(workspace.path()).await;
+        let spawner = daemon.spawner();
+        let handle = spawner
+            .spawn(workspace.path(), StartupChannel::None)
+            .await
+            .unwrap();
+        handle.shutdown().await.unwrap();
+
+        assert!(spawner.server_pid().await.is_some(), "a daemon answers");
+        spawner.shutdown_server(false).await.expect("acknowledged");
+
+        // The daemon unlinks its socket as it exits.
+        let deadline = std::time::Instant::now() + PATIENCE;
+        while daemon.socket.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server never released its socket"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(spawner.server_pid().await.is_none());
+        let _ = tokio::time::timeout(Duration::from_secs(10), daemon.task).await;
+        drop(daemon.runtime);
+        drop(daemon.data);
     }
 }

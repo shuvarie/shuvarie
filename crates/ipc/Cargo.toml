@@ -17,6 +17,7 @@ serde_json.workspace = true
 shuvarie-config.workspace = true
 shuvarie-core.workspace = true
 shuvarie-db.workspace = true
+shuvarie-llm.workspace = true
 thiserror = "2"
 tokio = { workspace = true, features = ["io-util"] }
 uuid.workspace = true

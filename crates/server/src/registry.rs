@@ -166,17 +166,21 @@ impl HostSpawner {
         root: &PathBuf,
         grants: &TrustGrants,
         startup: StartupChannel,
+        config_override: Option<PathBuf>,
     ) -> Result<Host, String> {
         let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
         if !root.is_dir() {
             return Err(format!("{} is not a directory", root.display()));
         }
-        let config = match &self.config_path {
+        // The client that creates a channel may name its own config file; that is the
+        // user's override for *that* channel, so it wins over the daemon's.
+        let config_path = config_override.or_else(|| self.config_path.clone());
+        let config = match &config_path {
             Some(path) => Config::load_explicit(path),
             None => Config::load_trusted(&root, grants),
         }
         .map_err(|e| format!("config: {e}"))?;
-        let scenes = Config::load_scenes(&config, &root, grants, self.config_path.as_deref())
+        let scenes = Config::load_scenes(&config, &root, grants, config_path.as_deref())
             .map_err(|e| format!("scenes: {e}"))?;
         let permissions = Permissions::build(&config.permissions, &root)
             .map_err(|e| format!("permissions: {e}"))?;
@@ -198,7 +202,7 @@ impl HostSpawner {
             connections,
             store,
             startup,
-            self.config_path.clone(),
+            config_path,
             None,
             Arc::new(permissions),
             grants.clone(),
