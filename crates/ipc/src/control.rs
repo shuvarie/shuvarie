@@ -22,13 +22,14 @@ use shuvarie_core::permissions::PermissionAnswer;
 
 /// The oldest protocol this build still understands.
 ///
-/// `1` was never released, so there is nothing to stay compatible with: `2` removed a
-/// dead `Event` variant (the per-channel lock, which no longer exists), and postcard's
-/// discriminant indices shifted with it.
-pub const PROTOCOL_MIN: u32 = 2;
+/// Neither `1` nor `2` was released, so there is nothing to stay compatible with: `2`
+/// removed a dead `Event` variant (the per-channel lock, which no longer exists) and `3`
+/// added the catalogue's `parent_id` plus view-state and relay messages. Postcard's
+/// discriminants shift with either kind of change, so both forced a bump.
+pub const PROTOCOL_MIN: u32 = 3;
 /// What this build speaks. A change to a typed-stream type is a bump here, because
 /// postcard is not self-describing and "same protocol" has to mean "same schema".
-pub const PROTOCOL_MAX: u32 = 2;
+pub const PROTOCOL_MAX: u32 = 3;
 
 /// How a client is attached to a channel.
 ///
@@ -117,6 +118,10 @@ pub struct ChannelEntry {
     pub title: String,
     /// The workspace this channel belongs to, as stored (canonicalized).
     pub workspace: PathBuf,
+    /// Set for a child channel (a worker, or `/send`-spawned work): the picker draws it
+    /// indented under this parent rather than as a sibling.
+    #[serde(default)]
+    pub parent_id: Option<uuid::Uuid>,
     /// `root` or `worker`.
     pub kind: String,
     /// `ask`, `allow` or `deny`.
@@ -187,6 +192,29 @@ pub enum Control {
     Detach {
         channel: uuid::Uuid,
     },
+    /// Record this client's strip order: the first channel is position 0.
+    ///
+    /// View state is the client's, so the order is a fact about *this* client — but the
+    /// only durable place to keep it is the daemon's database, and the client never opens
+    /// that. Sending the whole order (rather than one "moved" message) means a
+    /// disagreement is impossible: the last client to act wins, entirely.
+    SetStrip {
+        channels: Vec<uuid::Uuid>,
+    },
+    /// This client's strip, in order: what a restart restores.
+    Strip,
+    /// Deliver a message into another channel's agent.
+    ///
+    /// `to` is resolved by the *client* from the catalogue (it has the names), so the
+    /// server never guesses between two channels with one handle. `from` is only a label
+    /// for the receiving channel's transcript; nothing routes a reply back, which is what
+    /// keeps this from being a way for two agents to ping-pong unprompted.
+    SendTo {
+        #[serde(default)]
+        from: Option<uuid::Uuid>,
+        to: uuid::Uuid,
+        text: String,
+    },
     /// Answer a channel's pending permission ask.
     ///
     /// The ask itself arrives as `Event::PermissionRequested` on the typed stream, so this
@@ -240,6 +268,9 @@ pub enum Control {
         channel: uuid::Uuid,
         path: PathBuf,
     },
+    StripReply {
+        channels: Vec<uuid::Uuid>,
+    },
     Detached {
         channel: uuid::Uuid,
     },
@@ -275,6 +306,9 @@ impl Control {
             Control::CreateChannel { .. } => "create_channel",
             Control::Attach { .. } => "attach",
             Control::Detach { .. } => "detach",
+            Control::SetStrip { .. } => "set_strip",
+            Control::Strip => "strip",
+            Control::SendTo { .. } => "send_to",
             Control::PermissionDecide { .. } => "permission_decide",
             Control::ImportSession { .. } => "import_session",
             Control::ExportChannel { .. } => "export_channel",
@@ -285,6 +319,7 @@ impl Control {
             Control::CatalogueReply { .. } => "catalogue_reply",
             Control::Created { .. } => "created",
             Control::Exported { .. } => "exported",
+            Control::StripReply { .. } => "strip_reply",
             Control::Detached { .. } => "detached",
             Control::StatusReply { .. } => "status_reply",
             Control::Vacuumed { .. } => "vacuumed",
@@ -305,6 +340,9 @@ impl Control {
                 | Control::CreateChannel { .. }
                 | Control::Attach { .. }
                 | Control::Detach { .. }
+                | Control::SetStrip { .. }
+                | Control::Strip
+                | Control::SendTo { .. }
                 | Control::PermissionDecide { .. }
                 | Control::ImportSession { .. }
                 | Control::ExportChannel { .. }
@@ -350,6 +388,15 @@ mod tests {
                 events: "shuvarie-one-shot-xyz".into(),
             },
             Control::Detach { channel },
+            Control::SetStrip {
+                channels: vec![channel],
+            },
+            Control::Strip,
+            Control::SendTo {
+                from: Some(channel),
+                to: channel,
+                text: "hello".into(),
+            },
             Control::PermissionDecide {
                 channel,
                 ask: 7,
@@ -387,6 +434,7 @@ mod tests {
                     name: "brisk-falcon".into(),
                     title: "t".into(),
                     workspace: PathBuf::from("/w"),
+                    parent_id: None,
                     kind: "root".into(),
                     approval: "ask".into(),
                     updated_at_ms: 3,
@@ -400,6 +448,7 @@ mod tests {
                     name: "n".into(),
                     title: "t".into(),
                     workspace: PathBuf::from("/w"),
+                    parent_id: None,
                     kind: "root".into(),
                     approval: "ask".into(),
                     updated_at_ms: 0,
@@ -453,6 +502,9 @@ mod tests {
                     | Control::CreateChannel { .. }
                     | Control::Attach { .. }
                     | Control::Detach { .. }
+                    | Control::SetStrip { .. }
+                    | Control::Strip
+                    | Control::SendTo { .. }
                     | Control::PermissionDecide { .. }
                     | Control::ImportSession { .. }
                     | Control::ExportChannel { .. }

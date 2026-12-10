@@ -544,6 +544,127 @@ async fn export_and_import_go_through_the_daemon() {
     daemon.stop().await;
 }
 
+/// The strip round-trips through the daemon, and a child channel reaches the catalogue with
+/// its parent named.
+///
+/// These are the two halves of "channels as a place": the client can ask what it had open,
+/// and a channel created under another one shows up as a child rather than a sibling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_strip_round_trips_and_children_list_under_their_parent() {
+    let root = workspace();
+    let daemon = Daemon::start().await;
+    let mut client = daemon.client().await;
+
+    // A function rather than a closure: `Client` is not `Clone`, and the borrow it would
+    // capture cannot outlive one call.
+    async fn create(
+        client: &mut Client,
+        workspace: &std::path::Path,
+        parent: Option<uuid::Uuid>,
+    ) -> shuvarie_ipc::ChannelEntry {
+        client
+            .request(Control::CreateChannel {
+                workspace: workspace.to_path_buf(),
+                config: None,
+                grants: shuvarie_config::TrustGrants::all(),
+                transient: false,
+                parent,
+                approval: shuvarie_db::ApprovalPolicy::Ask,
+            })
+            .await
+            .unwrap();
+        match client.read().await.unwrap() {
+            Control::Created { channel } => channel,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+
+    let parent_channel = create(&mut client, root.path(), None).await;
+    let sibling = create(&mut client, root.path(), None).await;
+    let child = create(&mut client, root.path(), Some(parent_channel.id)).await;
+
+    assert_eq!(
+        child.parent_id,
+        Some(parent_channel.id),
+        "the child names its parent"
+    );
+    assert_eq!(child.kind, "worker");
+    assert_eq!(
+        child.workspace, parent_channel.workspace,
+        "a child inherits its parent's project"
+    );
+
+    // The catalogue lists all three: a worker is addressable, so it must be listed.
+    let (_, channels) = client.catalogue(None, true).await.unwrap();
+    let ids: Vec<_> = channels.iter().map(|channel| channel.id).collect();
+    assert!(ids.contains(&parent_channel.id));
+    assert!(ids.contains(&sibling.id));
+    assert!(ids.contains(&child.id));
+
+    // An empty strip first, so the ordering assertion below cannot pass by accident.
+    client.request(Control::Strip).await.unwrap();
+    assert!(matches!(
+        client.read().await.unwrap(),
+        Control::StripReply { channels } if channels.is_empty()
+    ));
+
+    client
+        .request(Control::SetStrip {
+            channels: vec![sibling.id, child.id, parent_channel.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(client.read().await.unwrap(), Control::Ok);
+
+    client.request(Control::Strip).await.unwrap();
+    match client.read().await.unwrap() {
+        Control::StripReply { channels } => {
+            assert_eq!(channels, vec![sibling.id, child.id, parent_channel.id]);
+        }
+        other => panic!("unexpected reply: {other:?}"),
+    }
+
+    // A strip entry for a channel that does not exist is dropped, not fatal: the rest of the
+    // order still lands.
+    client
+        .request(Control::SetStrip {
+            channels: vec![uuid::Uuid::now_v7(), parent_channel.id],
+        })
+        .await
+        .unwrap();
+    assert_eq!(client.read().await.unwrap(), Control::Ok);
+    client.request(Control::Strip).await.unwrap();
+    assert!(matches!(
+        client.read().await.unwrap(),
+        Control::StripReply { channels } if channels == vec![parent_channel.id]
+    ));
+
+    daemon.stop().await;
+}
+
+/// `/send` into a channel nobody has heard of is refused with the name in the message, and
+/// an empty message is refused before anything is hosted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sending_to_an_unknown_channel_is_refused() {
+    let daemon = Daemon::start().await;
+    let mut client = daemon.client().await;
+
+    client
+        .request(Control::SendTo {
+            from: None,
+            to: uuid::Uuid::now_v7(),
+            text: "hello".into(),
+        })
+        .await
+        .unwrap();
+    match client.read().await.unwrap() {
+        Control::Error { message } => assert!(message.contains("no channel"), "{message}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    daemon.stop().await;
+}
+
 /// A permission answer is refused for a channel the client is not attached to, and for a
 /// view that is only watching.
 ///

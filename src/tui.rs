@@ -413,6 +413,28 @@ where
     let mut picker_wake;
     const PICKER_REFRESH: Duration = Duration::from_secs(2);
 
+    // Restoring the strip is the first thing the loop does, before it waits on anything: it
+    // is a handful of attaches the daemon answers from the database it already has, and a
+    // user who saw their tabs last time should see them now.
+    apply_loop_effect(
+        &mut app,
+        &mut views,
+        rat.backend_mut().terminal_mut(),
+        AppEffect::RestoreStrip,
+        &attachments,
+    )
+    .await;
+    // The catalogue is read at startup too, so the welcome screen can name the projects the
+    // user already has channels in — and so the first `/channels` does not open empty.
+    apply_loop_effect(
+        &mut app,
+        &mut views,
+        rat.backend_mut().terminal_mut(),
+        AppEffect::LoadCatalogue,
+        &attachments,
+    )
+    .await;
+
     let session_id = 'render_loop: loop {
         sync_window_title(
             rat.backend_mut().terminal_mut(),
@@ -665,6 +687,8 @@ async fn apply_loop_effect(
             // hands the screen to a neighbour as part of closing.
             apply_msg(app, terminal, Some(AppMessage::TabClosed { id }), &mut sink);
             views.detach(id).await;
+            // The strip shrank, and the order is what a restart restores.
+            let _ = app.update(AppMessage::SaveStrip);
         }
         AppEffect::ReadClipboard => {
             // Reading the clipboard shells out to `wl-paste`/`xclip`/`pngpaste`, so it
@@ -708,6 +732,106 @@ async fn apply_loop_effect(
                 }
             }
         }
+        AppEffect::LoadCatalogue => {
+            // The daemon answers from the one store it owns; the tabs only know the
+            // channels they happen to have open, which is the limitation this replaces.
+            match views.spawner.catalogue_all().await {
+                Ok((workspaces, channels)) => {
+                    apply_msg(
+                        app,
+                        terminal,
+                        Some(AppMessage::CatalogueLoaded {
+                            workspaces,
+                            channels,
+                        }),
+                        &mut sink,
+                    );
+                }
+                Err(error) => {
+                    // Nothing was showing yet, so there is nothing stale to clear: the
+                    // picker keeps showing "loading" until a later attempt succeeds, and the
+                    // error says why that attempt will not.
+                    apply_msg(
+                        app,
+                        terminal,
+                        Some(AppMessage::TabOpenFailed {
+                            root: PathBuf::from("catalogue"),
+                            error,
+                        }),
+                        &mut sink,
+                    );
+                }
+            }
+        }
+        AppEffect::RestoreStrip => {
+            // The strip belongs to this client, and the daemon keeps it because it owns the
+            // database. Restoring means attaching to each channel again — the agents are
+            // started (or revived from quiescence) on attach, exactly as `/open` would.
+            let saved = match views.spawner.strip().await {
+                Ok(saved) => saved,
+                // No daemon, no saved strip: the single tab the client opened is the strip.
+                Err(_) => return,
+            };
+            let open: Vec<uuid::Uuid> = app.strip();
+            // A cap: a crash that left twenty tabs behind should not start twenty agents
+            // before the first frame. The most recent eight are the ones worth having.
+            let order = saved.clone();
+            app.restoring = true;
+            for id in saved
+                .into_iter()
+                .filter(|id| !open.contains(id))
+                .take(MAX_RESTORED_TABS)
+            {
+                match views.spawner.attach(id).await {
+                    Ok(core) => {
+                        // Registering switches to the new tab; the user's own channel is
+                        // restored as active afterwards, so a restart does not land on a
+                        // tab they were not looking at.
+                        register_tab(app, views, terminal, &mut sink, core).await;
+                    }
+                    // A channel deleted since the last run is simply not restored; the strip
+                    // order it sends next will drop it too.
+                    Err(_) => continue,
+                }
+            }
+            if let Some(own) = app.session.session_id
+                && let Some(index) = app.strip().iter().position(|id| *id == own)
+            {
+                apply_msg(
+                    app,
+                    terminal,
+                    Some(AppMessage::TabSelected { index }),
+                    &mut sink,
+                );
+            }
+            // The restored tabs arrived in the order the attaches completed, which is the
+            // daemon's answer time and not the user's order. Put them back where they were.
+            apply_msg(
+                app,
+                terminal,
+                Some(AppMessage::StripRestored { order }),
+                &mut sink,
+            );
+            // The strip is whole again, so writes may resume — and one now records what the
+            // restore actually achieved (a channel since deleted is gone from it).
+            app.restoring = false;
+            let _ = app.update(AppMessage::SaveStrip);
+        }
+        AppEffect::SaveStrip { channels } => {
+            // Best-effort: losing the tab order costs the user a little surprise on the
+            // next start, which is not worth an error banner now.
+            let _ = views.spawner.set_strip(&channels).await;
+        }
+        AppEffect::SendTo { from, to, text } => {
+            if let Err(error) = views.spawner.send_to(from, &to, &text).await {
+                apply_msg(
+                    app,
+                    terminal,
+                    Some(AppMessage::SendFailed { error }),
+                    &mut sink,
+                );
+            }
+        }
         AppEffect::KillServer { force } => {
             // The daemon holds every agent, so this is the one effect that reaches
             // past the current channel. Its reply is the acknowledgement the design
@@ -736,6 +860,13 @@ async fn apply_loop_effect(
         _ => {}
     }
 }
+
+/// How many tabs a restart will reattach.
+///
+/// A crash that left twenty channels in the strip should not start twenty agents before the
+/// first frame is drawn. Eight is more than a strip holds comfortably at any terminal width;
+/// the rest stay in the catalogue and are one `/open` away.
+const MAX_RESTORED_TABS: usize = 8;
 
 /// Registers a freshly attached channel as a tab.
 ///
@@ -770,6 +901,9 @@ async fn register_tab(
     match app.take_opened_tab() {
         Some(id) => {
             views.add(id, core);
+            // The strip changed, so it is worth remembering: this is what makes a restart
+            // come back to the tabs the user was watching.
+            let _ = app.update(AppMessage::SaveStrip);
         }
         // The App refused the tab it just asked for; a channel with no tab behind it
         // has nothing to drive.
@@ -829,6 +963,10 @@ fn apply_msg(
                 | AppEffect::CloseTab { .. }
                 | AppEffect::ReadClipboard
                 | AppEffect::OpenChannel { .. }
+                | AppEffect::LoadCatalogue
+                | AppEffect::RestoreStrip
+                | AppEffect::SaveStrip { .. }
+                | AppEffect::SendTo { .. }
                 | AppEffect::KillServer { .. }),
             ) => deferred.push(effect),
             // Notifications never travel through the return slot; they are

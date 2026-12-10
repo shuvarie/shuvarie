@@ -225,6 +225,28 @@ pub enum AppMessage {
     SessionsLoaded {
         sessions: Vec<shuvarie_core::ChannelSummary>,
     },
+    /// The durable catalogue arrived (reply to [`AppEffect::LoadCatalogue`]).
+    ///
+    /// Unlike [`Self::SessionsLoaded`] this is not per-tab: the catalogue is everything in
+    /// every workspace, so whichever tab asked, the answer is about the whole install.
+    CatalogueLoaded {
+        workspaces: Vec<shuvarie_ipc::WorkspaceEntry>,
+        channels: Vec<shuvarie_ipc::ChannelEntry>,
+    },
+    /// A `/send` could not be delivered, reported on the tab that asked.
+    SendFailed {
+        error: String,
+    },
+    /// The strip changed: write its order so a restart restores it.
+    SaveStrip,
+    /// Reorder the strip to the saved order (reply to [`AppEffect::RestoreStrip`]).
+    StripRestored {
+        order: Vec<uuid::Uuid>,
+    },
+    /// Show the tab at this strip position (used when a restore must not steal focus).
+    TabSelected {
+        index: usize,
+    },
     /// The freshly loaded session tree for the `/tree` popup.
     SessionTree {
         session: shuvarie_core::Transcript,
@@ -354,6 +376,26 @@ pub enum AppEffect {
     OpenChannel {
         name: String,
     },
+    /// Read the daemon's durable catalogue: every channel, every project.
+    ///
+    /// The picker and the welcome screen both want it, and it is the daemon's to answer —
+    /// the client's tabs know only the channels they happen to have open.
+    LoadCatalogue,
+    /// Reopen the channels this client had in its strip last time it exited.
+    ///
+    /// Fired once at startup. A restore is a set of attaches, so it has to happen here
+    /// (the loop owns the spawner) and each one reports back like any other open.
+    RestoreStrip,
+    /// Record this client's strip order so a restart restores it.
+    SaveStrip {
+        channels: Vec<uuid::Uuid>,
+    },
+    /// Deliver a message into another channel's agent (`/send`).
+    SendTo {
+        from: uuid::Uuid,
+        to: String,
+        text: String,
+    },
 }
 
 pub struct App {
@@ -398,6 +440,17 @@ pub struct App {
     pub add_decision_provider_form: Option<AddDecisionProviderForm>,
     pub model_picker: ModelPicker,
     pub session_picker: SessionPicker,
+    /// The catalogue's recent projects, for the welcome screen's "where you were" list.
+    ///
+    /// Filled by [`AppMessage::CatalogueLoaded`]; empty until the first catalogue arrives,
+    /// which is why the welcome screen draws nothing rather than an empty box.
+    pub recent_projects: Vec<shuvarie_ipc::WorkspaceEntry>,
+    /// Set while the loop is reattaching the saved strip.
+    ///
+    /// The strip write is authoritative (a channel it omits is a closed view), so a partial
+    /// list sent mid-restore would delete the very rows being restored. The flag makes the
+    /// writes wait until the strip is whole again.
+    pub restoring: bool,
     pub tree_popup: TreePopup,
     pub scene_picker: scene::ScenePicker,
     pub variant_picker: variant::VariantPicker,
@@ -779,6 +832,8 @@ impl App {
             add_decision_provider_form: None,
             model_picker: ModelPicker::new(),
             session_picker: SessionPicker::new(),
+            recent_projects: Vec::new(),
+            restoring: false,
             tree_popup: TreePopup::new(),
             scene_picker: scene::ScenePicker::new(),
             variant_picker: variant::VariantPicker::new(),
@@ -2311,6 +2366,10 @@ impl App {
                         SessionPickerEffect::Close => {
                             self.close_overlay();
                         }
+                        SessionPickerEffect::LoadCatalogue => {
+                            self.refresh_sessions();
+                            return Some(AppEffect::LoadCatalogue);
+                        }
                     }
                 }
             }
@@ -2813,10 +2872,33 @@ impl App {
                 }
             }
             AppMessage::SessionsLoaded { sessions } => {
-                // The picker lists the sessions of *one* store, so it is filled by
-                // the tab that asked for it and by no other (see `foreground`).
-                if self.foreground() {
-                    self.session_picker.set_sessions(sessions);
+                // The picker reads the durable catalogue now, so this in-memory list has no
+                // one left to feed. It stays on the wire because the core still answers
+                // `ListSessions` for `shuvarie channels`' server-side path.
+                let _ = sessions;
+            }
+            AppMessage::CatalogueLoaded {
+                workspaces,
+                channels,
+            } => {
+                self.recent_projects = workspaces;
+                self.session_picker.set_catalogue(channels);
+            }
+            AppMessage::SendFailed { error } => {
+                self.session.update(SessionMessage::ShowError { error });
+            }
+            AppMessage::SaveStrip => {
+                return Some(AppEffect::SaveStrip {
+                    channels: self.strip(),
+                });
+            }
+            AppMessage::StripRestored { order } => {
+                self.reorder_strip(&order);
+            }
+            AppMessage::TabSelected { index } => {
+                if let Some(id) = self.tabs.get(index).map(|tab| tab.id) {
+                    self.save_scroll();
+                    self.set_active(id);
                 }
             }
             AppMessage::SessionLoaded { id, title, session } => {
@@ -2836,7 +2918,7 @@ impl App {
                     // up with an empty screen.
                     let next = self
                         .foreground()
-                        .then(|| self.session_picker.session_after(id))
+                        .then(|| self.session_picker.channel_after(id))
                         .flatten();
                     if let Some(rid) = next {
                         self.session.update(SessionMessage::Reset);
@@ -2852,6 +2934,7 @@ impl App {
                 } else {
                     if self.foreground() {
                         self.refresh_sessions();
+                        return Some(AppEffect::LoadCatalogue);
                     }
                 }
             }
@@ -3132,9 +3215,54 @@ impl App {
         }
     }
 
+    /// This client's strip, in order, as channel ids.
+    ///
+    /// What `/open` and `/new` change, and what a restart reads back: the strip is the
+    /// client's, so its order is written per client rather than per channel.
+    /// Sorts the strip into `order`, leaving tabs the order does not name where they are.
+    ///
+    /// A saved order is a hint about a *previous* run: a tab opened since (or one whose
+    /// channel was restored some other way) is not in it, and must not be dropped for that.
+    /// The sort is stable, so unnamed tabs keep their relative places at the end.
+    fn reorder_strip(&mut self, order: &[uuid::Uuid]) {
+        let rank = |app: &Self, tab: &tabs::View| -> usize {
+            let id = if tab.id == app.active {
+                app.session.session_id
+            } else {
+                tab.screen.as_ref().and_then(|screen| screen.session_id)
+            };
+            id.and_then(|id| order.iter().position(|saved| *saved == id))
+                .unwrap_or(usize::MAX)
+        };
+        // Sorting by a key that borrows `self` needs the ranks computed first.
+        let ranks: Vec<usize> = self.tabs.iter().map(|tab| rank(self, tab)).collect();
+        let mut indexed: Vec<(usize, tabs::View)> =
+            ranks.into_iter().zip(self.tabs.drain(..)).collect();
+        indexed.sort_by_key(|(rank, _)| *rank);
+        self.tabs = indexed.into_iter().map(|(_, tab)| tab).collect();
+    }
+
+    pub fn strip(&self) -> Vec<uuid::Uuid> {
+        if self.restoring {
+            return Vec::new();
+        }
+        self.tabs
+            .iter()
+            .filter_map(|tab| {
+                // A tab learns which channel it is attached to from its attach snapshot,
+                // so one that has not loaded yet has no id to save. It is skipped rather
+                // than guessed at, and the next strip change writes it in.
+                if tab.id == self.active {
+                    self.session.session_id
+                } else {
+                    tab.screen.as_ref().and_then(|screen| screen.session_id)
+                }
+            })
+            .collect()
+    }
+
     fn refresh_sessions(&mut self) {
         self.session_picker.loading = true;
-        self.ctx.send(shuvarie_core::Command::ListSessions);
     }
 
     /// Opens the variant selector, or with an argument (`/variant <name>`)
@@ -3500,6 +3628,10 @@ impl App {
                 self.session_picker.open(self.session.session_id);
                 self.refresh_sessions();
                 self.overlay = Overlay::SessionPicker;
+                // The catalogue is the daemon's, so this is an effect rather than a core
+                // command: asking the core would list only the channels of the one store
+                // behind the tab, which is exactly the limitation this replaces.
+                return Some(AppEffect::LoadCatalogue);
             }
             CommandAction::OpenTree => {
                 if self.session.session_id.is_none() {
@@ -3566,6 +3698,40 @@ impl App {
                     // reports the tab being closed rather than the one left.
                     return Some(AppEffect::CloseTab { id: self.active });
                 }
+            }
+            CommandAction::SendTo => {
+                // The sender is *this* channel: the message lands in another channel's
+                // transcript attributed to the one the user is looking at, which is what
+                // makes the reply land somewhere.
+                let Some(from) = self.session.session_id else {
+                    self.session.update(SessionMessage::ShowError {
+                        error: "no channel to send from; open one first".into(),
+                    });
+                    return None;
+                };
+                let Some(args) = args else {
+                    self.session.update(SessionMessage::ShowError {
+                        error: "/send needs a channel and a message: /send @name hello".into(),
+                    });
+                    return None;
+                };
+                // The channel is the first token; everything after it is the message, so the
+                // text keeps its own spacing and newlines.
+                let (to, text) = match args.trim_start().split_once(char::is_whitespace) {
+                    Some((to, text)) if !text.trim().is_empty() => (to.to_string(), text.trim()),
+                    _ => {
+                        self.session.update(SessionMessage::ShowError {
+                            error: "/send needs a message after the channel: /send @name hello"
+                                .into(),
+                        });
+                        return None;
+                    }
+                };
+                return Some(AppEffect::SendTo {
+                    from,
+                    to,
+                    text: text.to_string(),
+                });
             }
             CommandAction::KillServer => {
                 // Every attached channel's view state is persisted before the server
@@ -4038,7 +4204,7 @@ impl App {
             // Onboarding owns the whole screen: the session is not painted at
             // all, so there is nothing to fall back into until a provider is
             // configured.
-            self.welcome.view(frame, area);
+            self.welcome.view(frame, area, &self.recent_projects);
             match self.welcome.stage {
                 WelcomeStage::AddProvider => {
                     if let Some(form) = &self.add_provider_form {
@@ -7193,7 +7359,7 @@ mod tests {
                 sessions: vec![summary("theirs")],
             },
         ));
-        assert!(app.session_picker.sessions.is_empty());
+        assert!(app.session_picker.channels.is_empty());
         assert!(!app.tree_popup.open);
     }
 

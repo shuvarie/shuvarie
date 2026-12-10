@@ -19,6 +19,15 @@ use tokio::sync::Mutex;
 
 use crate::registry::Registry;
 
+/// A freshly created channel, with the project it actually landed in.
+///
+/// The workspace comes back rather than being assumed from the request: a child channel
+/// inherits its parent's project, which need not be the one the client named.
+pub struct Created {
+    pub id: uuid::Uuid,
+    pub workspace: PathBuf,
+}
+
 /// The durable catalogue, plus the live registry it decorates results from.
 #[derive(Clone)]
 pub struct Catalogue {
@@ -44,16 +53,18 @@ impl Catalogue {
     }
 
     /// The channels in `scope`, newest first, each marked hosted or not.
+    ///
+    /// Child channels are included: the picker groups them under their parent, and
+    /// `/send` has to be able to address one by handle. Filtering them out here would
+    /// make a worker conversation unreachable by name.
     pub async fn channels(&self, scope: &Scope) -> Result<Vec<ChannelEntry>, String> {
         let hosted: std::collections::HashSet<_> =
             self.registry.hosted_ids().await.into_iter().collect();
         let mut store = self.store.lock().await;
-        let summaries = store
-            .list_channels()
+        let rows = store
+            .catalogue_channels()
             .await
             .map_err(|e| format!("catalogue: {e}"))?;
-        let paths: std::collections::HashMap<_, _> =
-            workspace_paths(&mut store).await?.into_iter().collect();
 
         // A scoped listing compares canonicalized roots, because that is how the
         // workspace row stored its path: a client reaching a project through a
@@ -65,16 +76,16 @@ impl Catalogue {
             }
         };
 
-        Ok(summaries
+        Ok(rows
             .into_iter()
-            .filter_map(|summary| {
-                let workspace = paths.get(&summary.id).cloned().unwrap_or_default();
+            .filter_map(|row| {
+                let workspace = row.workspace.clone().unwrap_or_default();
                 if let Some(wanted) = &wanted
                     && workspace != *wanted
                 {
                     return None;
                 }
-                Some(entry(summary, workspace, &hosted))
+                Some(entry(row, &hosted))
             })
             .collect())
     }
@@ -102,22 +113,16 @@ impl Catalogue {
     pub async fn channel(&self, id: uuid::Uuid) -> Result<Option<ChannelEntry>, String> {
         let hosted = self.registry.is_hosted(id).await;
         let mut store = self.store.lock().await;
-        let Ok(stored) = store.load_channel(id).await else {
-            return Ok(None);
-        };
-        let paths = workspace_paths(&mut store).await?;
-        let workspace = paths.get(&id).cloned().unwrap_or_default();
-        Ok(Some(ChannelEntry {
-            id: stored.id,
-            name: shuvarie_db::channel_name(stored.id),
-            title: stored.title,
-            workspace,
-            kind: "root".to_string(),
-            approval: shuvarie_db::ApprovalPolicy::Ask.as_str().to_string(),
-            updated_at_ms: stored.updated_at.as_millisecond(),
-            message_count: stored.messages.len() as u64,
-            hosted,
-        }))
+        // Through the same query as the listing, so a `Created` reply cannot drift from
+        // what the picker will show a moment later — same fields, same conversions.
+        let rows = store
+            .catalogue_channels()
+            .await
+            .map_err(|e| format!("catalogue: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .find(|row| row.id == id)
+            .map(|row| entry(row, &[id].into_iter().filter(|_| hosted).collect())))
     }
 
     /// Creates a channel in the workspace at `root`, returning its id.
@@ -125,8 +130,9 @@ impl Catalogue {
     /// The workspace row is created on first sight, so a client can name a directory
     /// the server has never seen and get a channel in it.
     pub async fn create(&self, root: &Path, title: &str) -> Result<uuid::Uuid, String> {
-        self.create_with(root, title, shuvarie_db::ApprovalPolicy::Ask)
+        self.create_with(root, title, shuvarie_db::ApprovalPolicy::Ask, None)
             .await
+            .map(|created| created.id)
     }
 
     /// Creates a channel under an explicit approval policy.
@@ -139,19 +145,104 @@ impl Catalogue {
         root: &Path,
         title: &str,
         approval: shuvarie_db::ApprovalPolicy,
-    ) -> Result<uuid::Uuid, String> {
+        parent: Option<uuid::Uuid>,
+    ) -> Result<Created, String> {
         let mut store = self.store.lock().await;
+        if let Some(parent) = parent {
+            // A child inherits its parent's project: it is the same work, one level down.
+            let Some((workspace, path, _policy)) = store
+                .channel_placement(parent)
+                .await
+                .map_err(|e| format!("parent channel: {e}"))?
+            else {
+                return Err(format!("no channel {parent} to create a child of"));
+            };
+            let id = store
+                .create_worker_channel_in(workspace, title, None, None, parent, approval)
+                .await
+                .map_err(|e| format!("create child channel: {e}"))?;
+            return Ok(Created {
+                id,
+                workspace: path,
+            });
+        }
         let workspace = store
             .workspace_for(root)
             .await
             .map_err(|e| format!("workspace: {e}"))?;
-        store
+        let id = store
             .create_channel_in(workspace, title, None, None, None, approval)
             .await
-            .map_err(|e| format!("create channel: {e}"))
+            .map_err(|e| format!("create channel: {e}"))?;
+        Ok(Created {
+            id,
+            workspace: root.to_path_buf(),
+        })
+    }
+
+    /// Creates a child channel of `parent`, inheriting its workspace and approval policy.
+    ///
+    /// Inheritance is deliberate: a worker spawning a worker must not be able to widen its
+    /// own permission gate, so the parent's policy (and project) is the default and
+    /// `approval` only exists to *narrow* it.
+    pub async fn create_child(
+        &self,
+        parent: uuid::Uuid,
+        title: &str,
+        approval: Option<shuvarie_db::ApprovalPolicy>,
+    ) -> Result<uuid::Uuid, String> {
+        let mut store = self.store.lock().await;
+        let Some((workspace, _path, inherited)) = store
+            .channel_placement(parent)
+            .await
+            .map_err(|e| format!("parent channel: {e}"))?
+        else {
+            return Err(format!("no channel {parent} to create a child of"));
+        };
+        // `Ask` is the most restrictive interactive policy and `Deny` the most restrictive
+        // unattended one, so a child may only move towards `Deny` on its own.
+        let approval = match approval {
+            Some(shuvarie_db::ApprovalPolicy::Deny) => shuvarie_db::ApprovalPolicy::Deny,
+            _ => inherited,
+        };
+        store
+            .create_worker_channel_in(workspace, title, None, None, parent, approval)
+            .await
+            .map_err(|e| format!("create child channel: {e}"))
     }
 
     /// A channel's approval policy, for the daemon to carry into its host.
+    /// Records this client's strip order.
+    pub async fn set_strip(&self, channels: &[uuid::Uuid]) -> Result<(), String> {
+        let mut store = self.store.lock().await;
+        store
+            .set_strip(channels)
+            .await
+            .map_err(|e| format!("strip: {e}"))
+    }
+
+    /// This client's strip order, as channel ids.
+    /// This client's stored scroll for one channel, or "at the bottom".
+    pub async fn scroll_of(
+        &self,
+        channel: uuid::Uuid,
+    ) -> Result<shuvarie_db::StoredScroll, String> {
+        let mut store = self.store.lock().await;
+        store
+            .view_scroll(channel)
+            .await
+            .map_err(|e| format!("scroll: {e}"))
+    }
+
+    pub async fn strip(&self) -> Result<Vec<uuid::Uuid>, String> {
+        let mut store = self.store.lock().await;
+        store
+            .channel_views()
+            .await
+            .map(|views| views.into_iter().map(|(channel, _)| channel).collect())
+            .map_err(|e| format!("strip: {e}"))
+    }
+
     pub async fn approval_of(
         &self,
         channel: uuid::Uuid,
@@ -243,40 +334,24 @@ impl Catalogue {
     }
 }
 
-/// Each listed channel's workspace path, from the channel rows themselves.
-///
-/// A second query rather than a join: `list_channels` already returns summaries and
-/// this keeps the store's API unchanged, at one extra pass over a few hundred rows.
-async fn workspace_paths(
-    store: &mut Store,
-) -> Result<std::collections::HashMap<uuid::Uuid, PathBuf>, String> {
-    let rows = store
-        .channel_workspace_paths()
-        .await
-        .map_err(|e| format!("catalogue: {e}"))?;
-    Ok(rows
-        .into_iter()
-        .map(|(channel, path)| (channel, PathBuf::from(path)))
-        .collect())
-}
-
 fn entry(
-    summary: shuvarie_db::ChannelSummary,
-    workspace: PathBuf,
+    row: shuvarie_db::CatalogueChannel,
     hosted: &std::collections::HashSet<uuid::Uuid>,
 ) -> ChannelEntry {
     ChannelEntry {
-        id: summary.id,
-        name: shuvarie_db::channel_name(summary.id),
-        title: summary.title,
-        workspace,
-        kind: "root".to_string(),
-        // The store keeps the real policy; the summary does not carry it, so the listing
-        // reports the default. `ChannelEntry::approval` is a display string for the
-        // picker, and nothing makes a decision from it.
-        approval: shuvarie_db::ApprovalPolicy::Ask.as_str().to_string(),
-        updated_at_ms: summary.updated_at_epoch_ms,
-        message_count: summary.message_count,
-        hosted: hosted.contains(&summary.id),
+        id: row.id,
+        name: row.name,
+        title: row.title,
+        workspace: row.workspace.unwrap_or_default(),
+        parent_id: row.parent_id,
+        kind: match row.kind {
+            shuvarie_db::ChannelKind::Root => "root",
+            shuvarie_db::ChannelKind::Worker => "worker",
+        }
+        .to_string(),
+        approval: row.approval.as_str().to_string(),
+        updated_at_ms: row.updated_at_ms,
+        message_count: row.message_count,
+        hosted: hosted.contains(&row.id),
     }
 }

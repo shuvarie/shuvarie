@@ -49,10 +49,12 @@ pub enum CommandAction {
     KillServer,
     /// Attach to an existing channel, by id or by its readable handle.
     OpenChannel,
+    /// `/send <channel> <text>`: deliver a message into another channel's agent.
+    SendTo,
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 35] = [
+    pub const ALL: [CommandAction; 36] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -88,6 +90,7 @@ impl CommandAction {
         CommandAction::Quit,
         CommandAction::KillServer,
         CommandAction::OpenChannel,
+        CommandAction::SendTo,
     ];
 
     pub fn slash_name(self) -> &'static str {
@@ -127,6 +130,7 @@ impl CommandAction {
             CommandAction::Quit => "quit",
             CommandAction::KillServer => "kill-server",
             CommandAction::OpenChannel => "open",
+            CommandAction::SendTo => "send",
         }
     }
 
@@ -140,6 +144,10 @@ impl CommandAction {
                 | CommandAction::EditTitle
                 | CommandAction::Export
                 | CommandAction::NewTab
+                // `/open brisk-falcon` named a channel in help but had no `takes_args`, so
+                // the argument was refused before the handler could read it.
+                | CommandAction::OpenChannel
+                | CommandAction::SendTo
                 | CommandAction::McpReconnect
                 | CommandAction::OpenScenePicker
                 | CommandAction::OpenVariantPicker
@@ -385,6 +393,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "Open channel",
             "Attach to an existing channel by id or name",
             CommandAction::OpenChannel,
+        ),
+        CommandEntry::builtin(
+            "Send to channel",
+            "Deliver a message into another channel's agent (`/send @name text`)",
+            CommandAction::SendTo,
         ),
     ]
 }

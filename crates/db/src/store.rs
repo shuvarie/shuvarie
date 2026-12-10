@@ -59,6 +59,42 @@ pub struct ChannelSummary {
     pub in_use: bool,
 }
 
+/// What [`Store::insert_channel`] needs to write a row.
+///
+/// A struct rather than seven positional arguments: `provider`, `model` and `scene` are all
+/// `Option<&str>` and sit in a row where transposing two of them still compiles.
+struct NewChannel<'a> {
+    title: &'a str,
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+    scene: Option<&'a str>,
+    kind: ChannelKind,
+    parent_id: Option<uuid::Uuid>,
+    approval: ApprovalPolicy,
+}
+
+/// A channel as the catalogue lists it: everything a picker draws, and nothing it has
+/// to ask for separately.
+///
+/// Deliberately wider than [`ChannelSummary`], which is what the *core* sends to the TUI
+/// while a turn is running. The catalogue is the durable view of everything that ever
+/// existed — across workspaces, children included — so it carries the fields a picker
+/// needs to group and chip rows: the parent, the kind, the approval policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogueChannel {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub title: String,
+    /// The project it belongs to; `None` when its workspace row is gone or unclaimed.
+    pub workspace: Option<std::path::PathBuf>,
+    /// Set for a child channel; the picker draws it indented under this parent.
+    pub parent_id: Option<uuid::Uuid>,
+    pub kind: ChannelKind,
+    pub approval: ApprovalPolicy,
+    pub updated_at_ms: i64,
+    pub message_count: u64,
+}
+
 /// A workspace as the catalogue lists it, with how many channels it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSummary {
@@ -845,7 +881,15 @@ impl Store {
         scene: Option<&str>,
     ) -> Result<uuid::Uuid> {
         let id = self
-            .insert_channel(title, provider, model, scene, ChannelKind::Root, None)
+            .insert_channel(NewChannel {
+                title,
+                provider,
+                model,
+                scene,
+                kind: ChannelKind::Root,
+                parent_id: None,
+                approval: ApprovalPolicy::Ask,
+            })
             .await?;
         self.claim_channel(id).await?;
         Ok(id)
@@ -858,37 +902,92 @@ impl Store {
         model: Option<&str>,
         parent_id: uuid::Uuid,
     ) -> Result<uuid::Uuid> {
-        self.insert_channel(
+        self.insert_channel(NewChannel {
             title,
             provider,
             model,
-            None,
-            ChannelKind::Worker,
-            Some(parent_id),
-        )
+            scene: None,
+            kind: ChannelKind::Worker,
+            parent_id: Some(parent_id),
+            approval: ApprovalPolicy::Ask,
+        })
         .await
     }
 
-    async fn insert_channel(
+    /// A child channel in an explicit workspace, under an explicit approval policy.
+    ///
+    /// The daemon's create-child path: it has the parent's workspace in hand and must not
+    /// re-derive it from `self.workspace`, because the parent may live in a project the
+    /// client is not standing in.
+    pub async fn create_worker_channel_in(
         &mut self,
+        workspace: uuid::Uuid,
         title: &str,
         provider: Option<&str>,
         model: Option<&str>,
-        scene: Option<&str>,
-        kind: ChannelKind,
-        parent_id: Option<uuid::Uuid>,
+        parent: uuid::Uuid,
+        approval: ApprovalPolicy,
     ) -> Result<uuid::Uuid> {
+        let id = uuid::Uuid::now_v7();
+        toasty::create!(Channel {
+            id,
+            name: channel_name(id),
+            title: title.to_string(),
+            workspace_id: workspace,
+            provider: provider.map(str::to_string),
+            model: model.map(str::to_string),
+            scene: None,
+            kind: ChannelKind::Worker,
+            parent_id: Some(parent),
+            approval,
+            last_active_at: jiff::Timestamp::now(),
+        })
+        .exec(&mut self.db)
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?;
+        Ok(id)
+    }
+
+    /// A channel's project and approval policy, for callers that need the row's
+    /// *placement* rather than its transcript.
+    ///
+    /// [`StoredChannel`] loads every message and tool call; a caller creating a child
+    /// channel needs two columns and should not pay for a transcript to get them.
+    pub async fn channel_placement(
+        &mut self,
+        id: uuid::Uuid,
+    ) -> Result<Option<(uuid::Uuid, std::path::PathBuf, ApprovalPolicy)>> {
+        let Some(channel) = Channel::filter_by_id(id)
+            .first()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let path = Workspace::filter_by_id(channel.workspace_id)
+            .first()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?
+            .map(|workspace| std::path::PathBuf::from(workspace.path))
+            .unwrap_or_default();
+        Ok(Some((channel.workspace_id, path, channel.approval)))
+    }
+
+    async fn insert_channel(&mut self, spec: NewChannel<'_>) -> Result<uuid::Uuid> {
         let id = uuid::Uuid::now_v7();
         let channel = toasty::create!(Channel {
             id,
             name: channel_name(id),
-            title: title.to_string(),
+            title: spec.title.to_string(),
             workspace_id: self.workspace.unwrap_or(UNCLAIMED_WORKSPACE),
-            provider: provider.map(|p| p.to_string()),
-            model: model.map(|m| m.to_string()),
-            scene: scene.map(|s| s.to_string()),
-            kind,
-            parent_id,
+            provider: spec.provider.map(|p| p.to_string()),
+            model: spec.model.map(|m| m.to_string()),
+            scene: spec.scene.map(|s| s.to_string()),
+            kind: spec.kind,
+            parent_id: spec.parent_id,
+            approval: spec.approval,
             last_active_at: jiff::Timestamp::now(),
         })
         .exec(&mut self.db)
@@ -1927,7 +2026,7 @@ impl Store {
     }
 
     /// This client's stored view of a channel, or the default when it has none.
-    async fn view_scroll(&mut self, id: uuid::Uuid) -> Result<StoredScroll> {
+    pub async fn view_scroll(&mut self, id: uuid::Uuid) -> Result<StoredScroll> {
         let client = self.client_key().to_string();
         let views = ChannelView::filter(ChannelView::fields().channel_id().eq(id))
             .exec(&mut self.db)
@@ -2185,5 +2284,129 @@ mod tests {
         assert_ne!(other_store.workspace_id(), store.workspace_id());
         assert!(data.path().join(GLOBAL_DB_FILE).exists());
         assert!(!Store::legacy_path_at(root.path()).exists());
+    }
+}
+impl Store {
+    /// Every channel, with everything a picker needs to draw it, newest first.
+    ///
+    /// Unlike [`Self::list_channels`] this is *not* limited to roots or to one workspace:
+    /// the catalogue is the "everything that ever existed" list, and a child channel is a
+    /// row like any other — the client groups it under its parent. Both the scope filter
+    /// and the hosted stamps are the daemon's business, so this is the raw, complete set.
+    ///
+    /// Message counts come from one `GROUP BY` rather than a query per channel: a picker
+    /// listing a few hundred channels would otherwise issue a few hundred round trips.
+    pub async fn catalogue_channels(&mut self) -> Result<Vec<CatalogueChannel>> {
+        let channels = Channel::all()
+            .latest_by(Channel::fields().updated_at())
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        let workspaces: HashMap<uuid::Uuid, String> = Workspace::all()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?
+            .into_iter()
+            .map(|workspace| (workspace.id, workspace.path))
+            .collect();
+        let counts = self.message_counts().await?;
+
+        Ok(channels
+            .into_iter()
+            .map(|channel| CatalogueChannel {
+                id: channel.id,
+                name: channel_name(channel.id),
+                title: channel.title,
+                // A channel whose workspace row is gone (or is the unclaimed one) has no
+                // project; the picker draws it under "no project" rather than a wrong one.
+                workspace: workspaces
+                    .get(&channel.workspace_id)
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::PathBuf::from),
+                parent_id: channel.parent_id,
+                kind: channel.kind,
+                approval: channel.approval,
+                updated_at_ms: channel.updated_at.as_millisecond(),
+                message_count: counts.get(&channel.id).copied().unwrap_or(0),
+            })
+            .collect())
+    }
+
+    /// Messages per channel, in one query.
+    ///
+    /// `COUNT(*) … GROUP BY` rather than the ORM's per-channel `count()`: the picker wants
+    /// every channel's count at once, and N round trips for N channels is the one thing
+    /// that would make the catalogue feel slow.
+    async fn message_counts(&mut self) -> Result<HashMap<uuid::Uuid, u64>> {
+        let rows =
+            toasty::sql::query("SELECT channel_id, COUNT(*) FROM messages GROUP BY channel_id")
+                .column_types([Type::Bytes, Type::I64])
+                .exec(&mut self.db)
+                .await
+                .map_err(|e| DbError::Query(e.to_string()))?;
+        let mut counts = HashMap::new();
+        for row in rows {
+            let toasty::stmt::Value::Record(fields) = row else {
+                continue;
+            };
+            let (Some(toasty::stmt::Value::Bytes(id)), Some(toasty::stmt::Value::I64(count))) =
+                (fields.first(), fields.get(1))
+            else {
+                continue;
+            };
+            if let Ok(bytes) = <[u8; 16]>::try_from(id.as_slice()) {
+                counts.insert(uuid::Uuid::from_bytes(bytes), *count as u64);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Rewrites this client's strip order: the first channel is position 0.
+    ///
+    /// Positions are the client's, not the channel's, so this replaces the order rather than
+    /// nudging it: the list is authoritative, and a channel it omits is no longer open in
+    /// this client's strip, so its view row goes with it.
+    ///
+    /// That row is also where scroll lives, so closing a tab deliberately discards where you
+    /// were in it. A *crash* does not: nothing sent a shorter list, so the row survived and
+    /// `/open` lands where you left off — which is the case the durable view state exists for.
+    pub async fn set_strip(&mut self, channels: &[uuid::Uuid]) -> Result<()> {
+        let client = self.client_key().to_string();
+        let mut keep: Vec<uuid::Uuid> = Vec::with_capacity(channels.len());
+        for (position, channel) in channels.iter().enumerate() {
+            toasty::sql::statement(
+                "INSERT INTO channel_views \
+                 (channel_id, client_id, position, scroll_sticky, scroll_turn, scroll_row) \
+                 VALUES (?1, ?2, ?3, 1, NULL, NULL) \
+                 ON CONFLICT (channel_id, client_id) DO UPDATE SET position = excluded.position",
+            )
+            .bind_typed(channel.as_bytes().to_vec(), db::Type::Blob)
+            .bind_typed(client.clone(), db::Type::Text)
+            .bind_typed(position as u64, db::Type::UnsignedInteger(8))
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+            keep.push(*channel);
+        }
+        // One delete for the whole tail rather than one per channel: the set that is *not*
+        // in the list is what has to go, and SQL says that better than a loop does.
+        let placeholders: Vec<String> = (0..keep.len()).map(|i| format!("?{}", i + 2)).collect();
+        let not_in = if placeholders.is_empty() {
+            "1 = 1".to_string()
+        } else {
+            format!("channel_id NOT IN ({})", placeholders.join(", "))
+        };
+        let mut delete = toasty::sql::statement(format!(
+            "DELETE FROM channel_views WHERE client_id = ?1 AND {not_in}"
+        ))
+        .bind_typed(client, db::Type::Text);
+        for channel in &keep {
+            delete = delete.bind_typed(channel.as_bytes().to_vec(), db::Type::Blob);
+        }
+        delete
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        Ok(())
     }
 }

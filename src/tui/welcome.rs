@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Alignment;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
+use shuvarie_ipc::WorkspaceEntry;
 use termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
 
 use super::theme;
@@ -173,13 +174,15 @@ impl Welcome {
         }
     }
 
-    pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
+    /// Paints the welcome. `recent` is the catalogue's recent-projects list, which the App
+    /// owns: the welcome screen shows it but never fetches it.
+    pub fn view(&self, frame: &mut Frame<'_>, area: Rect, recent: &[WorkspaceEntry]) {
         if !self.open {
             return;
         }
         match self.stage {
             WelcomeStage::Intro => art::view(frame, area, self.age(), CONTINUE_CAPTION),
-            WelcomeStage::AllSet => self.view_all_set(frame, area),
+            WelcomeStage::AllSet => self.view_all_set(frame, area, recent),
             // The form and the picker paint themselves fullscreen; the welcome
             // only owns the pages between them.
             WelcomeStage::AddProvider | WelcomeStage::ModelPicker => {}
@@ -187,11 +190,11 @@ impl Welcome {
     }
 
     /// The closing page: onboarding is done, one key press from the session.
-    fn view_all_set(&self, frame: &mut Frame<'_>, area: Rect) {
+    fn view_all_set(&self, frame: &mut Frame<'_>, area: Rect, recent: &[WorkspaceEntry]) {
         let buf = frame.buffer_mut();
         buf.set_style(area, Style::new().bg(theme::bg()).fg(theme::text()));
 
-        let lines = [
+        let mut lines = vec![
             Line::from(Span::styled("✓", Style::new().fg(theme::success()))),
             Line::from(""),
             Line::from(Span::styled(
@@ -206,6 +209,29 @@ impl Welcome {
                 Style::new().fg(theme::text_muted()),
             )),
         ];
+        // The durable catalogue's answer to "where was I?": the projects that already have
+        // channels, newest activity first. On a first run there are none, and the page says
+        // nothing rather than drawing an empty shelf.
+        if !recent.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Your channels are waiting in",
+                Style::new().fg(theme::text_muted()),
+            )));
+            for workspace in recent.iter().take(3) {
+                let channels = match workspace.channel_count {
+                    1 => "1 channel".to_string(),
+                    count => format!("{count} channels"),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("  {} ", workspace.name),
+                        Style::new().fg(theme::text()),
+                    ),
+                    Span::styled(channels, Style::new().fg(theme::text_muted())),
+                ]));
+            }
+        }
         let height = lines.len() as u16;
         let block = Rect::new(
             area.x,
@@ -213,7 +239,7 @@ impl Welcome {
             area.width,
             height,
         );
-        Paragraph::new(Vec::from(lines))
+        Paragraph::new(lines)
             .alignment(Alignment::Center)
             .render(block, buf);
     }
@@ -393,7 +419,7 @@ mod tests {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| welcome.view(frame, frame.area()))
+            .draw(|frame| welcome.view(frame, frame.area(), &[]))
             .unwrap();
         terminal.backend().buffer().clone()
     }

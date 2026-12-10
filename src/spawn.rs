@@ -423,6 +423,102 @@ impl CoreSpawner {
         }
     }
 
+    /// Every channel the daemon knows, with every project, for the picker and the
+    /// welcome screen.
+    ///
+    /// The durable catalogue rather than the running agents: what the user wants to see
+    /// when choosing a channel is everything that exists, hosted or not.
+    pub async fn catalogue_all(
+        &self,
+    ) -> Result<
+        (
+            Vec<shuvarie_ipc::WorkspaceEntry>,
+            Vec<shuvarie_ipc::ChannelEntry>,
+        ),
+        String,
+    > {
+        let control = self.control().await?;
+        match control
+            .request(Control::Catalogue {
+                workspace: None,
+                all: true,
+            })
+            .await?
+        {
+            Control::CatalogueReply {
+                workspaces,
+                channels,
+            } => Ok((workspaces, channels)),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
+    /// The strip this client had last time, as channel ids in order.
+    ///
+    /// Empty when the daemon has never seen this client, which is the first-run case and
+    /// means "no strip to restore" rather than an error.
+    pub async fn strip(&self) -> Result<Vec<uuid::Uuid>, String> {
+        let control = self.control().await?;
+        match control.request(Control::Strip).await? {
+            Control::StripReply { channels } => Ok(channels),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
+    /// Records this client's strip order, so a restart restores the tabs it was showing.
+    ///
+    /// Best-effort: a failed write costs the user their tab order on the *next* start, which
+    /// is not worth interrupting them for now.
+    pub async fn set_strip(&self, channels: &[uuid::Uuid]) -> Result<(), String> {
+        let control = self.control().await?;
+        match control
+            .request(Control::SetStrip {
+                channels: channels.to_vec(),
+            })
+            .await?
+        {
+            Control::Ok => Ok(()),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
+    /// Delivers a message into another channel's agent, for `/send`.
+    ///
+    /// The name is resolved here rather than by the daemon: the client has the catalogue,
+    /// and a handle that matches two channels must be an error rather than a guess.
+    pub async fn send_to(&self, from: uuid::Uuid, target: &str, text: &str) -> Result<(), String> {
+        let (_, channels) = self.catalogue_all().await?;
+        let target = target.trim_start_matches('@');
+        let mut matches = channels
+            .iter()
+            .filter(|channel| channel.name == target || channel.id.to_string() == target);
+        let Some(channel) = matches.next() else {
+            return Err(format!("no channel `{target}`; `/channels` lists them all"));
+        };
+        if matches.next().is_some() {
+            return Err(format!(
+                "`{target}` matches more than one channel; use the id from `/channels`"
+            ));
+        }
+        let to = channel.id;
+        let control = self.control().await?;
+        match control
+            .request(Control::SendTo {
+                from: Some(from),
+                to,
+                text: text.to_string(),
+            })
+            .await?
+        {
+            Control::Ok => Ok(()),
+            Control::Error { message } => Err(message),
+            other => Err(format!("unexpected reply: {}", other.kind())),
+        }
+    }
+
     async fn most_recent(&self, root: &Path) -> Result<Option<uuid::Uuid>, String> {
         // Newest first, so the first channel is the most recent — the same channel
         // `-c` meant before the split.
@@ -474,7 +570,8 @@ impl CoreSpawner {
     /// The one-shot name is created here and sent on the control plane, because a
     /// channel end cannot travel inside JSON: `IpcSender`'s `Serialize` impl only
     /// records a descriptor placeholder, while a name is a string.
-    async fn attach(&self, channel: uuid::Uuid) -> Result<CoreHandle, String> {
+    /// Attaches a controlling view to `channel`, hosting it if nothing does.
+    pub async fn attach(&self, channel: uuid::Uuid) -> Result<CoreHandle, String> {
         // A controlling attach is what a tab wants; if the channel already has one, the
         // daemon says so and the view joins as a watcher instead. Doing the fallback
         // here rather than making the user ask twice is the difference between "open

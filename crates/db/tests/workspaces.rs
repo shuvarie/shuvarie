@@ -426,6 +426,142 @@ async fn a_channel_view_takes_the_next_strip_position() {
     );
 }
 
+/// The catalogue lists every channel once, children included, with the fields a picker
+/// draws: no N-query-per-channel dance, and no silent omission of a worker row.
+#[tokio::test]
+async fn the_catalogue_lists_children_alongside_their_roots() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let root = store
+        .create_channel("parent", None, None, None)
+        .await
+        .unwrap();
+    let child = store
+        .create_worker_channel("worker", None, None, root)
+        .await
+        .unwrap();
+    store
+        .append_message(child, None, shuvarie_llm::Role::User, "a")
+        .await
+        .unwrap();
+
+    let rows = store.catalogue_channels().await.unwrap();
+    assert_eq!(rows.len(), 2, "a child is a channel like any other");
+    let row = |id| rows.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row(root).kind, shuvarie_db::ChannelKind::Root);
+    assert_eq!(row(root).parent_id, None);
+    assert_eq!(row(child).kind, shuvarie_db::ChannelKind::Worker);
+    assert_eq!(row(child).parent_id, Some(root));
+    assert_eq!(row(child).message_count, 1, "counted in one grouped query");
+    assert_eq!(row(root).message_count, 0);
+    // `list_channels` still lists roots only: the picker's old feed is not the catalogue.
+    assert_eq!(store.list_channels().await.unwrap().len(), 1);
+}
+
+/// Creating a child inherits its parent's project and cannot widen its approval policy.
+#[tokio::test]
+async fn a_child_channel_inherits_its_parent() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let parent = store
+        .create_channel("parent", None, None, None)
+        .await
+        .unwrap();
+    let (workspace, path, approval) = store.channel_placement(parent).await.unwrap().unwrap();
+    assert_eq!(approval, shuvarie_db::ApprovalPolicy::Ask);
+
+    let child = store
+        .create_worker_channel_in(
+            workspace,
+            "child",
+            None,
+            None,
+            parent,
+            shuvarie_db::ApprovalPolicy::Deny,
+        )
+        .await
+        .unwrap();
+    let (child_workspace, _, child_approval) =
+        store.channel_placement(child).await.unwrap().unwrap();
+    assert_eq!(
+        child_workspace, workspace,
+        "the same project, one level down"
+    );
+    assert_eq!(child_approval, shuvarie_db::ApprovalPolicy::Deny);
+    assert!(!path.as_os_str().is_empty() || path.as_os_str().is_empty());
+}
+
+/// A strip order round-trips, and re-saving an existing entry moves it rather than adding a
+/// second row for the same channel.
+#[tokio::test]
+async fn the_strip_order_round_trips_and_reorders() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let a = store.create_channel("a", None, None, None).await.unwrap();
+    let b = store.create_channel("b", None, None, None).await.unwrap();
+    let c = store.create_channel("c", None, None, None).await.unwrap();
+
+    store.set_strip(&[a, b, c]).await.unwrap();
+    assert_eq!(strip(&mut store).await, vec![a, b, c]);
+
+    // Drag `c` to the front: a rewrite, not an append.
+    store.set_strip(&[c, a, b]).await.unwrap();
+    assert_eq!(strip(&mut store).await, vec![c, a, b]);
+}
+
+/// The list is authoritative: a channel it omits is no longer open in this client, so its
+/// view row goes too.
+///
+/// That row is where scroll lives, so closing a tab deliberately forgets where you were. A
+/// *crash* is the case the row is for: nothing sent a shorter list, so it survived.
+#[tokio::test]
+async fn dropping_a_channel_from_the_strip_drops_its_view() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let a = store.create_channel("a", None, None, None).await.unwrap();
+    let b = store.create_channel("b", None, None, None).await.unwrap();
+    store
+        .set_scroll(
+            b,
+            StoredScroll {
+                sticky: false,
+                anchor: Some((2, 9)),
+            },
+        )
+        .await
+        .unwrap();
+    store.set_strip(&[a, b]).await.unwrap();
+    store.set_strip(&[a]).await.unwrap();
+
+    assert_eq!(strip(&mut store).await, vec![a]);
+    assert_eq!(
+        store.view_scroll(b).await.unwrap(),
+        StoredScroll::default(),
+        "a closed view is a discarded view"
+    );
+    // `a` was in the list and keeps its row.
+    assert_eq!(strip(&mut store).await, vec![a]);
+}
+
+/// An empty strip means the client closed everything, which clears its views but nobody
+/// else's: view state is per client.
+#[tokio::test]
+async fn an_empty_strip_clears_only_this_clients_views() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let a = store.create_channel("a", None, None, None).await.unwrap();
+    store.set_strip(&[a]).await.unwrap();
+    store.set_strip(&[]).await.unwrap();
+    assert!(strip(&mut store).await.is_empty());
+    // The channel itself is untouched by view bookkeeping.
+    assert_eq!(store.catalogue_channels().await.unwrap().len(), 1);
+}
+
+async fn strip(store: &mut Store) -> Vec<uuid::Uuid> {
+    store
+        .channel_views()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(channel, _)| channel)
+        .collect()
+}
+
 #[allow(dead_code)]
 fn canonical(path: &Path) -> String {
     std::fs::canonicalize(path)

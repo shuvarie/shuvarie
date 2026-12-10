@@ -178,7 +178,10 @@ where
             grants,
             config,
             approval,
-            ..
+            parent,
+            // Transience is a daemon-wide option (`server --transient`), not a per-request
+            // one: a channel cannot be in-memory in a daemon whose store is on disk.
+            transient: _,
         } => {
             if connection.protocol == 0 {
                 let _ = reply(
@@ -190,7 +193,60 @@ where
                 .await;
                 return false;
             }
-            let _ = create(stream, ctx, workspace, grants, config, approval).await;
+            let _ = create(stream, ctx, workspace, grants, config, approval, parent).await;
+            false
+        }
+
+        Control::SetStrip { channels } => {
+            // A strip entry the server has not seen is dropped rather than rejected: the
+            // client learned the id from the catalogue a moment ago, so the only way one is
+            // missing is a delete in between, and failing the whole order for that would
+            // lose the ordering of the rest.
+            let known: std::collections::HashSet<_> = ctx
+                .catalogue
+                .channels(&Scope::All)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|channel| channel.id)
+                .collect();
+            let channels: Vec<_> = channels
+                .into_iter()
+                .filter(|channel| known.contains(channel))
+                .collect();
+            match ctx.catalogue.set_strip(&channels).await {
+                Ok(()) => {
+                    let _ = reply(stream, Control::Ok).await;
+                }
+                Err(message) => {
+                    let _ = reply(stream, Control::Error { message }).await;
+                }
+            }
+            false
+        }
+
+        Control::Strip => {
+            match ctx.catalogue.strip().await {
+                Ok(channels) => {
+                    let _ = reply(stream, Control::StripReply { channels }).await;
+                }
+                Err(message) => {
+                    let _ = reply(stream, Control::Error { message }).await;
+                }
+            }
+            false
+        }
+
+        Control::SendTo { from, to, text } => {
+            let result = relay(ctx, from, to, text).await;
+            match result {
+                Ok(()) => {
+                    let _ = reply(stream, Control::Ok).await;
+                }
+                Err(message) => {
+                    let _ = reply(stream, Control::Error { message }).await;
+                }
+            }
             false
         }
 
@@ -298,6 +354,7 @@ where
         | Control::Created { .. }
         | Control::Exported { .. }
         | Control::Detached { .. }
+        | Control::StripReply { .. }
         | Control::StatusReply { .. }
         | Control::Vacuumed { .. }
         | Control::Ok
@@ -315,21 +372,26 @@ async fn create<S>(
     grants: TrustGrants,
     config: Option<PathBuf>,
     approval: shuvarie_db::ApprovalPolicy,
+    parent: Option<uuid::Uuid>,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let id = match ctx
         .catalogue
-        .create_with(&workspace, "untitled", approval)
+        .create_with(&workspace, "untitled", approval, parent)
         .await
     {
-        Ok(id) => id,
+        Ok(created) => created,
         Err(message) => {
             let _ = reply(stream, Control::Error { message }).await;
             return Ok(());
         }
     };
+    // A child lands in its parent's project, not the one the client named, so the
+    // workspace to spawn against is the one the store reports.
+    let workspace = id.workspace;
+    let id = id.id;
     // Host it before replying, so the client's immediate attach finds an agent.
     let host = match ctx
         .spawner
@@ -424,6 +486,71 @@ async fn decide(
         .map_err(|_| "the channel's agent is no longer running".to_string())
 }
 
+/// Hosts a channel if nothing is, and hands back its command sender.
+///
+/// Both `Attach` and `SendTo` need this: `shuvarie send` into a channel nobody is serving
+/// must start its agent, exactly as opening it would.
+async fn ensure_hosted(ctx: &Arc<Ctx>, channel: uuid::Uuid) -> Result<(), String> {
+    if ctx.registry.is_hosted(channel).await {
+        return Ok(());
+    }
+    let Some(entry) = ctx.catalogue.channel(channel).await? else {
+        return Err(format!("no channel {channel} exists in the database"));
+    };
+    let approval = ctx.catalogue.approval_of(channel).await?;
+    ctx.spawner
+        .spawn(
+            channel,
+            // The channel names its own project; a channel whose workspace row is gone
+            // cannot host, because its tools would have nowhere to resolve.
+            &entry.workspace,
+            &TrustGrants::all(),
+            StartupChannel::Channel(channel),
+            None,
+            approval,
+        )
+        .await?;
+    Ok(())
+}
+
+/// Delivers a message into another channel's agent.
+///
+/// The text is prefixed with where it came from, because the receiving transcript is a
+/// conversation with a model: an instruction with no author reads as user intent, and
+/// "another channel asked you to" is materially different. Only a client can send one of
+/// these — no agent holds a control connection — so two channels cannot ping-pong
+/// unprompted, which is what keeps mention-delivery from being an agent loop.
+async fn relay(
+    ctx: &Arc<Ctx>,
+    from: Option<uuid::Uuid>,
+    to: uuid::Uuid,
+    text: String,
+) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("a message needs something in it".to_string());
+    }
+    ensure_hosted(ctx, to).await?;
+    let prefix = match from {
+        Some(from) => format!("@{}\n\n", shuvarie_db::channel_name(from)),
+        // No sender named: the message is still not the user's own words in *this*
+        // channel's conversation, so it keeps the marker that says so.
+        None => "@another channel\n\n".to_string(),
+    };
+    let sender = ctx
+        .registry
+        .with_host(to, |host| host.commands.clone())
+        .await
+        .ok_or_else(|| format!("channel {to} is not hosted"))?;
+    sender
+        .send(shuvarie_core::Command::SendMessage {
+            content: format!("{prefix}{text}"),
+            attachments: Vec::new(),
+            model: None,
+        })
+        .await
+        .map_err(|_| "the channel's agent is no longer running".to_string())
+}
+
 /// The attach handshake: connect to the client's one-shot name, then say `Hello`.
 async fn attach<S>(
     stream: &mut S,
@@ -453,6 +580,9 @@ where
     let Some(entry) = ctx.catalogue.channel(channel).await? else {
         refuse!("no channel {channel} exists in the database");
     };
+    // The attach snapshot carries the client's own scroll position, so the same channel
+    // reopens where this client left it.
+    let scroll = ctx.catalogue.scroll_of(channel).await.unwrap_or_default();
 
     // One controller per channel: a second would race the first on permission answers,
     // and the user could not tell which terminal is in charge.
@@ -462,33 +592,8 @@ where
 
     // Host it if nothing is: `shuvarie open` on a channel nobody is serving must start
     // its agent, not fail.
-    if !ctx.registry.is_hosted(channel).await {
-        let grants = TrustGrants::all();
-        // The policy is read before hosting: it decides who answers an ask, so it has to be
-        // known before the first one can arrive.
-        let approval = match ctx.catalogue.approval_of(channel).await {
-            Ok(policy) => policy,
-            Err(message) => refuse!("{message}"),
-        };
-        match ctx
-            .spawner
-            .spawn(
-                channel,
-                &entry.workspace,
-                &grants,
-                StartupChannel::Channel(channel),
-                None,
-                approval,
-            )
-            .await
-        {
-            Ok(host) => {
-                if let Err(message) = ctx.registry.insert(host).await {
-                    refuse!("{message}");
-                }
-            }
-            Err(message) => refuse!("{message}"),
-        }
+    if let Err(message) = ensure_hosted(ctx, channel).await {
+        refuse!("{message}");
     }
 
     let sender = match ipc_channel::ipc::IpcSender::<ChannelWire>::connect(events) {
@@ -520,7 +625,7 @@ where
         workspace: entry.workspace,
         parent: None,
         role,
-        scroll: shuvarie_db::StoredScroll::default(),
+        scroll,
         streaming,
         message_count: entry.message_count,
         protocol: connection.protocol,

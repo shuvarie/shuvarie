@@ -1132,6 +1132,61 @@ policy it was created under).
 3. `@name` addressing and channel-to-channel messages; worker subagents promoted to real child
    channels (they already are rows — this makes them hosted and mentionable).
 
+#### Landed
+
+**The catalogue is the picker's source of truth.** `Store::catalogue_channels` returns every
+channel — every workspace, children included — with the fields a picker draws (parent, kind,
+approval, message count) in two queries rather than N+1: `COUNT(*) … GROUP BY channel_id` for the
+counts, one pass over `channels` joined in memory against `workspaces`. `ChannelEntry` gained
+`parent_id`, and `kind`/`approval` stopped being the placeholders `"root"`/`"ask"` they had been
+since Phase 3 — they now come from the row, which is the difference between a catalogue and a
+decoration.
+
+The picker lists that catalogue: rows are ordered roots-newest-first with each root's children
+directly beneath it, a child whose parent is not in the list promoted to a root, and a malformed
+parent chain stopped by a visited set rather than a stack overflow. A *hosted* channel is
+selectable — that is the watch path — and only delete refuses one. Search matches the title and
+the handle, so `brisk` finds `@brisk-falcon`.
+
+The welcome screen's closing page names the projects that already have channels, from
+`WorkspaceEntry`. It draws nothing on a first run rather than an empty shelf.
+
+**View state is durable, and the strip is the client's.** `Control::SetStrip` writes the whole
+order (`channel_views.position`), because a partial write of an authoritative list is a
+corruption waiting for a race; `Control::Strip` reads it back. The list is authoritative, so a
+channel it omits loses its view row — and therefore its scroll. That is a deliberate split:
+**a crash preserves, an explicit close discards.** Nothing sent a shorter list when the process
+died, so `/open` after a crash lands where you were, which is the case the feature exists for.
+
+Startup restores the strip: the loop reads the saved order and reattaches each channel (capped at
+eight, so a crash that left twenty tabs does not start twenty agents before the first frame),
+then re-sorts the strip into the saved order and returns focus to the channel the client itself
+opened. `App::restoring` suppresses strip writes while that is in flight, because the first
+restored tab would otherwise write a one-channel strip and delete the rest.
+
+Scroll is restored on attach from the same view row, which closed a Phase-2 loose end: the attach
+snapshot had carried `StoredScroll::default()` since the split, so the persisted scroll was
+written and never read.
+
+**`@name` addressing.** `Control::SendTo` delivers a message into another channel's agent; the
+client resolves the handle from the catalogue (a handle matching two channels is an error, not a
+guess) and the daemon hosts the target if nothing is. The receiving transcript is prefixed with
+the sender's handle, because an instruction with no author reads as user intent. Only a client can
+send one — no agent holds a control connection — so two channels cannot ping-pong unprompted,
+which is what keeps this from being an agent loop. `/send @name text` is the surface, and `/open`
+finally parses its argument (`takes_args` had never listed it).
+
+Child channels are real: `CreateChannel.parent` is wired, a child inherits its parent's workspace
+and may only *narrow* its approval policy (`Deny` or inherit — a worker spawning a worker must not
+escalate its own gate), and `Catalogue::create_child` is the same path.
+
+**Not landed, and deliberately:** `@`-completion in the composer. Addressing works (names resolve,
+`/send` and `/open` accept them) but there is no popup listing channels as you type — that wants
+the attach-finder's machinery generalised, which is its own change rather than a tail on this one.
+Worker subagents are also still transient agents inside their manager's turn, not hosted child
+channels: the row, the catalogue entry and the creation path exist, but promoting a worker to a
+live channel means moving its conversation out of `WorkerSet` and into a host of its own.
+
 ### Phase 5 — hardening and docs
 
 1. Version-skew UX in both directions; `shuvarie update` stopping the running server.

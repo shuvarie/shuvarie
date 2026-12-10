@@ -425,6 +425,7 @@ mod tests {
             name: name.to_string(),
             title: format!("title of {name}"),
             workspace: PathBuf::from("/w"),
+            parent_id: None,
             kind: "root".to_string(),
             approval: "ask".to_string(),
             updated_at_ms: 0,
