@@ -97,7 +97,7 @@ pub struct TreeNode {
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct Session {
+pub struct Transcript {
     pub id: Option<uuid::Uuid>,
     pub title: Option<String>,
     /// The active path (root → tip) as chat messages. Forks and reloads
@@ -239,7 +239,7 @@ pub(crate) struct ResumePlan {
 impl ResumePlan {
     /// Plan the resume of `session`'s last turn. `None` when the active path has
     /// no user turn to resume.
-    pub(crate) fn of(session: &Session) -> Option<Self> {
+    pub(crate) fn of(session: &Transcript) -> Option<Self> {
         // Every resume continues the interrupted reply row when the attempt
         // left one. A second row under the partial would split one sentence
         // across two assistant messages and leave the reloaded session with an
@@ -287,7 +287,7 @@ impl ResumePlan {
     }
 }
 
-impl Session {
+impl Transcript {
     pub fn new() -> Self {
         Self::default()
     }
@@ -708,9 +708,9 @@ impl Session {
     /// then one assistant message per stored text run carrying the calls that
     /// run made, each followed by the results answering them.
     ///
-    /// The run boundaries come from [`Session::text_segments`], whose
+    /// The run boundaries come from [`Transcript::text_segments`], whose
     /// `after_tool` counts the calls completed before each run started, and
-    /// from [`Session::tool_records`], which hold the calls in the order they
+    /// from [`Transcript::tool_records`], which hold the calls in the order they
     /// returned. A row from before text segments were stored falls back to its
     /// joined `content` as a single run of all its calls. Call ids are derived
     /// from the row and the call's position in it, so a call and the result
@@ -887,7 +887,7 @@ mod tests {
             .total_tokens(Some(20_200))
             .cached_input_tokens(Some(19_400));
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let last = session.last_usage.expect("request usage restored");
         assert_eq!(last.total_tokens, Some(20_200));
         assert_eq!(last.cached_input_tokens, Some(19_400));
@@ -900,7 +900,7 @@ mod tests {
         stored.messages[0].output_tokens = 100;
         stored.messages[0].total_tokens = 600;
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let last = session.last_usage.expect("row usage restored");
         assert_eq!(last.total_tokens, Some(600));
     }
@@ -920,7 +920,7 @@ mod tests {
         stored.messages[1].total_tokens = 9_999;
         stored.messages[1].request = TokenUsage::new().total_tokens(Some(9_999));
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         // Both usable rows predate the newest summary: the head they measured
         // was replaced by that summary, so nothing on the path describes the
         // current conversation and the anchor stays unset.
@@ -940,7 +940,7 @@ mod tests {
         stored.messages[1].summary = true;
         stored.messages[2].request = TokenUsage::new().total_tokens(Some(3_000));
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let last = session.last_usage.expect("post-summary request restored");
         assert_eq!(
             last.total_tokens,
@@ -967,7 +967,7 @@ mod tests {
         stored.messages[2].summary = true;
         stored.messages[4].request = TokenUsage::new().total_tokens(Some(32_000));
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let last = session.last_usage.expect("kept-tail request restored");
         assert_eq!(last.total_tokens, Some(32_000));
     }
@@ -975,7 +975,7 @@ mod tests {
     #[test]
     fn from_stored_without_reported_usage_leaves_last_usage_none() {
         let stored = stored_session(vec![stored_message(0, MsgRole::User, "hi")]);
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert!(session.last_usage.is_none());
     }
 
@@ -998,7 +998,7 @@ mod tests {
             },
         ];
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let runs = session
             .text_segments
             .get(&1)
@@ -1030,7 +1030,7 @@ mod tests {
         stored.messages[5].parent_id = Some(stored.messages[4].id);
         stored.leaf_id = Some(stored.messages[5].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let path: Vec<&str> = session
             .messages
             .iter()
@@ -1050,7 +1050,7 @@ mod tests {
         ]);
         chain(&mut stored.messages);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert_eq!(session.messages.len(), 2);
         assert_eq!(session.messages[1].content, "r1");
     }
@@ -1066,7 +1066,7 @@ mod tests {
             sha256: "a2".repeat(32),
         }];
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert_eq!(session.messages[0].attachments.len(), 1);
         assert_eq!(session.messages[0].attachments[0].name, "photo.png");
         assert_eq!(session.nodes[0].attachments.len(), 1);
@@ -1087,7 +1087,7 @@ mod tests {
         chain(&mut stored.messages);
         stored.leaf_id = Some(shuvarie_db::EMPTY_LEAF);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert!(
             session.messages.is_empty(),
             "undoing the first prompt clears the chat"
@@ -1104,7 +1104,7 @@ mod tests {
         ]);
         chain(&mut stored.messages);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert_eq!(
             session.leaf_id,
             Some(2),
@@ -1128,7 +1128,7 @@ mod tests {
         forked_tool.name = "read_file".into();
         stored.tool_calls = vec![forked_tool];
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert_eq!(session.tokens, 0, "forked-away branch usage excluded");
         assert!(session.tool_records.is_empty());
     }
@@ -1167,7 +1167,7 @@ mod tests {
         stored.messages[3].summary = true;
         stored.leaf_id = Some(stored.messages[5].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let history: Vec<String> = session
             .history_for_send()
             .iter()
@@ -1186,7 +1186,7 @@ mod tests {
         chain(&mut stored.messages);
         stored.leaf_id = Some(stored.messages[2].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let history: Vec<String> = session
             .history_for_send()
             .iter()
@@ -1208,7 +1208,7 @@ mod tests {
         stored.messages[3].interrupted = true;
         stored.leaf_id = Some(stored.messages[3].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let until_two: Vec<String> = session
             .history_for_send_until(2)
             .iter()
@@ -1275,7 +1275,7 @@ mod tests {
         )];
         stored.leaf_id = Some(stored.messages[2].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let history = session.history_for_send();
         assert_eq!(history.len(), 3, "{history:?}");
         assert_eq!(history[0].content, "u1");
@@ -1311,7 +1311,7 @@ mod tests {
         stored.tool_calls = vec![stored_tool_call(assistant_id, 0, "read_file", "contents")];
         stored.leaf_id = Some(stored.messages[2].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let history = session.history_for_send();
         let shape: Vec<(&str, usize, usize)> = history
             .iter()
@@ -1346,7 +1346,7 @@ mod tests {
         ];
         stored.leaf_id = Some(stored.messages[2].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let history = session.history_for_send();
         let shape: Vec<(&str, usize, usize)> = history
             .iter()
@@ -1385,7 +1385,7 @@ mod tests {
         ];
         stored.leaf_id = Some(stored.messages[1].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let Some(TurnResume::Continue { prior }) = session.last_turn_resume() else {
             panic!("a tool-only tip must be continued, not dropped");
         };
@@ -1416,7 +1416,7 @@ mod tests {
         stored.messages[3].interrupted = true;
         stored.leaf_id = Some(stored.messages[3].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let Some(TurnResume::Continue { prior }) = session.last_turn_resume() else {
             panic!("the partial tip is continued, not replayed");
         };
@@ -1443,7 +1443,7 @@ mod tests {
         stored.messages[5].interrupted = true;
         stored.leaf_id = Some(stored.messages[5].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let Some(TurnResume::Continue { prior }) = session.last_turn_resume() else {
             panic!("the partial tip is continued, not replayed");
         };
@@ -1465,7 +1465,7 @@ mod tests {
         chain(&mut stored.messages);
         stored.leaf_id = Some(stored.messages[2].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let Some(TurnResume::Replay { prompt, prior }) = session.last_turn_resume() else {
             panic!("a prompt with no reply replays");
         };
@@ -1489,7 +1489,7 @@ mod tests {
         chain(&mut stored.messages);
         stored.leaf_id = Some(stored.messages[1].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let Some(TurnResume::Continue { prior }) = session.last_turn_resume() else {
             panic!("an empty reply still continues the turn");
         };
@@ -1519,7 +1519,7 @@ mod tests {
         stored.messages[2].interrupted = true;
         stored.leaf_id = Some(stored.messages[2].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let Some(TurnResume::Continue { prior }) = session.last_turn_resume() else {
             panic!("an empty retry tip must not replay the task prompt");
         };
@@ -1537,7 +1537,7 @@ mod tests {
         chain(&mut stored.messages);
         stored.leaf_id = Some(stored.messages[0].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert!(session.last_turn_resume().is_none());
     }
 
@@ -1551,7 +1551,7 @@ mod tests {
         chain(&mut stored.messages);
         stored.leaf_id = Some(stored.messages[2].id);
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         let node = session.last_user_node().expect("user node on path");
         assert_eq!(node.content, "u2");
         assert_eq!(node.parent, Some(2), "the parent is the assistant row");
@@ -1559,7 +1559,7 @@ mod tests {
 
     #[test]
     fn record_model_use_dedupes_by_code_and_keeps_first_non_default_scene() {
-        let mut session = Session::new();
+        let mut session = Transcript::new();
         session.record_model_use(Some("zai-org/glm-5.3-flash"), None);
         session.record_model_use(Some("deepseek-ai/deepseek-v4"), Some("Plan"));
         session.record_model_use(Some("zai-org/glm-5.3-flash"), Some("Review"));
@@ -1605,7 +1605,7 @@ mod tests {
         stored.messages[4].duration_ms = Some(1_500);
         stored.messages[5].model_code = Some("off-path/model".into());
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert_eq!(
             session.message_meta.get(&1),
             Some(&MessageMeta {
@@ -1656,7 +1656,7 @@ mod tests {
         stored.messages[4].scene = Some("Plan".into());
         stored.messages[5].model_code = Some("off-path/model".into());
 
-        let session = Session::from_stored(stored);
+        let session = Transcript::from_stored(stored);
         assert_eq!(
             session.models_used,
             vec![

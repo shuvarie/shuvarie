@@ -225,7 +225,7 @@ pub enum SessionMessage {
     Loaded {
         id: uuid::Uuid,
         title: String,
-        session: shuvarie_core::Session,
+        session: shuvarie_core::Transcript,
     },
     /// The session forked: the active path ends at a different node now
     /// (an `/undo` fork, a `/tree` fork, or a `/tree` walk to a reply —
@@ -233,7 +233,7 @@ pub enum SessionMessage {
     /// from the reloaded session and the forked-away prompt may be
     /// recalled into the input.
     Forked {
-        session: shuvarie_core::Session,
+        session: shuvarie_core::Transcript,
         /// The forked-away user prompt, recalled into the input area; `None`
         /// when the fork re-sends automatically (replay / overflow continue) or
         /// recalls nothing (marker, tool-row, and reply-row walks). A turn
@@ -245,7 +245,7 @@ pub enum SessionMessage {
     /// the reloaded session; unlike [`SessionMessage::Forked`], no turn
     /// resumes and the busy state ends here.
     SessionCompacted {
-        session: shuvarie_core::Session,
+        session: shuvarie_core::Transcript,
     },
     /// The session's per-model usage changed (a turn committed or a partial
     /// turn was persisted): the full deduped list, first-use ordered, for the
@@ -2464,7 +2464,7 @@ mod tests {
             context_length: Some(200_000),
             peaks: None,
         });
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("go");
         session.push_assistant("ok");
         session.last_usage = Some(
@@ -2545,7 +2545,7 @@ mod tests {
         });
 
         screen.update(SessionMessage::CompactionStarted);
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.last_usage = Some(
             TokenUsage::new()
                 .input_tokens(Some(500))
@@ -2567,7 +2567,7 @@ mod tests {
     #[test]
     fn loaded_session_replays_working_todos() {
         let mut screen = SessionScreen::new();
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("go");
         session.push_assistant("ok");
         session.tool_records = vec![todo_record(
@@ -2603,7 +2603,7 @@ mod tests {
         assert!(!available(&screen, CommandAction::GenTitle));
 
         // A loaded session with a user prompt enables the command.
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("go");
         session.push_assistant("ok");
         screen.update(SessionMessage::Loaded {
@@ -3049,7 +3049,7 @@ mod tests {
         screen.update(SessionMessage::CompactionFinished);
 
         screen.update(SessionMessage::Forked {
-            session: shuvarie_core::Session::new(),
+            session: shuvarie_core::Transcript::new(),
             prompt: None,
         });
         assert!(screen.is_busy());
@@ -3134,7 +3134,7 @@ mod tests {
             delay_ms: 5_000,
         });
         screen.update(SessionMessage::Forked {
-            session: shuvarie_core::Session::new(),
+            session: shuvarie_core::Transcript::new(),
             prompt: None,
         });
         assert!(screen.retry.is_none());
@@ -3248,7 +3248,7 @@ mod tests {
         screen.input.width.set(40);
         screen.input.buffer.set("in-progress draft");
         screen.update(SessionMessage::Forked {
-            session: shuvarie_core::Session::new(),
+            session: shuvarie_core::Transcript::new(),
             prompt: Some("undone prompt".into()),
         });
         assert_eq!(screen.input.buffer.value, "undone prompt");
@@ -3257,7 +3257,7 @@ mod tests {
 
         screen.input.buffer.set("other draft");
         screen.update(SessionMessage::Forked {
-            session: shuvarie_core::Session::new(),
+            session: shuvarie_core::Transcript::new(),
             prompt: None,
         });
         assert_eq!(screen.input.buffer.value, "other draft");
@@ -4526,7 +4526,7 @@ mod tests {
 
         screen.open_search(Some("stale"));
         screen.update(SessionMessage::Forked {
-            session: shuvarie_core::Session::new(),
+            session: shuvarie_core::Transcript::new(),
             prompt: None,
         });
         assert!(!screen.search.is_open());

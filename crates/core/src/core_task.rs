@@ -18,8 +18,8 @@ use crate::permissions::{
     Access, AskScope, DenyCut, PermissionAnswer, PermissionGate, PermissionRequest,
 };
 use crate::question::{AnswerResponse, QuestionGate, QuestionRequest};
-use crate::session::{Continuation, ResumePlan, Session};
 use crate::shell::Shell;
+use crate::transcript::{Continuation, ResumePlan, Transcript};
 use shuvarie_config::Config;
 use shuvarie_config::{Connections, ProviderConfig, TitleConfig, TrustGrants};
 
@@ -158,7 +158,7 @@ async fn switch_scene(
         // Before the first turn: only a concrete scene needs recording — an
         // unpicked session would apply `scenes.default` at its first turn.
         let scene = name?;
-        let session = Arc::new(Mutex::new(Session::new()));
+        let session = Arc::new(Mutex::new(Transcript::new()));
         session.lock().await.scene = Some(scene.clone());
         ctx.session = Some(session);
         let _ = ctx.event_tx.send(Event::SessionStarted).await;
@@ -276,7 +276,7 @@ struct CoreCtx {
     /// session; context files are announced once per chat, not per request.
     context_announced: bool,
     skills: crate::skills::Skills,
-    session: Option<Arc<Mutex<Session>>>,
+    session: Option<Arc<Mutex<Transcript>>>,
     manager_turns: usize,
     worker_turns: usize,
     max_output_chars: usize,
@@ -870,7 +870,7 @@ pub async fn run(
                         clear_steered(&mut steered, &ctx.steer, &ctx.event_tx).await;
                         dismiss_pending_questions(&mut pending_questions);
                         dismiss_pending_permissions(&mut pending_permissions);
-                        ctx.session = Some(Arc::new(Mutex::new(Session::new())));
+                        ctx.session = Some(Arc::new(Mutex::new(Transcript::new())));
                         let _ = ctx.event_tx.send(Event::SessionStarted).await;
                     }
                     Command::SendMessage {
@@ -1149,7 +1149,7 @@ pub async fn run(
                         dismiss_pending_permissions(&mut pending_permissions);
                         match ctx.store.load_channel(id).await {
                             Ok(stored) => {
-                                let loaded = Session::from_stored(stored);
+                                let loaded = Transcript::from_stored(stored);
                                 ctx.session = Some(Arc::new(Mutex::new(loaded.clone())));
                                 ctx.context_announced = false;
                                 let _ = ctx.event_tx
@@ -1273,7 +1273,7 @@ pub async fn run(
                                 if let Some(s) = &ctx.session
                                     && s.lock().await.id == Some(id)
                                 {
-                                    *s.lock().await = Session::new();
+                                    *s.lock().await = Transcript::new();
                                     ctx.context_announced = false;
                                 }
                                 let _ = ctx.event_tx.send(Event::SessionDeleted { id }).await;
@@ -1431,7 +1431,7 @@ pub async fn run(
                         };
                         match ctx.store.load_channel(sid).await {
                             Ok(stored) => {
-                                let session = Session::from_stored(stored);
+                                let session = Transcript::from_stored(stored);
                                 if rewound {
                                     // The active path lost its tail with the
                                     // deleted subtree: the live session walks
@@ -1470,7 +1470,7 @@ pub async fn run(
                                 let _ = ctx
                                     .event_tx
                                     .send(Event::SessionTree {
-                                        session: Session::from_stored(stored),
+                                        session: Transcript::from_stored(stored),
                                     })
                                     .await;
                             }
@@ -2318,7 +2318,7 @@ fn spawn_title_draft(
     connections: &mut Connections,
     event_tx: &Sender<Event>,
     store: &mut Store,
-    session: Arc<Mutex<Session>>,
+    session: Arc<Mutex<Transcript>>,
     id: uuid::Uuid,
     cfg: &TitleConfig,
     expected: String,
@@ -2685,13 +2685,13 @@ async fn compact_active_path(
 
 /// Reload a session row into memory, swapping the in-memory session for the
 /// reloaded path. Returns the loaded snapshot for the caller's event.
-async fn reload_session(ctx: &mut CoreCtx, session_id: uuid::Uuid) -> Result<Session, String> {
+async fn reload_session(ctx: &mut CoreCtx, session_id: uuid::Uuid) -> Result<Transcript, String> {
     let stored = ctx
         .store
         .load_channel(session_id)
         .await
         .map_err(|e| e.to_string())?;
-    let loaded = Session::from_stored(stored);
+    let loaded = Transcript::from_stored(stored);
     if let Some(s) = &ctx.session {
         *s.lock().await = loaded.clone();
     }
@@ -2780,7 +2780,7 @@ impl CoreCtx {
         // and a fresh turn must not inherit a stale armed signal.
         self.steer.reset();
         if self.session.is_none() {
-            self.session = Some(Arc::new(Mutex::new(Session::new())));
+            self.session = Some(Arc::new(Mutex::new(Transcript::new())));
             let _ = self.event_tx.send(Event::SessionStarted).await;
         }
         let s = self.session.clone().unwrap();
@@ -2958,7 +2958,7 @@ impl CoreCtx {
     /// attachments are the `attachments` set the caller resolved when present —
     /// a replayed turn re-sends its prompt's stored attachments — else the
     /// session's newest message's metadata. A turn resume passes `prior`
-    /// explicitly — the request [`Session::last_turn_resume`] built — while a
+    /// explicitly — the request [`Transcript::last_turn_resume`] built — while a
     /// fresh send leaves it `None` and the active path minus its pending prompt
     /// tip is used. `model_override` is a per-turn `<provider_kind>/<model>`
     /// spec (a custom command's `model` frontmatter); `None` streams on the
@@ -3444,12 +3444,12 @@ impl CoreCtx {
     /// model nothing it had already done, and leaves no trace in its view of
     /// the conversation. With no reply row at all there is nothing to continue:
     /// the request replays the turn's stored prompt — its attachments included
-    /// — with the history that precedes it ([`Session::last_turn_resume`]), and
+    /// — with the history that precedes it ([`Transcript::last_turn_resume`]), and
     /// no prompt node is re-appended. Used by the auto-continue path after a
     /// context overflow and the turn-retry resume.
     ///
     /// The resumed attempt always fills the interrupted reply row when there is
-    /// one ([`Session::resume_continuation`]), so the turn commits the single
+    /// one ([`Transcript::resume_continuation`]), so the turn commits the single
     /// reply a turn that never failed would have written. The mode only decides
     /// what the pane shows: a [`ResumeMode::TurnRetry`] keeps its in-flight
     /// turn, an [`ResumeMode::Overflow`] reloads the compacted session first.
@@ -3461,7 +3461,7 @@ impl CoreCtx {
             return;
         };
         let loaded = match self.store.load_channel(sid).await {
-            Ok(stored) => Session::from_stored(stored),
+            Ok(stored) => Transcript::from_stored(stored),
             Err(_) => return,
         };
         let Some(ResumePlan {
@@ -3536,7 +3536,7 @@ fn resolve_model_override(
 
 async fn load_startup_session(
     store: &mut Store,
-    session: &mut Option<Arc<Mutex<Session>>>,
+    session: &mut Option<Arc<Mutex<Transcript>>>,
     event_tx: &Sender<Event>,
     startup: StartupChannel,
 ) {
@@ -3567,7 +3567,7 @@ async fn load_startup_session(
     };
     let Some(stored) = stored else { return };
     let id = stored.id;
-    let loaded = Session::from_stored(stored);
+    let loaded = Transcript::from_stored(stored);
     *session = Some(Arc::new(Mutex::new(loaded.clone())));
     let _ = event_tx
         .send(Event::SessionLoaded {
@@ -3799,7 +3799,7 @@ fn merge_turn_channels(
 #[allow(clippy::too_many_arguments)]
 async fn stream_stream_to_events(
     mut stream: shuvarie_llm::StreamStream,
-    session: Arc<Mutex<Session>>,
+    session: Arc<Mutex<Transcript>>,
     client: ProviderClient,
     catalog_provider: Option<selune::Provider>,
     mut store: Store,
@@ -4707,7 +4707,7 @@ fn span_tool_records(
 async fn ensure_assistant_row(
     assistant_message_id: &mut Option<u64>,
     assistant_seq: &mut u64,
-    session: &Arc<Mutex<Session>>,
+    session: &Arc<Mutex<Transcript>>,
     store: &mut Store,
     reasoning: &[shuvarie_db::ReasoningSegment],
     attribution: &shuvarie_db::Attribution,
@@ -4803,7 +4803,7 @@ fn killed_records(
 async fn cut_turn_cancelled(
     turn_state: &Arc<Mutex<TurnState>>,
     store: &mut Store,
-    session: &Arc<Mutex<Session>>,
+    session: &Arc<Mutex<Transcript>>,
     event_tx: &Sender<Event>,
 ) -> StreamOutcome {
     persist_interrupted_turn(
@@ -4820,7 +4820,7 @@ async fn cut_turn_cancelled(
 async fn persist_interrupted_turn(
     turn_state: Option<Arc<Mutex<TurnState>>>,
     store: &mut Store,
-    session: &Option<Arc<Mutex<Session>>>,
+    session: &Option<Arc<Mutex<Transcript>>>,
     event_tx: &Sender<Event>,
 ) {
     let (
@@ -4978,7 +4978,7 @@ async fn persist_interrupted_turn(
 /// updated deduped list so the `/assisted-by` popup stays current. A no-op
 /// for models outside the catalog (no code to record).
 async fn record_and_broadcast_model_use(
-    session: &Arc<Mutex<Session>>,
+    session: &Arc<Mutex<Transcript>>,
     attribution: &shuvarie_db::Attribution,
     event_tx: &Sender<Event>,
 ) {
@@ -5128,7 +5128,7 @@ async fn persist_stream_error(
     tool_records: &[crate::tool_record::ToolRecord],
     pending_tools: &[PendingToolCall],
     tool_seq: u64,
-    session: &Arc<Mutex<Session>>,
+    session: &Arc<Mutex<Transcript>>,
     store: &mut Store,
     attribution: &shuvarie_db::Attribution,
     event_tx: &Sender<Event>,

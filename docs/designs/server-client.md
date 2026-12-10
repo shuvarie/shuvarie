@@ -754,8 +754,8 @@ autoincrement message ids. `migrate` folds them into the global DB.
   has a legacy local DB, imports that one workspace and logs it — with `db { auto-migrate false }`
   to opt out. Otherwise the first launch after the upgrade silently loses every channel.
 
-`crates/db/src/bin/migrate.rs` (the Toasty schema-diff generator) keeps its job; rename it
-`gen-migration` so prose about "the migrate command" is unambiguous.
+`crates/db/src/bin/gen-migration.rs` (the Toasty schema-diff generator) keeps its job; it was
+renamed from `migrate` so prose about "the migrate command" is unambiguous.
 
 ## The client-side shape
 
@@ -1078,12 +1078,50 @@ Tests: two new daemon integration tests (`export`/`import` round trip through th
 config test, and the removal of the lock tests. Live check: `migrate` refusing under a daemon,
 `export` writing through it, `vacuum --dry-run` reporting from the daemon's own store.
 
-**Still open in this phase: ask routing.** `Event::PermissionRequested` already crosses the wire, but
-the daemon does not yet offer an ask to every controlling view with first-answer-wins, nor answer
-from `channels.approval` when a channel has no controller. `Control::CreateChannel` accepts the
-policy and the catalogue reports it; nothing consults it. That is the one item from Phase 3's list
-that needs the client's permission UI to change shape, so it is better as its own step than bolted
-onto the process split.
+#### Ask routing, and the cleanup
+
+**Ask routing landed.** `Control::PermissionDecide { channel, ask, decision }` carries an answer on
+the control plane rather than as a `Command`, because the daemon is the only side that knows *which
+view* answered — and the answer's routing rules are all about identity:
+
+- **One answer settles the ask.** The core's pending-ask map is keyed by id and a second answer is a
+  no-op, so the first controller to answer wins and a late one changes nothing. This needed no new
+  code, which is worth saying: the property was already true and the test now pins it.
+- **A watcher cannot answer.** Same rule as typing, enforced in two places so neither has to trust
+  the other: the connection refuses a `PermissionDecide` from a view whose granted role is `Watch`,
+  and `Host::send` refuses it again.
+- **An unattended channel answers from its policy.** The pump sees every `PermissionRequested`, and
+  when the channel's `ApprovalPolicy` is `Allow`/`Deny` *and* no controlling view is attached, it
+  answers through the same command the core would have got from a client. A channel with only
+  *watchers* still gets the policy's answer, because a watcher has nobody who may answer. `Ask`
+  always waits — that is the interactive default, and the ask belongs to whoever is looking.
+
+The policy is read from the store when the daemon starts hosting a channel, not when an ask
+arrives: it decides who answers, so it has to be known before the first ask exists.
+
+**The cleanup that preceded it.** Five loose ends and two renames, all in one pass:
+
+- `Event::SessionLocked` and its TUI handler are gone. Nothing had emitted it since the lock table
+  went, so it read as live behaviour while being dead code.
+- Blob GC runs once at daemon start (a crash mid-purge could otherwise strand bytes no later cascade
+  would revisit).
+- `touch_channel` now moves the workspace's `last_used_at` as well as the channel's own timestamp,
+  so "recent projects" means recent rather than "registered first".
+- `ChannelView.position` is assigned (next in strip order) instead of sitting at zero forever.
+- `migrate` → `gen-migration`, and `0001_channels_snapshot.toml` generated from the real schema via
+  `gen-migration migration snapshot` rather than hand-written.
+- `Tab` → `View` and `core::Session` → `Transcript`, done as hand-listed substitutions rather than a
+  word-boundary sweep: `KeyCode::Tab` is the *keyboard key* (11 sites) and `AppMessage::Session` is
+  a message variant that routes into `SessionScreen`. Both would have been silently broken by a
+  `sed`, which is why the earlier phases deferred them.
+
+`PROTOCOL_MIN`/`PROTOCOL_MAX` moved to `2` with `SessionLocked` gone: postcard's discriminants
+shifted, and `1` was never released, so there is nothing to stay compatible with.
+
+Tests: four policy unit tests (ask waits, allow/deny answer, a controller outranks the policy while
+a watcher does not, other events untouched) and two daemon integration tests (an answer refused for
+an unattached client and for a watcher, each with a distinguishable message; a channel keeps the
+policy it was created under).
 
 ### Phase 4 — channels as a place, not a tab
 

@@ -177,6 +177,7 @@ where
             workspace,
             grants,
             config,
+            approval,
             ..
         } => {
             if connection.protocol == 0 {
@@ -189,7 +190,7 @@ where
                 .await;
                 return false;
             }
-            let _ = create(stream, ctx, workspace, grants, config).await;
+            let _ = create(stream, ctx, workspace, grants, config, approval).await;
             false
         }
 
@@ -207,6 +208,28 @@ where
                 ctx.registry.detach(channel, view).await;
             }
             let _ = reply(stream, Control::Detached { channel }).await;
+            false
+        }
+
+        Control::PermissionDecide {
+            channel,
+            ask,
+            decision,
+        } => {
+            // Only a view attached to *this* channel may answer, and only a controlling
+            // one: the role is the one granted at attach, not one the client claims now.
+            let result = match connection.views.get(&channel).copied() {
+                None => Err(format!("this client is not attached to {channel}")),
+                Some((_, role)) => decide(ctx, channel, role, ask, decision).await,
+            };
+            match result {
+                Ok(()) => {
+                    let _ = reply(stream, Control::Ok).await;
+                }
+                Err(message) => {
+                    let _ = reply(stream, Control::Error { message }).await;
+                }
+            }
             false
         }
 
@@ -291,11 +314,16 @@ async fn create<S>(
     workspace: PathBuf,
     grants: TrustGrants,
     config: Option<PathBuf>,
+    approval: shuvarie_db::ApprovalPolicy,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let id = match ctx.catalogue.create(&workspace, "untitled").await {
+    let id = match ctx
+        .catalogue
+        .create_with(&workspace, "untitled", approval)
+        .await
+    {
         Ok(id) => id,
         Err(message) => {
             let _ = reply(stream, Control::Error { message }).await;
@@ -305,7 +333,14 @@ where
     // Host it before replying, so the client's immediate attach finds an agent.
     let host = match ctx
         .spawner
-        .spawn(id, &workspace, &grants, StartupChannel::Channel(id), config)
+        .spawn(
+            id,
+            &workspace,
+            &grants,
+            StartupChannel::Channel(id),
+            config,
+            approval,
+        )
         .await
     {
         Ok(host) => host,
@@ -367,6 +402,28 @@ where
     Ok(())
 }
 
+/// Routes one permission answer into its channel's core.
+async fn decide(
+    ctx: &Arc<Ctx>,
+    channel: uuid::Uuid,
+    role: ViewRole,
+    ask: u64,
+    decision: shuvarie_core::permissions::PermissionAnswer,
+) -> Result<(), String> {
+    let sender = ctx
+        .registry
+        .with_host(channel, |host| host.commands.clone())
+        .await
+        .ok_or_else(|| format!("channel {channel} is not hosted"))?;
+    if !role.is_control() {
+        return Err("this view is only watching; it cannot answer an ask".to_string());
+    }
+    sender
+        .send(shuvarie_core::Command::PermissionDecide { id: ask, decision })
+        .await
+        .map_err(|_| "the channel's agent is no longer running".to_string())
+}
+
 /// The attach handshake: connect to the client's one-shot name, then say `Hello`.
 async fn attach<S>(
     stream: &mut S,
@@ -407,6 +464,12 @@ where
     // its agent, not fail.
     if !ctx.registry.is_hosted(channel).await {
         let grants = TrustGrants::all();
+        // The policy is read before hosting: it decides who answers an ask, so it has to be
+        // known before the first one can arrive.
+        let approval = match ctx.catalogue.approval_of(channel).await {
+            Ok(policy) => policy,
+            Err(message) => refuse!("{message}"),
+        };
         match ctx
             .spawner
             .spawn(
@@ -415,6 +478,7 @@ where
                 &grants,
                 StartupChannel::Channel(channel),
                 None,
+                approval,
             )
             .await
         {

@@ -26,7 +26,8 @@ use tokio::sync::mpsc::Receiver;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::registry::Sink;
+use crate::registry::{Sink, Unattended};
+use shuvarie_core::permissions::PermissionAnswer;
 
 /// The channels the daemon is hosting, as the pump's batch filter sees them.
 ///
@@ -54,6 +55,7 @@ pub async fn run(
     sinks: Arc<Mutex<HashMap<u64, Sink>>>,
     streaming: watch::Sender<bool>,
     hosted: Hosted,
+    unattended: Unattended,
 ) {
     let mut batch: Vec<Event> = Vec::new();
     let mut bytes = 0usize;
@@ -87,6 +89,7 @@ pub async fn run(
         };
 
         stamp_hosted(&mut event, hosted.as_ref()).await;
+        answer_unattended_ask(&event, &sinks, &unattended).await;
         publish_streaming(&event, &streaming);
         if !is_additive(&event) {
             // A boundary: whatever came before must land first, and this event is its
@@ -270,6 +273,46 @@ async fn stamp_hosted(event: &mut Event, hosted: Option<&crate::registry::Regist
     }
 }
 
+/// Answers a permission ask on behalf of a channel nobody is watching.
+///
+/// An `Ask` policy waits for a view, which is the interactive default: the ask has already
+/// been delivered to whatever views exist, and the core's pending-ask map holds it open
+/// until one answers. `Allow` and `Deny` answer immediately, because a channel created to
+/// run unattended must not hang on a prompt no human will ever see — that is the whole
+/// reason `ApprovalPolicy` exists.
+///
+/// A channel with a controlling view attached is left alone even under `Allow`/`Deny`: a
+/// person is there, so the person decides.
+async fn answer_unattended_ask(
+    event: &Event,
+    sinks: &Arc<Mutex<HashMap<u64, Sink>>>,
+    unattended: &Unattended,
+) {
+    let Event::PermissionRequested { id, .. } = event else {
+        return;
+    };
+    let decision = match unattended.approval {
+        // Someone is watching: the ask is theirs. `control_taken` rather than "any sinks",
+        // because a channel with only watchers has nobody who *may* answer.
+        shuvarie_db::ApprovalPolicy::Ask => return,
+        shuvarie_db::ApprovalPolicy::Allow => PermissionAnswer::Allow,
+        shuvarie_db::ApprovalPolicy::Deny => PermissionAnswer::Deny,
+    };
+    if sinks
+        .lock()
+        .await
+        .values()
+        .any(|sink| sink.role.is_control())
+    {
+        return;
+    }
+    // A send that fails means the core is gone, which is also the end of the ask.
+    let _ = unattended
+        .commands
+        .send(shuvarie_core::Command::PermissionDecide { id: *id, decision })
+        .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +437,118 @@ mod tests {
         (sinks, receiver)
     }
 
+    /// An unattended `Ask` channel leaves the ask open for a view to answer.
+    ///
+    /// The default policy must not decide anything on its own: an interactive channel's
+    /// ask belongs to the person looking at it.
+    #[tokio::test]
+    async fn an_ask_policy_leaves_the_ask_for_a_view() {
+        let (sinks, _receiver) = sink();
+        let (commands, mut rx) = tokio::sync::mpsc::channel(8);
+        let unattended = Unattended {
+            approval: shuvarie_db::ApprovalPolicy::Ask,
+            commands,
+        };
+        answer_unattended_ask(&ask(1), &sinks, &unattended).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "an `Ask` channel must not answer for itself"
+        );
+    }
+
+    /// An unattended `Allow`/`Deny` channel answers immediately — the reason the policy
+    /// exists, since nobody is there to see the prompt.
+    #[tokio::test]
+    async fn allow_and_deny_answer_without_a_view() {
+        for (policy, expected) in [
+            (shuvarie_db::ApprovalPolicy::Allow, PermissionAnswer::Allow),
+            (shuvarie_db::ApprovalPolicy::Deny, PermissionAnswer::Deny),
+        ] {
+            // No sinks at all, which is the unattended case.
+            let sinks: Arc<Mutex<HashMap<u64, Sink>>> = Arc::new(Mutex::new(HashMap::new()));
+            let (commands, mut rx) = tokio::sync::mpsc::channel(8);
+            let unattended = Unattended {
+                approval: policy,
+                commands,
+            };
+            answer_unattended_ask(&ask(7), &sinks, &unattended).await;
+            match rx.try_recv().expect("the policy answered") {
+                shuvarie_core::Command::PermissionDecide { id, decision } => {
+                    assert_eq!(id, 7, "the answer names the ask it settles");
+                    assert_eq!(decision, expected);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    /// A channel with a *controlling* view is left alone even under `Allow`/`Deny`: a
+    /// person is there, so the person decides. A channel with only watchers has nobody who
+    /// **may** answer, so the policy still applies.
+    #[tokio::test]
+    async fn a_controlling_view_outranks_the_policy_but_a_watcher_does_not() {
+        let (commands, mut rx) = tokio::sync::mpsc::channel(8);
+        let unattended = Unattended {
+            approval: shuvarie_db::ApprovalPolicy::Allow,
+            commands,
+        };
+
+        // Watchers only: the policy answers, because a watcher may not.
+        let (sender, _receiver) = ipc_channel::ipc::channel::<ChannelWire>().unwrap();
+        let sinks: Arc<Mutex<HashMap<u64, Sink>>> = Arc::new(Mutex::new(HashMap::new()));
+        sinks.try_lock().unwrap().insert(
+            1,
+            Sink {
+                sender,
+                role: shuvarie_ipc::ViewRole::Watch,
+                protocol: PROTOCOL_MAX,
+            },
+        );
+        answer_unattended_ask(&ask(1), &sinks, &unattended).await;
+        assert!(
+            rx.try_recv().is_ok(),
+            "a watcher cannot answer, so the policy does"
+        );
+
+        // A controller attached: the ask is theirs.
+        let (sender, _receiver) = ipc_channel::ipc::channel::<ChannelWire>().unwrap();
+        let sinks: Arc<Mutex<HashMap<u64, Sink>>> = Arc::new(Mutex::new(HashMap::new()));
+        sinks.try_lock().unwrap().insert(
+            1,
+            Sink {
+                sender,
+                role: shuvarie_ipc::ViewRole::Control,
+                protocol: PROTOCOL_MAX,
+            },
+        );
+        answer_unattended_ask(&ask(2), &sinks, &unattended).await;
+        assert!(rx.try_recv().is_err(), "a controlling view owns the ask");
+    }
+
+    /// Only an ask is the policy's business; every other event passes through untouched.
+    #[tokio::test]
+    async fn the_policy_ignores_events_that_are_not_asks() {
+        let (commands, mut rx) = tokio::sync::mpsc::channel(8);
+        let unattended = Unattended {
+            approval: shuvarie_db::ApprovalPolicy::Allow,
+            commands,
+        };
+        let sinks: Arc<Mutex<HashMap<u64, Sink>>> = Arc::new(Mutex::new(HashMap::new()));
+        for event in [Event::Pong, token("x")] {
+            answer_unattended_ask(&event, &sinks, &unattended).await;
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn ask(id: u64) -> Event {
+        Event::PermissionRequested {
+            id,
+            description: "run_shell".into(),
+            allow_session: true,
+            allow_dir: false,
+        }
+    }
+
     /// A pump over a real channel: tokens coalesce, and the final batch is delivered
     /// when the core's stream closes.
     #[tokio::test]
@@ -401,7 +556,13 @@ mod tests {
         let (sinks, receiver) = sink();
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(16);
         let (streaming, _rx) = tokio::sync::watch::channel(false);
-        let pump = tokio::spawn(run(rx, sinks, streaming, None));
+        let (commands, _rx) = tokio::sync::mpsc::channel(8);
+        let unattended = Unattended {
+            // `Ask` never answers on its own, which is what a test with no client wants.
+            approval: shuvarie_db::ApprovalPolicy::Ask,
+            commands,
+        };
+        let pump = tokio::spawn(run(rx, sinks, streaming, None, unattended));
 
         tx.send(token("he")).await.unwrap();
         tx.send(token("llo")).await.unwrap();
@@ -423,7 +584,13 @@ mod tests {
         let (sinks, receiver) = sink();
         let (tx, rx) = tokio::sync::mpsc::channel::<Event>(16);
         let (streaming, _rx) = tokio::sync::watch::channel(false);
-        let pump = tokio::spawn(run(rx, sinks, streaming, None));
+        let (commands, _rx) = tokio::sync::mpsc::channel(8);
+        let unattended = Unattended {
+            // `Ask` never answers on its own, which is what a test with no client wants.
+            approval: shuvarie_db::ApprovalPolicy::Ask,
+            commands,
+        };
+        let pump = tokio::spawn(run(rx, sinks, streaming, None, unattended));
 
         tx.send(token("a")).await.unwrap();
         tx.send(Event::Pong).await.unwrap();

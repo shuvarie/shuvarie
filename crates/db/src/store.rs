@@ -350,6 +350,7 @@ impl Store {
         provider: Option<&str>,
         model: Option<&str>,
         scene: Option<&str>,
+        approval: ApprovalPolicy,
     ) -> Result<uuid::Uuid> {
         let id = uuid::Uuid::now_v7();
         toasty::create!(Channel {
@@ -362,6 +363,7 @@ impl Store {
             scene: scene.map(str::to_string),
             kind: ChannelKind::Root,
             parent_id: None,
+            approval,
             last_active_at: jiff::Timestamp::now(),
         })
         .exec(&mut self.db)
@@ -674,7 +676,7 @@ impl Store {
                 .await
                 .map_err(|e| DbError::Query(e.to_string()))?;
         }
-        self.gc_attachment_blobs().await?;
+        self.gc_blobs().await?;
         Ok(())
     }
 
@@ -1123,7 +1125,7 @@ impl Store {
                 .exec(&mut self.db)
                 .await;
         }
-        let _ = self.gc_attachment_blobs().await;
+        let _ = self.gc_blobs().await;
     }
 
     async fn import_messages(&mut self, channel_id: uuid::Uuid, file: &ChannelFile) -> Result<()> {
@@ -1379,7 +1381,7 @@ impl Store {
                 .await
                 .map_err(|e| DbError::Query(e.to_string()))?;
         }
-        self.gc_attachment_blobs().await?;
+        self.gc_blobs().await?;
         Ok(subtree)
     }
 
@@ -1687,7 +1689,7 @@ impl Store {
         Message::delete_by_id(&mut self.db, message_id)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-        self.gc_attachment_blobs().await?;
+        self.gc_blobs().await?;
         Ok(())
     }
 
@@ -1796,9 +1798,16 @@ impl Store {
         }
         Ok(())
     }
-    /// every cascade that removes `message_attachments` rows, so a shared
-    /// blob survives while its last referencing row's deletion reclaims it.
-    async fn gc_attachment_blobs(&mut self) -> Result<()> {
+    /// Reclaims blobs nothing references any more.
+    ///
+    /// Called after every cascade that removes `message_attachments` rows, so a shared
+    /// blob survives while its last referencing row's deletion reclaims it — and once at
+    /// daemon start, because a crash mid-purge can leave a blob behind that no later
+    /// cascade will ever revisit.
+    ///
+    /// Public for that start-up sweep: the daemon opens the store and then calls this,
+    /// which is the only place outside the store that has to know the invariant.
+    pub async fn gc_blobs(&mut self) -> Result<()> {
         toasty::sql::statement(
             "DELETE FROM attachment_blobs WHERE sha256 NOT IN \
              (SELECT DISTINCT sha256 FROM message_attachments)",
@@ -1818,19 +1827,44 @@ impl Store {
         Ok(())
     }
 
+    /// Records that a channel was used: its own `updated_at`/`last_active_at`, and its
+    /// workspace's `last_used_at`.
+    ///
+    /// The workspace half is what makes "recent projects" mean recent rather than
+    /// "created first": the catalogue sorts on `last_used_at`, so without this every
+    /// project would keep the timestamp it was registered with, forever.
     async fn touch_channel(&mut self, id: uuid::Uuid) -> Result<()> {
         let now = jiff::Timestamp::now();
-        let update = Channel::update_by_id(id).updated_at(now);
-        update
+        Channel::update_by_id(id)
+            .updated_at(now)
+            .last_active_at(now)
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
+        // A raw update, so a channel whose workspace row is gone (the unclaimed
+        // workspace, or a purged one) simply touches nothing rather than failing the
+        // caller's turn.
+        toasty::sql::statement(
+            "UPDATE workspaces SET last_used_at = ?1 WHERE id = \
+             (SELECT workspace_id FROM channels WHERE id = ?2)",
+        )
+        .bind_typed(now.to_string(), db::Type::Text)
+        .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
+        .exec(&mut self.db)
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?;
         Ok(())
     }
 
     /// Persist this client's view of a channel: its chat scroll position. A raw
     /// write bypasses the model's auto-timestamps, so scrolling never reorders
     /// the channel list, and the row is created on first scroll.
+    ///
+    /// A row created here takes the next strip position, so `position` records the
+    /// order clients first looked at their channels and stays put across later scrolls.
+    /// It is assigned rather than left at a constant because a column that always reads
+    /// zero is worse than no column: the picker cannot tell "first looked at" from
+    /// "never ordered", and Phase 4's durable strip order needs the former.
     pub async fn set_scroll(&mut self, id: uuid::Uuid, scroll: StoredScroll) -> Result<()> {
         let client = self.client_key().to_string();
         toasty::sql::statement(
@@ -1838,7 +1872,9 @@ impl Store {
              (channel_id, client_id, position, scroll_sticky, scroll_turn, scroll_row) \
              VALUES (?1, ?2, \
                      COALESCE((SELECT position FROM channel_views \
-                               WHERE channel_id = ?1 AND client_id = ?2), 0), \
+                               WHERE channel_id = ?1 AND client_id = ?2), \
+                              (SELECT COALESCE(MAX(position) + 1, 0) FROM channel_views \
+                               WHERE client_id = ?2)), \
                      ?3, ?4, ?5)",
         )
         .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
@@ -1856,6 +1892,38 @@ impl Store {
         .await
         .map_err(|e| DbError::Query(e.to_string()))?;
         Ok(())
+    }
+
+    /// A channel's approval policy, or `Ask` when the row is gone.
+    ///
+    /// The daemon reads this when it starts hosting a channel: the policy decides who
+    /// answers a permission ask when nobody is attached, so it has to be known before the
+    /// first ask can arrive, not when one does.
+    pub async fn approval_of(&mut self, id: uuid::Uuid) -> Result<ApprovalPolicy> {
+        let channel = Channel::filter_by_id(id)
+            .first()
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        Ok(channel.map(|channel| channel.approval).unwrap_or_default())
+    }
+
+    /// This client's view rows, as `(channel, strip position)` in strip order.
+    ///
+    /// The durable half of the TUI's strip: Phase 4 reads this to restore tab order, and
+    /// the test that pins [`Self::set_scroll`]'s position assignment asserts against it.
+    pub async fn channel_views(&mut self) -> Result<Vec<(uuid::Uuid, u32)>> {
+        let client = self.client_key().to_string();
+        let views = ChannelView::filter(ChannelView::fields().client_id().eq(client))
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        let mut rows: Vec<(uuid::Uuid, u32)> = views
+            .into_iter()
+            .map(|view| (view.channel_id, view.position))
+            .collect();
+        rows.sort_by_key(|(_, position)| *position);
+        Ok(rows)
     }
 
     /// This client's stored view of a channel, or the default when it has none.

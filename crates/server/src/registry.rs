@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use shuvarie_config::{Config, Connections, TrustGrants};
+use shuvarie_core::permissions::PermissionAnswer;
 use shuvarie_core::permissions::Permissions;
 use shuvarie_core::{Command, Event, StartupChannel};
 use shuvarie_db::Store;
@@ -30,6 +31,16 @@ use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
 use crate::pump;
+
+/// What the pump needs to answer an ask nobody is there for.
+#[derive(Clone)]
+pub struct Unattended {
+    /// The channel's policy: `Ask` waits for a view, `Allow`/`Deny` answer directly.
+    pub approval: shuvarie_db::ApprovalPolicy,
+    /// Where an answer goes. Cloned into the pump so it survives the host being removed
+    /// mid-turn; a closed channel simply fails the send, which is the right outcome.
+    pub commands: Sender<Command>,
+}
 
 /// Depth of the command channel into a core. Matches the single-process client, so a
 /// slow consumer behaves the way it always has.
@@ -61,6 +72,9 @@ pub struct Host {
     next_view: AtomicU64,
     /// Whether a turn is streaming right now, for `Attach`'s snapshot.
     streaming: watch::Receiver<bool>,
+    /// How this channel answers an ask when no controlling view is attached. Read once at
+    /// spawn: the policy decides who answers, so it must be known before the first ask.
+    approval: shuvarie_db::ApprovalPolicy,
     /// When a person last did something to this channel (attached, detached, sent a
     /// command). The input to quiescence, which asks "has anyone needed this agent
     /// lately?" rather than "how long since the last token?".
@@ -108,6 +122,11 @@ impl Host {
         *self.streaming.borrow()
     }
 
+    /// How this channel answers its own gates when nobody is attached.
+    pub fn approval(&self) -> shuvarie_db::ApprovalPolicy {
+        self.approval
+    }
+
     /// Sends a command into the core, refusing it when the view may not type.
     ///
     /// The role check lives here rather than in the connection handler so there is
@@ -121,6 +140,30 @@ impl Host {
             .send(command)
             .await
             .map_err(|_| "the channel's agent is no longer running".to_string())
+    }
+
+    /// Answers a pending permission ask.
+    ///
+    /// The daemon does the routing rather than the core: `Command::PermissionDecide`
+    /// carries only an id and an answer, and the core has no idea who sent it. Two
+    /// guarantees matter here and both live in this one place:
+    ///
+    /// - **One answer settles the ask.** The core's pending-ask map is keyed by id and a
+    ///   second answer is a no-op, so the *first* controller to answer wins and a late
+    ///   answer from another view changes nothing.
+    /// - **A watcher cannot answer.** Same rule as typing: an observer may not make a
+    ///   security decision for a channel it does not control.
+    pub async fn decide(
+        &self,
+        role: ViewRole,
+        ask: u64,
+        decision: PermissionAnswer,
+    ) -> Result<(), String> {
+        if !role.is_control() {
+            return Err("this view is only watching; it cannot answer an ask".to_string());
+        }
+        self.send(role, Command::PermissionDecide { id: ask, decision })
+            .await
     }
 
     /// Records that someone needed this channel.
@@ -202,6 +245,7 @@ impl HostSpawner {
         grants: &TrustGrants,
         startup: StartupChannel,
         config_override: Option<PathBuf>,
+        approval: shuvarie_db::ApprovalPolicy,
     ) -> Result<Host, String> {
         let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
         if !root.is_dir() {
@@ -253,6 +297,10 @@ impl HostSpawner {
             sinks.clone(),
             streaming,
             self.registry.clone(),
+            Unattended {
+                approval,
+                commands: commands.clone(),
+            },
         ));
         Ok(Host {
             channel: channel_id,
@@ -261,6 +309,7 @@ impl HostSpawner {
             sinks,
             next_view: AtomicU64::new(0),
             streaming: streaming_rx,
+            approval,
             last_active: std::sync::Mutex::new(std::time::Instant::now()),
             pump,
             core,

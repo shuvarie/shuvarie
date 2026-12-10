@@ -18,12 +18,17 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use shuvarie_core::permissions::PermissionAnswer;
 
 /// The oldest protocol this build still understands.
-pub const PROTOCOL_MIN: u32 = 1;
+///
+/// `1` was never released, so there is nothing to stay compatible with: `2` removed a
+/// dead `Event` variant (the per-channel lock, which no longer exists), and postcard's
+/// discriminant indices shifted with it.
+pub const PROTOCOL_MIN: u32 = 2;
 /// What this build speaks. A change to a typed-stream type is a bump here, because
 /// postcard is not self-describing and "same protocol" has to mean "same schema".
-pub const PROTOCOL_MAX: u32 = 1;
+pub const PROTOCOL_MAX: u32 = 2;
 
 /// How a client is attached to a channel.
 ///
@@ -166,6 +171,10 @@ pub enum Control {
         /// Create as a child channel of this one.
         #[serde(default)]
         parent: Option<uuid::Uuid>,
+        /// How the channel answers its own permission gates when no client is attached.
+        /// Defaults to `Ask`, which is what an interactive channel wants.
+        #[serde(default)]
+        approval: shuvarie_db::ApprovalPolicy,
     },
     /// Ask to be attached. `events` is an `ipc::IpcOneShotServer` name the client
     /// just created; the server connects to it and replies
@@ -177,6 +186,18 @@ pub enum Control {
     },
     Detach {
         channel: uuid::Uuid,
+    },
+    /// Answer a channel's pending permission ask.
+    ///
+    /// The ask itself arrives as `Event::PermissionRequested` on the typed stream, so this
+    /// carries only the answer. It is a *control-plane* message rather than a `Command`
+    /// because the daemon has to know which view answered: the first answer settles the
+    /// ask for every attached view, and a watcher's answer is refused.
+    PermissionDecide {
+        channel: uuid::Uuid,
+        /// The ask's id, as the `PermissionRequested` event carried it.
+        ask: u64,
+        decision: PermissionAnswer,
     },
     ImportSession {
         path: PathBuf,
@@ -254,6 +275,7 @@ impl Control {
             Control::CreateChannel { .. } => "create_channel",
             Control::Attach { .. } => "attach",
             Control::Detach { .. } => "detach",
+            Control::PermissionDecide { .. } => "permission_decide",
             Control::ImportSession { .. } => "import_session",
             Control::ExportChannel { .. } => "export_channel",
             Control::Status => "status",
@@ -283,6 +305,7 @@ impl Control {
                 | Control::CreateChannel { .. }
                 | Control::Attach { .. }
                 | Control::Detach { .. }
+                | Control::PermissionDecide { .. }
                 | Control::ImportSession { .. }
                 | Control::ExportChannel { .. }
                 | Control::Status
@@ -319,6 +342,7 @@ mod tests {
                 grants: shuvarie_config::TrustGrants::all(),
                 transient: false,
                 parent: Some(channel),
+                approval: shuvarie_db::ApprovalPolicy::Allow,
             },
             Control::Attach {
                 channel,
@@ -326,6 +350,16 @@ mod tests {
                 events: "shuvarie-one-shot-xyz".into(),
             },
             Control::Detach { channel },
+            Control::PermissionDecide {
+                channel,
+                ask: 7,
+                decision: PermissionAnswer::AllowSession,
+            },
+            Control::PermissionDecide {
+                channel,
+                ask: 7,
+                decision: PermissionAnswer::AllowSession,
+            },
             Control::ImportSession {
                 path: PathBuf::from("/c.json"),
             },
@@ -419,6 +453,7 @@ mod tests {
                     | Control::CreateChannel { .. }
                     | Control::Attach { .. }
                     | Control::Detach { .. }
+                    | Control::PermissionDecide { .. }
                     | Control::ImportSession { .. }
                     | Control::ExportChannel { .. }
                     | Control::Status

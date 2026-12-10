@@ -113,7 +113,7 @@ impl Catalogue {
             title: stored.title,
             workspace,
             kind: "root".to_string(),
-            approval: "ask".to_string(),
+            approval: shuvarie_db::ApprovalPolicy::Ask.as_str().to_string(),
             updated_at_ms: stored.updated_at.as_millisecond(),
             message_count: stored.messages.len() as u64,
             hosted,
@@ -125,15 +125,42 @@ impl Catalogue {
     /// The workspace row is created on first sight, so a client can name a directory
     /// the server has never seen and get a channel in it.
     pub async fn create(&self, root: &Path, title: &str) -> Result<uuid::Uuid, String> {
+        self.create_with(root, title, shuvarie_db::ApprovalPolicy::Ask)
+            .await
+    }
+
+    /// Creates a channel under an explicit approval policy.
+    ///
+    /// The policy is how the channel answers its own gates when no client is attached: a
+    /// channel created to run unattended (a worker, or one a script opens) needs `Allow`
+    /// or `Deny` rather than an ask nobody will answer.
+    pub async fn create_with(
+        &self,
+        root: &Path,
+        title: &str,
+        approval: shuvarie_db::ApprovalPolicy,
+    ) -> Result<uuid::Uuid, String> {
         let mut store = self.store.lock().await;
         let workspace = store
             .workspace_for(root)
             .await
             .map_err(|e| format!("workspace: {e}"))?;
         store
-            .create_channel_in(workspace, title, None, None, None)
+            .create_channel_in(workspace, title, None, None, None, approval)
             .await
             .map_err(|e| format!("create channel: {e}"))
+    }
+
+    /// A channel's approval policy, for the daemon to carry into its host.
+    pub async fn approval_of(
+        &self,
+        channel: uuid::Uuid,
+    ) -> Result<shuvarie_db::ApprovalPolicy, String> {
+        let mut store = self.store.lock().await;
+        store
+            .approval_of(channel)
+            .await
+            .map_err(|e| format!("approval: {e}"))
     }
 
     /// Deletes a channel and everything hanging off it.
@@ -244,7 +271,10 @@ fn entry(
         title: summary.title,
         workspace,
         kind: "root".to_string(),
-        approval: "ask".to_string(),
+        // The store keeps the real policy; the summary does not carry it, so the listing
+        // reports the default. `ChannelEntry::approval` is a display string for the
+        // picker, and nothing makes a decision from it.
+        approval: shuvarie_db::ApprovalPolicy::Ask.as_str().to_string(),
         updated_at_ms: summary.updated_at_epoch_ms,
         message_count: summary.message_count,
         hosted: hosted.contains(&summary.id),

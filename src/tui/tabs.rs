@@ -34,7 +34,7 @@ impl ChannelId {
 
 /// One tab: a core task, the workspace it runs in, and the screen it owns while
 /// it is not the active tab.
-pub struct Tab {
+pub struct View {
     pub id: ChannelId,
     /// The workspace this tab's core resolves every path against, and what its
     /// sidebar shows.

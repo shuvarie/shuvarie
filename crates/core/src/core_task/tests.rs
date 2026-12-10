@@ -244,7 +244,7 @@ fn progress_is_content_not_bookkeeping() {
 async fn stream_events_forward_and_accumulate_usage() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(16);
 
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
@@ -350,7 +350,7 @@ async fn stream_events_forward_and_accumulate_usage() {
 async fn committed_turn_records_model_use_and_broadcasts() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(16);
 
     let stream: shuvarie_llm::StreamStream =
@@ -405,7 +405,7 @@ async fn committed_turn_records_model_use_and_broadcasts() {
     }
     assert_eq!(
         saw_used,
-        Some(vec![crate::session::ModelUsage {
+        Some(vec![crate::transcript::ModelUsage {
             code: "test-org/test-model".into(),
             scene: Some("Plan".into()),
         }])
@@ -433,7 +433,7 @@ async fn committed_turn_records_model_use_and_broadcasts() {
 async fn committed_turn_persists_the_last_main_request_usage() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
 
     // Two completed calls (a tool turn, then the reply): the stream reports
@@ -517,7 +517,7 @@ async fn committed_turn_persists_the_last_main_request_usage() {
 async fn stream_error_schedules_turn_retry_and_leaves_session_clean() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(16);
 
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
@@ -589,7 +589,7 @@ async fn stream_done_waits_for_queued_worker_items_to_drain() {
     // the TUI finishes every tool block before committing the turn.
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(16);
 
     let done = StreamItem::Done {
@@ -717,7 +717,7 @@ async fn stream_done_waits_for_queued_worker_items_to_drain() {
 async fn worker_events_forward_and_usage_accumulates() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(16);
 
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
@@ -864,7 +864,7 @@ async fn overflow_without_plan_reports_error_without_compaction_events() {
     // summarizer call to bracket).
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(16);
 
     let stream: shuvarie_llm::StreamStream =
@@ -934,7 +934,7 @@ async fn spawn_preempt_stream(
     deny_cut: crate::permissions::DenyCut,
     tool_concurrency: usize,
 ) -> (
-    Arc<Mutex<Session>>,
+    Arc<Mutex<Transcript>>,
     tokio::sync::mpsc::Receiver<Event>,
     tokio::sync::mpsc::Receiver<StreamOutcome>,
 ) {
@@ -953,13 +953,13 @@ async fn spawn_stream_core(
     deny_cut: crate::permissions::DenyCut,
     tool_concurrency: usize,
 ) -> (
-    Arc<Mutex<Session>>,
+    Arc<Mutex<Transcript>>,
     tokio::sync::mpsc::Receiver<Event>,
     tokio::sync::mpsc::Receiver<StreamOutcome>,
 ) {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
@@ -1658,7 +1658,7 @@ async fn steered_prompt_cuts_mid_stream_when_armed_between_actions() {
     // call executes).
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
@@ -1751,7 +1751,7 @@ async fn steered_prompt_cuts_mid_stream_when_armed_between_actions() {
 
 #[tokio::test]
 async fn interrupted_turn_persists_pending_tools_as_killed() {
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store.create_channel("cut", None, None, None).await.unwrap();
@@ -1860,7 +1860,7 @@ async fn interrupted_turn_persists_pending_tools_as_killed() {
 async fn tool_result_clears_the_pending_call() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
@@ -2109,7 +2109,7 @@ async fn a_queued_worker_call_is_promoted_with_its_worker_marker() {
 async fn committed_turn_reports_and_persists_its_meta() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
@@ -2228,7 +2228,7 @@ async fn committed_turn_reports_and_persists_its_meta() {
 async fn text_runs_seal_at_tool_gaps() {
     let client =
         ProviderClient::build(ProviderKind::new(ProviderType::Ollama, None), None, None).unwrap();
-    let session = Arc::new(Mutex::new(Session::new()));
+    let session = Arc::new(Mutex::new(Transcript::new()));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
@@ -2320,7 +2320,7 @@ async fn text_runs_seal_at_tool_gaps() {
 /// per attempt, as in production).
 async fn drive_turn_attempt(
     store: &Store,
-    session: &Arc<Mutex<Session>>,
+    session: &Arc<Mutex<Transcript>>,
     items: Vec<StreamItem>,
     continuation: Option<Continuation>,
 ) -> StreamOutcome {
@@ -2405,7 +2405,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
         .await
         .unwrap();
 
-    let session = Arc::new(Mutex::new(Session::from_stored(
+    let session = Arc::new(Mutex::new(Transcript::from_stored(
         store.load_channel(id).await.unwrap(),
     )));
     let continuation = session
@@ -2454,7 +2454,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
 
     // The next retry resumes the reloaded session (as the run loop does after
     // a failure) and finishes the turn.
-    *session.lock().await = Session::from_stored(stored);
+    *session.lock().await = Transcript::from_stored(stored);
     let continuation = session
         .lock()
         .await
@@ -2638,7 +2638,7 @@ async fn fork_session_at_the_root_prompt_starts_over() {
     );
     assert_eq!(stored.messages.len(), 4, "every row stays in the tree");
 
-    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let loaded = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert!(
         loaded.messages.is_empty(),
         "a reload of a cleared path shows an empty chat"
@@ -2706,7 +2706,7 @@ async fn fork_session_after_a_turn_walks_to_the_reply() {
         "the tip walks to the reply itself"
     );
 
-    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let loaded = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(
         loaded.messages.len(),
         2,
@@ -2758,7 +2758,7 @@ async fn fork_session_undo_on_a_root_only_session_starts_over() {
     );
     assert_eq!(stored.messages.len(), 1, "the root prompt survives");
 
-    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let loaded = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert!(
         loaded.messages.is_empty(),
         "a reload of a cleared path shows an empty chat"
@@ -2768,7 +2768,7 @@ async fn fork_session_undo_on_a_root_only_session_starts_over() {
         .append_message(sid, None, shuvarie_llm::Role::User, "again")
         .await
         .unwrap();
-    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let loaded = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(
         loaded.messages.len(),
         1,
@@ -2795,7 +2795,7 @@ async fn delete_branch_on_the_active_path_rewinds_to_the_parent() {
     );
     assert_eq!(stored.messages.len(), 2, "the subtree goes with the node");
 
-    let loaded = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let loaded = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(loaded.leaf_id, Some(ids[1]));
     assert_eq!(
         loaded.messages.len(),
@@ -3051,7 +3051,7 @@ async fn merged_turn_channels_follow_their_tool_start() {
 /// config, and no active provider so a replay inside `resume_last_turn`
 /// deterministically stops at the "no active provider" guard instead of
 /// touching the network. Returns the event receiver the test can inspect.
-async fn resume_ctx(store: Store, session: Session) -> (CoreCtx, Receiver<Event>) {
+async fn resume_ctx(store: Store, session: Transcript) -> (CoreCtx, Receiver<Event>) {
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Event>(16);
     let (stream_done_tx, _stream_done_rx) = tokio::sync::mpsc::channel(4);
     let (question_tx, _question_rx) = tokio::sync::mpsc::channel(8);
@@ -3167,7 +3167,7 @@ async fn failed_turn_state() -> (Store, uuid::Uuid, shuvarie_db::StoredMessage) 
 #[tokio::test]
 async fn codemode_is_offered_by_default_and_auto_narrows_it() {
     let store = Store::open_in_memory().await.unwrap();
-    let (mut ctx, _rx) = resume_ctx(store, Session::new()).await;
+    let (mut ctx, _rx) = resume_ctx(store, Transcript::new()).await;
 
     assert_eq!(
         ctx.config.codemode.enabled,
@@ -3207,7 +3207,7 @@ async fn turn_retry_resume_keeps_the_interrupted_partial_branch() {
     // tool call) remain on the active path, and the retried attempt
     // continues the same branch under it instead of forking away.
     let (mut store, sid, partial) = failed_turn_state().await;
-    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let session = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.messages.len(), 2, "path counts the partial too");
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 
@@ -3325,7 +3325,7 @@ async fn retryable_failure_records_a_cut_off_tool_call() {
         .append_message(id, None, shuvarie_llm::Role::User, "go")
         .await
         .unwrap();
-    let session = Arc::new(Mutex::new(Session::from_stored(
+    let session = Arc::new(Mutex::new(Transcript::from_stored(
         store.load_channel(id).await.unwrap(),
     )));
 
@@ -3361,7 +3361,7 @@ async fn retryable_failure_records_a_cut_off_tool_call() {
 
     // The reload rebuilds the request from that record: the resumed prompt is
     // the tool result answering the cut-off call, and the row is continued.
-    let reloaded = Session::from_stored(stored);
+    let reloaded = Transcript::from_stored(stored);
     let request = ResumePlan::of(&reloaded).expect("a turn to resume");
     assert_eq!(request.prompt.role, shuvarie_llm::Role::User);
     assert_eq!(request.prompt.tool_results.len(), 1);
@@ -3380,7 +3380,7 @@ async fn cut_running_stream_leaves_a_finishing_turn_alone() {
     // A cancel racing the reply commit (or a compaction splice) must not abort
     // the task mid-sequence: the turn reports its own outcome instead.
     let store = Store::open_in_memory().await.unwrap();
-    let (mut ctx, mut event_rx) = resume_ctx(store, Session::new()).await;
+    let (mut ctx, mut event_rx) = resume_ctx(store, Transcript::new()).await;
     let handle = tokio::spawn(std::future::pending::<()>()).abort_handle();
     ctx.active_stream = Some(handle);
     let turn_state = Arc::new(Mutex::new(TurnState::default()));
@@ -3415,7 +3415,7 @@ async fn a_cooperative_cancel_persists_the_partial_as_interrupted() {
         .append_message(id, None, shuvarie_llm::Role::User, "go")
         .await
         .unwrap();
-    let session = Arc::new(Mutex::new(Session::from_stored(
+    let session = Arc::new(Mutex::new(Transcript::from_stored(
         store.load_channel(id).await.unwrap(),
     )));
 
@@ -3456,7 +3456,7 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
         .append_message(id, None, shuvarie_llm::Role::User, "go")
         .await
         .unwrap();
-    let session = Arc::new(Mutex::new(Session::from_stored(
+    let session = Arc::new(Mutex::new(Transcript::from_stored(
         store.load_channel(id).await.unwrap(),
     )));
 
@@ -3515,7 +3515,7 @@ async fn a_completed_worker_call_leaves_no_killed_record() {
         .append_message(id, None, shuvarie_llm::Role::User, "go")
         .await
         .unwrap();
-    let session = Arc::new(Mutex::new(Session::from_stored(
+    let session = Arc::new(Mutex::new(Transcript::from_stored(
         store.load_channel(id).await.unwrap(),
     )));
 
@@ -3613,7 +3613,7 @@ async fn overflow_resume_continues_the_interrupted_row_past_the_summary() {
         )
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let session = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.leaf_id, Some(partial.id));
     assert_eq!(session.summaries.len(), 1, "the path carries the summary");
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
@@ -3671,7 +3671,7 @@ async fn turn_retry_resume_does_not_rewind_past_a_user_tip() {
         .append_message(sid, None, shuvarie_llm::Role::User, "hi")
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let session = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 
     ctx.resume_last_turn(ResumeMode::TurnRetry).await;
@@ -3754,7 +3754,7 @@ async fn turn_retry_resume_continues_the_interrupted_reply() {
         )
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let session = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.leaf_id, Some(partial.id));
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 
@@ -3841,7 +3841,7 @@ async fn turn_retry_resume_keeps_the_turn_after_an_empty_retry_tip() {
         )
         .await
         .unwrap();
-    let session = Session::from_stored(store.load_channel(sid).await.unwrap());
+    let session = Transcript::from_stored(store.load_channel(sid).await.unwrap());
     assert_eq!(session.leaf_id, Some(empty.id));
     let (mut ctx, mut event_rx) = resume_ctx(store, session).await;
 

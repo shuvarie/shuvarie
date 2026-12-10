@@ -13,6 +13,26 @@
 - `./crates/lsp/` (`shuvarie-lsp`): LSP module
 - `./crates/mcp/` (`shuvarie-mcp`): MCP module
 - `./crates/codemode/` (`shuvarie-codemode`): Codemode module
+- `./crates/ipc/` (`shuvarie-ipc`): the transport — front door, lock, control plane, typed channel wire
+- `./crates/server/` (`shuvarie-server`): the channel daemon — catalogue, host registry, event pump, lifecycle
+
+## The daemon
+
+Agents live in a long-lived daemon, not in the TUI. `shuvarie` is a client: it owns the
+terminal and the view state, attach/detach the channels it shows, and never opens the
+database. `shuvarie-server` owns the one global `data.db`, the agent loops, and the LSP/MCP
+children. See `docs/designs/server-client.md`.
+
+Two consequences worth knowing before touching either side:
+
+- **One writer.** `data.db` is opened by the daemon, and by `shuvarie migrate` (which refuses
+  while a daemon is running). Nothing else opens it.
+- **The wire is strict.** `Command` and `Event` cross on postcard, which is not
+  self-describing: adding a field or a variant changes the layout and requires bumping
+  `PROTOCOL_MAX` in `crates/ipc/src/control.rs`. Anything that can appear inside either
+  belongs in the payload round-trip test in `crates/ipc/src/wire.rs`, and
+  `#[serde(skip_serializing_if)]` must not appear in that tree — it is safe in JSON and
+  silently corrupting in postcard.
 
 ## Architecture
 

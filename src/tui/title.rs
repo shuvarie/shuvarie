@@ -152,7 +152,7 @@ impl TitlePopup {
             return;
         }
         let popup = centered_rect(46, 18, area);
-        popup::dialog(frame, popup, "Session Title", dimmed, |inner, buf| {
+        popup::dialog(frame, popup, "Transcript Title", dimmed, |inner, buf| {
             if inner.width == 0 || inner.height == 0 {
                 return;
             }

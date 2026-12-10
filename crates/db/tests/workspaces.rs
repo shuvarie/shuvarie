@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use shuvarie_config::DbConfig;
-use shuvarie_db::{GLOBAL_DB_FILE, LEGACY_DIR_MAP_FILE, Store};
+use shuvarie_db::{GLOBAL_DB_FILE, LEGACY_DIR_MAP_FILE, Store, StoredScroll};
 
 /// Channel ids in a listing, in the order the store returned them.
 async fn ids(store: &mut Store) -> Vec<uuid::Uuid> {
@@ -315,6 +315,115 @@ async fn a_workspace_path_is_canonicalized() {
         .await
         .unwrap();
     assert_eq!(ids(&mut b).await, [id]);
+}
+
+/// Using a channel moves its workspace up the "recent projects" order.
+///
+/// The catalogue sorts on `workspaces.last_used_at`, so without this a project keeps
+/// whatever timestamp it was registered with and "recent" degenerates into "created
+/// first". The comparison needs a measurable gap, so the test sleeps a few
+/// milliseconds rather than trusting a clock's resolution.
+#[tokio::test]
+async fn using_a_channel_refreshes_its_workspace_last_used() {
+    let data = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let db = DbConfig::default();
+
+    let mut a = Store::open_scoped_in(data.path(), first.path(), &db)
+        .await
+        .unwrap();
+    let older = a.create_channel("older", None, None, None).await.unwrap();
+    drop(a);
+    let mut b = Store::open_scoped_in(data.path(), second.path(), &db)
+        .await
+        .unwrap();
+    b.create_channel("newer", None, None, None).await.unwrap();
+    drop(b);
+
+    // Both workspaces exist with their creation timestamps; `second` is the most recent.
+    let mut store = Store::open_scoped_in(data.path(), first.path(), &db)
+        .await
+        .unwrap();
+    let before = store.list_workspaces().await.unwrap();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].path, canonical(second.path()));
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Using the *older* workspace's channel moves it to the front.
+    store
+        .append_message(older, None, shuvarie_llm::Role::User, "hi")
+        .await
+        .unwrap();
+
+    let after = store.list_workspaces().await.unwrap();
+    assert_eq!(
+        after[0].path,
+        canonical(first.path()),
+        "the workspace whose channel was used is now the most recent"
+    );
+}
+
+/// A channel's own activity timestamp moves with its messages, not only at creation.
+#[tokio::test]
+async fn appending_a_message_marks_the_channel_active() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let id = store.create_channel("c", None, None, None).await.unwrap();
+    let created = store.load_channel(id).await.unwrap().updated_at;
+
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    store
+        .append_message(id, None, shuvarie_llm::Role::User, "hello")
+        .await
+        .unwrap();
+    let after = store.load_channel(id).await.unwrap();
+    assert!(
+        after.updated_at > created,
+        "a turn moves the channel's timestamp"
+    );
+}
+
+/// A view row takes the next strip position, and keeps it across later scrolls.
+///
+/// The column would otherwise always read zero, which the picker cannot distinguish from
+/// "never ordered" — and Phase 4's durable strip order needs the former.
+#[tokio::test]
+async fn a_channel_view_takes_the_next_strip_position() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let one = store.create_channel("one", None, None, None).await.unwrap();
+    let two = store.create_channel("two", None, None, None).await.unwrap();
+
+    store
+        .set_scroll(one, StoredScroll::default())
+        .await
+        .unwrap();
+    store
+        .set_scroll(two, StoredScroll::default())
+        .await
+        .unwrap();
+    // Re-scrolling the first must not move it to the end of the strip.
+    store
+        .set_scroll(
+            one,
+            StoredScroll {
+                sticky: false,
+                anchor: Some((3, 7)),
+            },
+        )
+        .await
+        .unwrap();
+
+    let views = store.channel_views().await.unwrap();
+    assert_eq!(
+        views,
+        vec![(one, 0), (two, 1)],
+        "positions are assigned once"
+    );
+    // And the scroll itself survived the re-insert.
+    assert_eq!(
+        store.load_channel(one).await.unwrap().scroll.anchor,
+        Some((3, 7))
+    );
 }
 
 #[allow(dead_code)]

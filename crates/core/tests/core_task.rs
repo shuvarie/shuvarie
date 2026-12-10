@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use shuvarie_core::{
-    Active, Command, Config, Connections, Event, ProviderConfig, Session, StartupChannel,
-    TitleConfig, TrustGrants, run,
+    Active, Command, Config, Connections, Event, ProviderConfig, StartupChannel, TitleConfig,
+    Transcript, TrustGrants, run,
 };
 use shuvarie_db::Store;
 
@@ -1730,7 +1730,7 @@ async fn reload_reconstructs_tool_records_at_dense_message_indices() {
         .unwrap();
 
     let stored = store.load_channel(sid).await.unwrap();
-    let session = Session::from_stored(stored);
+    let session = Transcript::from_stored(stored);
 
     assert_eq!(session.messages.len(), 2);
     assert_eq!(session.tool_records.len(), 1);
@@ -1796,7 +1796,7 @@ async fn reload_after_resume_maps_tools_to_new_dense_indices() {
         .unwrap();
 
     let stored = store.load_channel(sid).await.unwrap();
-    let session = Session::from_stored(stored);
+    let session = Transcript::from_stored(stored);
 
     assert_eq!(session.messages.len(), 2);
     assert_eq!(session.tool_records.len(), 1);
@@ -3980,7 +3980,7 @@ async fn core_with_mock_config(
 
 /// Drain events until the session loads, returning the loaded snapshot: the
 /// startup load and `Command::LoadSession` both answer with exactly this.
-async fn recv_session_loaded(event_rx: &mut tokio::sync::mpsc::Receiver<Event>) -> Session {
+async fn recv_session_loaded(event_rx: &mut tokio::sync::mpsc::Receiver<Event>) -> Transcript {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let ev = tokio::time::timeout(deadline - tokio::time::Instant::now(), event_rx.recv())

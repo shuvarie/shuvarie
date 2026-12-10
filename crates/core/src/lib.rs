@@ -19,7 +19,6 @@ pub mod permissions;
 pub mod provider_env;
 pub mod question;
 pub mod scenes;
-pub mod session;
 pub mod shell;
 pub mod skills;
 #[cfg(test)]
@@ -27,6 +26,7 @@ pub(crate) mod test_util;
 pub mod title;
 pub mod tool_record;
 pub mod tools;
+pub mod transcript;
 pub mod truncate;
 pub(crate) mod walk;
 
@@ -41,7 +41,6 @@ pub use permissions::{
 };
 pub use provider_env::DetectedProvider;
 pub use question::{QuestionPrompt, QuestionRequest};
-pub use session::{MessageMeta, ModelUsage, Session};
 pub use shuvarie_config::*;
 pub use shuvarie_db::{ChannelSummary, MsgRole, SearchHit, SearchSource, StoredScroll};
 pub use shuvarie_llm::{ChatMsg, ChatToolCall, ChatToolResult, Model, Role, TokenUsage};
@@ -49,3 +48,4 @@ pub use shuvarie_lsp::{DiagnosticInfo, DiagnosticSeverity, LspStatus, ServerStat
 pub use shuvarie_mcp::{McpStatus, McpStatusState};
 pub use skills::{Skill, SkillWarning, Skills};
 pub use tools::todos::TodoState;
+pub use transcript::{MessageMeta, ModelUsage, Transcript};

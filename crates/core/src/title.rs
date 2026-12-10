@@ -1,4 +1,4 @@
-//! Session title drafting. By default (`ui.title` without `auto-gen`) the
+//! Transcript title drafting. By default (`ui.title` without `auto-gen`) the
 //! title is (part of) the session's first user prompt, with no LLM involved.
 //! `auto-gen` opts into the LLM drafting described here — right after a
 //! session's first user prompt creates the session, the configured (or

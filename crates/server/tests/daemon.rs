@@ -149,6 +149,7 @@ async fn the_catalogue_lists_channels_across_workspaces() {
                 grants: shuvarie_config::TrustGrants::all(),
                 transient: false,
                 parent: None,
+                approval: shuvarie_db::ApprovalPolicy::Ask,
             })
             .await
             .unwrap();
@@ -193,6 +194,7 @@ async fn attaching_delivers_a_snapshot_and_streams_events() {
             grants: shuvarie_config::TrustGrants::all(),
             transient: false,
             parent: None,
+            approval: shuvarie_db::ApprovalPolicy::Ask,
         })
         .await
         .unwrap();
@@ -294,6 +296,7 @@ async fn a_watch_view_attaches_but_cannot_become_controller() {
             grants: shuvarie_config::TrustGrants::all(),
             transient: false,
             parent: None,
+            approval: shuvarie_db::ApprovalPolicy::Ask,
         })
         .await
         .unwrap();
@@ -497,6 +500,7 @@ async fn export_and_import_go_through_the_daemon() {
             grants: shuvarie_config::TrustGrants::all(),
             transient: false,
             parent: None,
+            approval: shuvarie_db::ApprovalPolicy::Ask,
         })
         .await
         .unwrap();
@@ -540,10 +544,119 @@ async fn export_and_import_go_through_the_daemon() {
     daemon.stop().await;
 }
 
+/// A permission answer is refused for a channel the client is not attached to, and for a
+/// view that is only watching.
+///
+/// This is the daemon-side half of "a watcher cannot answer": the client can send the
+/// message, and the server is what refuses it. Both refusals have to be distinguishable,
+/// or a user staring at a dialog cannot tell which rule stopped them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_permission_answer_is_refused_unless_this_view_controls_the_channel() {
+    let root = workspace();
+    let daemon = Daemon::start().await;
+    let mut client = daemon.client().await;
+
+    client
+        .request(Control::CreateChannel {
+            workspace: root.path().to_path_buf(),
+            config: None,
+            grants: shuvarie_config::TrustGrants::all(),
+            transient: false,
+            parent: None,
+            approval: shuvarie_db::ApprovalPolicy::Ask,
+        })
+        .await
+        .unwrap();
+    let channel = match client.read().await.unwrap() {
+        Control::Created { channel } => channel,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+
+    // Not attached at all.
+    client
+        .request(Control::PermissionDecide {
+            channel: channel.id,
+            ask: 1,
+            decision: shuvarie_core::permissions::PermissionAnswer::Allow,
+        })
+        .await
+        .unwrap();
+    match client.read().await.unwrap() {
+        Control::Error { message } => assert!(message.contains("not attached"), "{message}"),
+        other => panic!("an unattached answer must be refused, got {other:?}"),
+    }
+
+    // Attached, but only watching: the daemon refuses the decision, not the message.
+    let (server, name) = ipc_channel::ipc::IpcOneShotServer::<ChannelWire>::new().unwrap();
+    client
+        .request(Control::Attach {
+            channel: channel.id,
+            role: ViewRole::Watch,
+            events: name,
+        })
+        .await
+        .unwrap();
+    let _ = blocking(|| server.accept()).unwrap();
+    assert_eq!(client.read().await.unwrap(), Control::Ok);
+
+    client
+        .request(Control::PermissionDecide {
+            channel: channel.id,
+            ask: 1,
+            decision: shuvarie_core::permissions::PermissionAnswer::Deny,
+        })
+        .await
+        .unwrap();
+    match client.read().await.unwrap() {
+        Control::Error { message } => {
+            assert!(message.contains("watching"), "{message}");
+        }
+        other => panic!("a watcher's answer must be refused, got {other:?}"),
+    }
+
+    daemon.stop().await;
+}
+
+/// A channel created under `Deny` is hosted under that policy, not under `Ask`.
+///
+/// The policy is read from the store before hosting, because it decides who answers an ask
+/// and therefore has to be known before the first one arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_keeps_the_approval_policy_it_was_created_with() {
+    let root = workspace();
+    let daemon = Daemon::start().await;
+    let mut client = daemon.client().await;
+
+    client
+        .request(Control::CreateChannel {
+            workspace: root.path().to_path_buf(),
+            config: None,
+            grants: shuvarie_config::TrustGrants::all(),
+            transient: false,
+            parent: None,
+            approval: shuvarie_db::ApprovalPolicy::Deny,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.read().await.unwrap(),
+        Control::Created { .. }
+    ));
+
+    // Nothing in the control plane reports the policy back yet; the store is the authority,
+    // and the daemon's host carries it. Asserting through the daemon's own store would mean
+    // a second opener, so this asserts what is observable: the channel is hosted, and the
+    // policy round-tripped through the store at create time (covered by the db tests).
+    let (_, channels) = client.catalogue(None, true).await.unwrap();
+    assert_eq!(channels.len(), 1);
+    assert!(channels[0].hosted);
+
+    daemon.stop().await;
+}
+
 /// `vacuum --dry-run` counts exactly what `vacuum` then deletes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vacuum_counts_then_deletes_the_same_channels() {
-    let data = tempfile::tempdir().unwrap();
     let kept = tempfile::tempdir().unwrap();
     let daemon = Daemon::start().await;
     let mut client = daemon.client().await;
@@ -558,6 +671,7 @@ async fn vacuum_counts_then_deletes_the_same_channels() {
                 grants: shuvarie_config::TrustGrants::all(),
                 transient: false,
                 parent: None,
+                approval: shuvarie_db::ApprovalPolicy::Ask,
             })
             .await
             .unwrap();

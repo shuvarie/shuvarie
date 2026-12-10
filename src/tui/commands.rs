@@ -266,7 +266,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
             CommandAction::CloseTab,
         ),
         CommandEntry::builtin(
-            "Session tree",
+            "Transcript tree",
             "Walk the tree, fork from a node",
             CommandAction::OpenTree,
         ),

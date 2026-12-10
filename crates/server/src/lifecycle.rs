@@ -224,6 +224,15 @@ pub async fn run_foreground(options: RunOptions) -> Result<(), String> {
     let store = Store::open_catalogue_in(&data_dir, &options.db)
         .await
         .map_err(|e| format!("store: {e}"))?;
+    // A crash between deleting attachment rows and reclaiming their blobs leaves the
+    // bytes behind with nothing that would ever revisit them; start-up is the one point
+    // where the whole table can be checked cheaply.
+    if let Err(e) = {
+        let mut store = store.clone();
+        store.gc_blobs().await
+    } {
+        eprintln!("server: attachment blob sweep failed: {e}");
+    }
     let registry = Registry::new();
     let ctx = Arc::new(Ctx {
         catalogue: Catalogue::new(store, registry.clone()),

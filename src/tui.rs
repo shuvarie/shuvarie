@@ -408,7 +408,7 @@ where
     // the active model. `None` otherwise. Armed by [`arm_peak_wake`], which
     // keeps a pending deadline instead of re-deriving it on every draw.
     let mut peak_wake: Option<Instant> = None;
-    // Session picker list refresh: while the picker is open the list is
+    // Transcript picker list refresh: while the picker is open the list is
     // re-fetched periodically so lock states stay live.
     let mut picker_wake;
     const PICKER_REFRESH: Duration = Duration::from_secs(2);
@@ -569,7 +569,7 @@ where
                     apply_msg(
                         &mut app,
                         rat.backend_mut().terminal_mut(),
-                        Some(AppMessage::Tab {
+                        Some(AppMessage::View {
                             tab,
                             msg: Box::new(AppMessage::BranchChanged),
                         }),

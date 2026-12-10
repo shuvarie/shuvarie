@@ -139,7 +139,7 @@ pub enum AskScope {
     Dir(PathBuf),
 }
 
-/// Session-scoped memory behind the "allow for this session" answer: the
+/// Transcript-scoped memory behind the "allow for this session" answer: the
 /// scopes granted so far, consulted before the next ask with the same scope
 /// is surfaced. Lives in the [`PermissionGate`] so the consulting side (the
 /// paused tools) and the recording side (the answered requests) share one

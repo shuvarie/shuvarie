@@ -320,10 +320,10 @@ pub enum ChatMessage {
     /// uninterrupted.
     AttemptCut,
     Load {
-        session: shuvarie_core::Session,
+        session: shuvarie_core::Transcript,
     },
     Forked {
-        session: shuvarie_core::Session,
+        session: shuvarie_core::Transcript,
     },
     Reset,
     LspDiagnostics {
@@ -484,7 +484,7 @@ pub struct Chat {
     streaming: bool,
     interrupted: bool,
     lsp_diagnostics: BTreeMap<String, Vec<DiagnosticInfo>>,
-    stored: Option<shuvarie_core::Session>,
+    stored: Option<shuvarie_core::Transcript>,
     stored_len: usize,
     scroll: RefCell<Scroll>,
     width: Cell<u16>,
@@ -1837,7 +1837,7 @@ impl Chat {
         self.streaming = false;
     }
 
-    fn apply_session(&mut self, session: shuvarie_core::Session, scroll: ScrollInit) {
+    fn apply_session(&mut self, session: shuvarie_core::Transcript, scroll: ScrollInit) {
         self.clear_selection();
         let interrupted = session.last_assistant_interrupted();
         let ests = build_turn_ests(&session, interrupted);
@@ -2429,7 +2429,7 @@ impl Chat {
 /// single blocks, assistant messages assemble reasoning and text runs at the
 /// tool-call positions they streamed at (`after_tool`), the summary marker,
 /// and the tool blocks in record order.
-fn materialize_blocks(session: &shuvarie_core::Session, idx: usize) -> Vec<Block> {
+fn materialize_blocks(session: &shuvarie_core::Transcript, idx: usize) -> Vec<Block> {
     let message = &session.messages[idx];
     let mut blocks = Vec::new();
     match message.role {
@@ -2502,7 +2502,7 @@ fn materialize_blocks(session: &shuvarie_core::Session, idx: usize) -> Vec<Block
 
 /// Precompute the lazy-turn height estimates of a stored session in one pass:
 /// tool records are grouped per message so the walk stays linear.
-fn build_turn_ests(session: &shuvarie_core::Session, interrupted: bool) -> Vec<TurnEst> {
+fn build_turn_ests(session: &shuvarie_core::Transcript, interrupted: bool) -> Vec<TurnEst> {
     let mut by_msg: BTreeMap<u64, Vec<&ToolRecord>> = BTreeMap::new();
     for record in &session.tool_records {
         by_msg.entry(record.message_seq).or_default().push(record);
@@ -2890,7 +2890,7 @@ pub(crate) mod tests {
 
     #[test]
     fn lazy_user_est_folds_attachment_rows() {
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user_with(
             "describe",
             vec![image_attachment("a"), image_attachment("b")],
@@ -3359,7 +3359,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reload_interleaves_reasoning_between_tool_records() {
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("do it");
         session.push_assistant("done");
         session.reasoning.insert(
@@ -3391,7 +3391,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reload_interleaves_text_between_tool_records() {
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("do it");
         session.push_assistant("start\n\nmid");
         session.text_segments.insert(
@@ -3420,7 +3420,7 @@ pub(crate) mod tests {
 
     #[test]
     fn reload_keeps_trailing_text_without_segments() {
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("do it");
         session.push_assistant("all at the end");
         session.tool_records = vec![tool_record(1)];
@@ -3578,8 +3578,8 @@ pub(crate) mod tests {
     /// single-line tool outputs that wrap over many rows and long reasoning
     /// paragraphs. This is the shape that made estimate↔exact height flapping
     /// visible as scroll jitter.
-    fn est_hostile_session(turns: usize) -> shuvarie_core::Session {
-        let mut session = shuvarie_core::Session::new();
+    fn est_hostile_session(turns: usize) -> shuvarie_core::Transcript {
+        let mut session = shuvarie_core::Transcript::new();
         for i in 0..turns {
             session.push_user(format!("do task {i}"));
             session.push_assistant(format!("done task {i}"));
@@ -3615,7 +3615,7 @@ pub(crate) mod tests {
     /// session restores its persisted `StoredScroll`, and the fixture's
     /// default is unpinned — the viewport would open at the very top instead
     /// of following the last turn.
-    fn bottom_pinned_session(turns: usize) -> shuvarie_core::Session {
+    fn bottom_pinned_session(turns: usize) -> shuvarie_core::Transcript {
         let mut session = est_hostile_session(turns);
         session.scroll.sticky = true;
         session
@@ -3984,8 +3984,8 @@ pub(crate) mod tests {
         assert!(chat.scroll.borrow().anchor.is_none());
     }
 
-    fn session_with_user_turns(count: usize) -> shuvarie_core::Session {
-        let mut session = shuvarie_core::Session::new();
+    fn session_with_user_turns(count: usize) -> shuvarie_core::Transcript {
+        let mut session = shuvarie_core::Transcript::new();
         for i in 0..count {
             session.push_user(format!("prompt number {i}"));
             session.push_assistant(format!("reply number {i}"));
@@ -3993,8 +3993,8 @@ pub(crate) mod tests {
         session
     }
 
-    fn session_with_tool_turns(count: usize) -> shuvarie_core::Session {
-        let mut session = shuvarie_core::Session::new();
+    fn session_with_tool_turns(count: usize) -> shuvarie_core::Transcript {
+        let mut session = shuvarie_core::Transcript::new();
         for i in 0..count {
             session.push_user(format!("do {i}"));
             session.push_assistant(format!("done {i}"));
@@ -4259,8 +4259,8 @@ pub(crate) mod tests {
 
     /// A session of `count` turns, each a `run_shell` call whose command
     /// overflows the title's collapse cap.
-    fn session_with_long_shell_titles(count: usize) -> shuvarie_core::Session {
-        let mut session = shuvarie_core::Session::new();
+    fn session_with_long_shell_titles(count: usize) -> shuvarie_core::Transcript {
+        let mut session = shuvarie_core::Transcript::new();
         for i in 0..count {
             session.push_user(format!("run {i}"));
             session.push_assistant(format!("ran {i}"));
@@ -4617,7 +4617,7 @@ pub(crate) mod tests {
         });
         assert!(chat.selected_text().is_some());
         chat.update(ChatMessage::Load {
-            session: shuvarie_core::Session::default(),
+            session: shuvarie_core::Transcript::default(),
         });
         assert!(chat.selected_text().is_none());
     }
@@ -5573,7 +5573,7 @@ pub(crate) mod tests {
 
     #[test]
     fn search_tints_needle_cells_in_painted_rows() {
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("alpha needle gamma");
         session.push_assistant("delta epsilon");
         let mut chat = Chat::new();
@@ -5613,7 +5613,7 @@ pub(crate) mod tests {
 
     #[test]
     fn search_tint_counts_only_visible_rows() {
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         for i in 0..40 {
             session.push_user(format!("needle turn {i}"));
             session.push_assistant("filler");
@@ -5642,8 +5642,8 @@ pub(crate) mod tests {
     }
 
     /// A session whose single reply carries a footer.
-    fn session_with_footer() -> shuvarie_core::Session {
-        let mut session = shuvarie_core::Session::new();
+    fn session_with_footer() -> shuvarie_core::Transcript {
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user("go");
         session.push_assistant("done");
         session.message_meta.insert(1, footer_meta(12_400));
@@ -5879,8 +5879,8 @@ mod media_hits_tests {
 
     /// A session with one user turn carrying one image, applied as the
     /// chat's stored state (the committed-turn path of the inventory).
-    fn stored_chat_with_image() -> (Chat, shuvarie_core::Session) {
-        let mut session = shuvarie_core::Session::new();
+    fn stored_chat_with_image() -> (Chat, shuvarie_core::Transcript) {
+        let mut session = shuvarie_core::Transcript::new();
         session.push_user_with("look", vec![image_attachment("sha_media")]);
         let mut chat = Chat::new();
         chat.update(ChatMessage::Load {

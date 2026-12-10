@@ -2,7 +2,7 @@ use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
 use ratatui::widgets::{List, ListItem, Paragraph};
 use shuvarie_core::Role;
-use shuvarie_core::session::TreeNodeTool;
+use shuvarie_core::transcript::TreeNodeTool;
 use termina::event::{KeyCode, KeyEvent};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -111,7 +111,7 @@ impl TreePopup {
         }
     }
 
-    pub fn open(&mut self, session: &shuvarie_core::Session) {
+    pub fn open(&mut self, session: &shuvarie_core::Transcript) {
         self.open = true;
         self.rows = build_rows(session);
         self.selected = self
@@ -146,7 +146,7 @@ impl TreePopup {
     /// Rebuild the rows from a reloaded tree, keeping the selection on the
     /// same node — or on the node a delete handed over (the deleted row's
     /// parent), which outlives the refresh.
-    pub fn set_rows(&mut self, session: &shuvarie_core::Session) {
+    pub fn set_rows(&mut self, session: &shuvarie_core::Transcript) {
         let keep = self
             .select_after_refresh
             .take()
@@ -265,7 +265,7 @@ impl TreePopup {
             return;
         }
         let popup = centered_rect(72, 46, area);
-        popup::dialog(frame, popup, "Session tree", dimmed, |inner, buf| {
+        popup::dialog(frame, popup, "Transcript tree", dimmed, |inner, buf| {
             let [list_area, hint_area] = Layout::vertical([Min(0), Length(1)]).areas(inner);
             if self.rows.is_empty() {
                 Paragraph::new("empty conversation".to_string())
@@ -358,7 +358,7 @@ impl TreePopup {
 
 /// Flatten a session tree into depth-first display rows: message nodes in
 /// pre-order (siblings by seq) with tool-call rows under their assistant.
-fn build_rows(session: &shuvarie_core::Session) -> Vec<TreeRow> {
+fn build_rows(session: &shuvarie_core::Transcript) -> Vec<TreeRow> {
     let nodes = &session.nodes;
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len() + 1];
     let mut roots: Vec<usize> = Vec::new();
@@ -496,7 +496,7 @@ fn elide(s: &str, max_width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shuvarie_core::session::TreeNode;
+    use shuvarie_core::transcript::TreeNode;
     use termina::event::Modifiers;
 
     fn node(
@@ -521,14 +521,14 @@ mod tests {
         }
     }
 
-    fn session_with(nodes: Vec<TreeNode>, leaf: u64) -> shuvarie_core::Session {
-        let mut session = shuvarie_core::Session::new();
+    fn session_with(nodes: Vec<TreeNode>, leaf: u64) -> shuvarie_core::Transcript {
+        let mut session = shuvarie_core::Transcript::new();
         session.nodes = nodes;
         session.leaf_id = Some(leaf);
         session
     }
 
-    fn popup_for(session: &shuvarie_core::Session) -> TreePopup {
+    fn popup_for(session: &shuvarie_core::Transcript) -> TreePopup {
         let mut popup = TreePopup::new();
         popup.open(session);
         popup
@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn an_empty_path_marks_no_tip_and_selects_the_first_row() {
-        let mut session = shuvarie_core::Session::new();
+        let mut session = shuvarie_core::Transcript::new();
         session.nodes = vec![
             node(1, None, Role::User, 0, "ask", false),
             node(2, Some(1), Role::Assistant, 1, "reply", false),

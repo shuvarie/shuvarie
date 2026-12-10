@@ -108,7 +108,7 @@ impl SlashMenu {
     }
 
     /// Recompute open/filtered state from the current buffer text. Called on
-    /// every `Session::update`, so re-syncing with an unchanged trigger and
+    /// every `Transcript::update`, so re-syncing with an unchanged trigger and
     /// query must not disturb the selection (see `refilter`).
     pub fn sync(&mut self, buffer: &str) {
         match trigger_state(buffer) {
@@ -138,7 +138,7 @@ impl SlashMenu {
     }
 
     /// Rebuild `filtered` from the current query. Resetting the selection on
-    /// every call would make navigation impossible (`Session::update` re-syncs
+    /// every call would make navigation impossible (`Transcript::update` re-syncs
     /// the menu before each message), so the selection is only reset when the
     /// filtered list actually changes — i.e. when the query or the command
     /// set/availability moved under it.
@@ -387,7 +387,7 @@ mod tests {
         let mut menu = SlashMenu::new();
         menu.sync("/");
         menu.next();
-        // `Session::update` re-syncs the menu before handling every message;
+        // `Transcript::update` re-syncs the menu before handling every message;
         // the selection must survive that (otherwise navigation could never
         // move past the second row).
         menu.sync("/");

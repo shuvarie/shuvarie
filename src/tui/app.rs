@@ -51,7 +51,7 @@ use super::session::{
 use super::session_picker::{SessionPicker, SessionPickerEffect, SessionPickerMessage};
 use super::sidebar::SidebarMessage;
 use super::spinner::SpinnerKind;
-use super::tabs::{self, ChannelId, Staged, Tab, TabBarEntry};
+use super::tabs::{self, ChannelId, Staged, TabBarEntry, View};
 use super::theme;
 use super::theme_picker::{ThemePicker, ThemePickerEffect, ThemePickerMessage};
 use super::title::{TitleEffect, TitleMessage, TitlePopup};
@@ -116,11 +116,14 @@ pub enum AppMessage {
         rows: u16,
         cols: u16,
     },
+    /// A message for the session screen of the tab on screen. Named `Session` because
+    /// it routes into `SessionScreen`, which is the TUI's view of one channel — not a
+    /// `Transcript`, which is the durable conversation the core keeps.
     Session(SessionMessage),
     /// A message about one tab: its stream, its session row, its roster. Applied
     /// to that tab even while another is on screen (see [`App::apply_to_tab`]).
     /// Boxed: the session messages are far larger than any other variant.
-    Tab {
+    View {
         tab: ChannelId,
         msg: Box<AppMessage>,
     },
@@ -224,12 +227,12 @@ pub enum AppMessage {
     },
     /// The freshly loaded session tree for the `/tree` popup.
     SessionTree {
-        session: shuvarie_core::Session,
+        session: shuvarie_core::Transcript,
     },
     SessionLoaded {
         id: uuid::Uuid,
         title: String,
-        session: shuvarie_core::Session,
+        session: shuvarie_core::Transcript,
     },
     SessionCreated {
         id: uuid::Uuid,
@@ -243,7 +246,6 @@ pub enum AppMessage {
     SessionDeleted {
         id: uuid::Uuid,
     },
-    SessionLocked,
     SessionError {
         error: String,
     },
@@ -295,7 +297,7 @@ pub enum AppMessage {
 impl AppMessage {
     /// [`AppMessage::Tab`], boxed.
     fn for_tab(tab: ChannelId, msg: AppMessage) -> Self {
-        Self::Tab {
+        Self::View {
             tab,
             msg: Box::new(msg),
         }
@@ -363,7 +365,7 @@ pub struct App {
     pub session: SessionScreen,
     /// Every tab, in bar order. The active tab's `screen` is `None`: it is
     /// staged into `session`.
-    pub tabs: Vec<Tab>,
+    pub tabs: Vec<View>,
     /// The tab whose screen is staged into `session`.
     active: ChannelId,
     /// Whether the active view may type. A watching view renders a channel another
@@ -750,7 +752,7 @@ impl App {
                 Overlay::None
             },
             session: screen,
-            tabs: vec![Tab {
+            tabs: vec![View {
                 id: first_tab,
                 root,
                 scene: None,
@@ -1007,7 +1009,7 @@ impl App {
             // composer differs.
             screen.set_watching();
         }
-        self.tabs.push(Tab {
+        self.tabs.push(View {
             id,
             root,
             can_type,
@@ -1901,7 +1903,6 @@ impl App {
                 Some(AppMessage::SessionLoaded { id, title, session })
             }
             CoreEvent::SessionDeleted { id } => Some(AppMessage::SessionDeleted { id }),
-            CoreEvent::SessionLocked { .. } => Some(AppMessage::SessionLocked),
             CoreEvent::SessionError { error } => Some(AppMessage::SessionError { error }),
             CoreEvent::Forked { session, prompt } => {
                 Some(AppMessage::Session(SessionMessage::Forked {
@@ -2057,7 +2058,7 @@ impl App {
         match msg {
             // A message about a specific tab: routed there before anything else
             // looks at it (see `apply_to_tab`).
-            AppMessage::Tab { tab, msg } => return self.apply_to_tab(tab, *msg),
+            AppMessage::View { tab, msg } => return self.apply_to_tab(tab, *msg),
             AppMessage::OpenCommandMenu => {
                 self.session.update(SessionMessage::ClearError);
                 self.update_command_availability();
@@ -2856,16 +2857,6 @@ impl App {
             }
             AppMessage::SessionError { error } => {
                 self.session.update(SessionMessage::ShowError { error });
-            }
-            AppMessage::SessionLocked => {
-                // A lock is worth saying out loud whichever tab hit it, but only
-                // the tab on screen owns the open picker that gets refreshed.
-                if self.session_picker.open && self.foreground() {
-                    self.ctx.send(shuvarie_core::Command::ListSessions);
-                } else {
-                    self.warning
-                        .open("This session is in use in another shuvarie instance.".into());
-                }
             }
             AppMessage::LspStatus { servers } => {
                 self.session
@@ -7097,7 +7088,7 @@ mod tests {
         assert!(app.staged_tab.is_none());
     }
 
-    /// Which events carry a tab and which are the user's own setup. Session
+    /// Which events carry a tab and which are the user's own setup. Transcript
     /// traffic is tagged; the catalog, the saved config, and an OAuth login are
     /// the same in every tab and stay app-wide.
     #[test]
@@ -7112,7 +7103,7 @@ mod tests {
             },
         });
         match scoped {
-            Some(AppMessage::Tab { tab, msg }) => {
+            Some(AppMessage::View { tab, msg }) => {
                 assert_eq!(tab, second);
                 assert!(matches!(*msg, AppMessage::Session(_)));
             }
@@ -7157,7 +7148,7 @@ mod tests {
             event: CoreEvent::SessionStarted,
         });
         assert!(
-            matches!(msg, Some(AppMessage::Tab { msg, .. })
+            matches!(msg, Some(AppMessage::View { msg, .. })
                 if matches!(*msg, AppMessage::SceneChanged { ref name } if name.as_deref() == Some("Beta"))),
             "the reporting tab's default, not the one on screen"
         );

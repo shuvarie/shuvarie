@@ -449,6 +449,8 @@ impl CoreSpawner {
                 grants: self.grants_for(root),
                 transient: self.transient,
                 parent: None,
+                // An interactive tab wants to be asked: a person is looking at it.
+                approval: shuvarie_db::ApprovalPolicy::Ask,
             })
             .await?
         {

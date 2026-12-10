@@ -150,7 +150,7 @@ pub enum Event {
     /// scene the turn ran under, and how long it took. The TUI renders it as
     /// the dimmed footer under the assistant turn.
     TurnMeta {
-        meta: crate::session::MessageMeta,
+        meta: crate::transcript::MessageMeta,
     },
     /// The agent is busy, so a submitted prompt was queued (steered) instead
     /// of starting a new turn; it will be sent as the next user turn once the
@@ -244,7 +244,7 @@ pub enum Event {
     /// reloaded in-memory state for the chat display and sidebar. Unlike
     /// [`Event::Forked`], no turn resumes afterwards.
     SessionCompacted {
-        session: crate::Session,
+        session: crate::Transcript,
     },
     /// The turn failed with a retryable error; the core task will re-send
     /// the turn after `delay_ms`. `message` is the failure's own text, which
@@ -284,7 +284,7 @@ pub enum Event {
     SessionLoaded {
         id: uuid::Uuid,
         title: String,
-        session: crate::Session,
+        session: crate::Transcript,
     },
     SessionDeleted {
         id: uuid::Uuid,
@@ -300,12 +300,6 @@ pub enum Event {
     SessionError {
         error: String,
     },
-    /// A session could not be entered (or its lock was lost mid-session):
-    /// another live client holds the session-wide lock. The session list
-    /// refreshes so the picker can show it as in use.
-    SessionLocked {
-        id: uuid::Uuid,
-    },
     /// The session forked: the active path now ends at a different node (an
     /// `/undo` fork before the last user prompt, a `/tree` fork before a
     /// turn node, a `/tree` tool row walking to its reply, or a `/tree`
@@ -317,13 +311,13 @@ pub enum Event {
     /// in-flight turn instead, since it finishes the interrupted reply rather
     /// than reloading the session).
     Forked {
-        session: crate::Session,
+        session: crate::Transcript,
         prompt: Option<String>,
     },
     /// Reply to [`Command::OpenTree`]: the freshly loaded session tree for
     /// the popup. Never touches the chat pane's state.
     SessionTree {
-        session: crate::Session,
+        session: crate::Transcript,
     },
     /// The active session was written to a JSON file (`/export`); `path` is
     /// the file it was written to.
@@ -446,7 +440,7 @@ pub enum Event {
     /// `session_id` lets a stale event from a just-left session be dropped.
     ModelUsed {
         session_id: uuid::Uuid,
-        models: Vec<crate::session::ModelUsage>,
+        models: Vec<crate::transcript::ModelUsage>,
     },
 }
 

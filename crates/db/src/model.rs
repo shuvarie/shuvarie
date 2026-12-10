@@ -197,8 +197,11 @@ pub enum ChannelKind {
 
 /// How a channel answers its own permission gates when no client is attached to
 /// answer them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, toasty::Embed)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, toasty::Embed,
+)]
 #[column(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum ApprovalPolicy {
     /// Wait for a client to answer (the interactive default).
     #[default]
@@ -207,6 +210,16 @@ pub enum ApprovalPolicy {
     Allow,
     /// Refuse the call.
     Deny,
+}
+
+impl ApprovalPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApprovalPolicy::Ask => "ask",
+            ApprovalPolicy::Allow => "allow",
+            ApprovalPolicy::Deny => "deny",
+        }
+    }
 }
 
 /// A project directory channels belong to. One row per canonicalized root, so a
