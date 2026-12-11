@@ -6653,7 +6653,7 @@ dependencies = [
 
 [[package]]
 name = "riglite"
-version = "0.46.0"
+version = "0.48.0"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
