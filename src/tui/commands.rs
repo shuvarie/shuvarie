@@ -264,7 +264,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
         ),
         CommandEntry::builtin(
             "Todos",
-            "Show the session todo list",
+            "Show the session's current todo chapter",
             CommandAction::OpenTodos,
         ),
         CommandEntry::builtin(

@@ -381,8 +381,9 @@ pub struct SessionScreen {
     pub(crate) retry: Option<RetryWait>,
     last_escape: Option<Instant>,
     working_todos: Vec<shuvarie_core::tools::todos::TodoItem>,
-    /// The session's full todo list (`/todo` reads it at open).
-    todos: Vec<shuvarie_core::tools::todos::TodoItem>,
+    /// The session's todo chapters, and which one is current (`/todo` reads
+    /// the current chapter at open).
+    todo_board: shuvarie_core::tools::todos::TodoBoard,
     skills: Vec<Skill>,
     custom_commands: Vec<shuvarie_core::CustomCommand>,
     /// Last painted layout rects, for mouse zone routing between frames.
@@ -428,7 +429,7 @@ impl SessionScreen {
             retry: None,
             last_escape: None,
             working_todos: Vec::new(),
-            todos: Vec::new(),
+            todo_board: shuvarie_core::tools::todos::TodoBoard::default(),
             skills: Vec::new(),
             custom_commands: Vec::new(),
             input_area: Cell::new(Rect::default()),
@@ -1416,7 +1417,9 @@ impl SessionScreen {
                 self.sidebar.update(SidebarMessage::SetContextRequest {
                     usage: session.last_usage,
                 });
-                self.sync_todos(shuvarie_core::tools::todos::replay(&session.tool_records));
+                self.sync_todos(shuvarie_core::tools::todos::replay_board(
+                    &session.tool_records,
+                ));
                 self.chat.update(ChatMessage::Forked { session });
                 None
             }
@@ -1443,7 +1446,7 @@ impl SessionScreen {
                 });
                 self.sidebar
                     .update(SidebarMessage::SetContextRequest { usage: None });
-                self.sync_todos(Vec::new());
+                self.sync_todos(shuvarie_core::tools::todos::TodoBoard::default());
                 None
             }
             SessionMessage::Loaded { id, title, session } => {
@@ -1462,7 +1465,9 @@ impl SessionScreen {
                 self.sidebar.update(SidebarMessage::SetContextRequest {
                     usage: session.last_usage,
                 });
-                self.sync_todos(shuvarie_core::tools::todos::replay(&session.tool_records));
+                self.sync_todos(shuvarie_core::tools::todos::replay_board(
+                    &session.tool_records,
+                ));
                 self.chat.update(ChatMessage::Load { session });
                 None
             }
@@ -1482,7 +1487,9 @@ impl SessionScreen {
                 self.sidebar.update(SidebarMessage::SetContextRequest {
                     usage: session.last_usage,
                 });
-                self.sync_todos(shuvarie_core::tools::todos::replay(&session.tool_records));
+                self.sync_todos(shuvarie_core::tools::todos::replay_board(
+                    &session.tool_records,
+                ));
                 self.chat.update(ChatMessage::Forked { session });
                 if let Some(prompt) = prompt {
                     self.input.stash_draft();
@@ -1622,10 +1629,12 @@ impl SessionScreen {
         }
     }
 
-    /// Apply a full todo list: sidebar counts plus the working-items strip
-    /// (the in-progress items shown under the title bar).
-    fn sync_todos(&mut self, items: Vec<shuvarie_core::tools::todos::TodoItem>) {
-        let (done, total) = shuvarie_core::tools::todos::done_total(&items);
+    /// Apply a board: sidebar counts plus the working-items strip (the current
+    /// chapter's in-progress items, shown under the title bar). Both follow the
+    /// current chapter, so switching chapters moves them.
+    fn sync_todos(&mut self, board: shuvarie_core::tools::todos::TodoBoard) {
+        let items = board.current_items();
+        let (done, total) = shuvarie_core::tools::todos::done_total(items);
         self.sidebar
             .update(SidebarMessage::SetTodos { done, total });
         self.working_todos = items
@@ -1633,20 +1642,31 @@ impl SessionScreen {
             .filter(|item| item.status == shuvarie_core::tools::todos::TodoStatus::InProgress)
             .cloned()
             .collect();
-        self.todos = items;
+        self.todo_board = board;
     }
 
-    /// The session's full todo list, replayed from its `todo` tool records —
-    /// what the `/todo` popup snapshots at open.
-    pub fn todos(&self) -> &[shuvarie_core::tools::todos::TodoItem] {
-        &self.todos
+    /// The session's current todo chapter — what the `/todo` popup snapshots
+    /// at open, replayed from the session's `todo` tool records.
+    pub fn todo_chapter(&self) -> &shuvarie_core::tools::todos::TodoChapter {
+        self.todo_board.current()
     }
 
-    /// Parse the finished `todo` tool call's list output. A successful call
-    /// always carries the full list, so no item rows means the list is empty
-    /// (`Todos (none)`).
+    /// Fold a finished `todo` tool call's output into the board. A successful
+    /// call renders the chapter it left current, header and item rows alike;
+    /// the `chapters` overview and failed calls render neither, so they leave
+    /// the snapshot alone.
     fn sync_todo_output(&mut self, output: &str) {
-        self.sync_todos(shuvarie_core::tools::todos::parse_items(output).unwrap_or_default());
+        use shuvarie_core::tools::todos::{TodoChapter, parse_chapter, parse_items};
+        let Some(chapter) = parse_chapter(output) else {
+            return;
+        };
+        let mut board = self.todo_board.clone();
+        board.absorb(TodoChapter {
+            id: chapter.id,
+            title: chapter.title,
+            items: parse_items(output).unwrap_or_default(),
+        });
+        self.sync_todos(board);
     }
 
     /// Route a left-button mouse event by zone: the input area feeds the
@@ -2397,7 +2417,7 @@ mod tests {
     fn todo_tool_finish_fills_working_strip() {
         let mut screen = SessionScreen::new();
         screen.update(todo_finish(
-            "Todos (0/2 done)\n  #1 [ ] plan it\n  #2 [~] write tests",
+            "Chapter 1 (0/2 done)\n  #1 [ ] plan it\n  #2 [~] write tests",
         ));
         assert_eq!(screen.working_todos.len(), 1);
         assert_eq!(screen.working_todos[0].id, 2);
@@ -2408,9 +2428,12 @@ mod tests {
     fn todo_tool_finish_retains_the_full_list_for_the_popup() {
         let mut screen = SessionScreen::new();
         screen.update(todo_finish(
-            "Todos (1/3 done)\n  #1 [x] plan it\n  #2 [~] write tests\n  #3 [ ] ship it",
+            "Chapter 1 \"Setup\" (1/3 done)\n  #1 [x] plan it\n  #2 [~] write tests\n  #3 [ ] ship it",
         ));
-        let todos = screen.todos();
+        let chapter = screen.todo_chapter();
+        assert_eq!(chapter.id, 1);
+        assert_eq!(chapter.title, "Setup");
+        let todos = &chapter.items;
         assert_eq!(todos.len(), 3, "every item, not just the working ones");
         assert_eq!(
             todos[0].status,
@@ -2423,9 +2446,9 @@ mod tests {
             "the strip stays in-progress only"
         );
 
-        screen.update(todo_finish("Todos (none)"));
+        screen.update(todo_finish("Chapter 1 \"Setup\" (none)"));
         assert!(
-            screen.todos().is_empty(),
+            screen.todo_chapter().items.is_empty(),
             "an emptied list clears the snapshot"
         );
     }
@@ -2433,13 +2456,58 @@ mod tests {
     #[test]
     fn todo_tool_finish_with_empty_list_clears_state() {
         let mut screen = SessionScreen::new();
-        screen.update(todo_finish("Todos (0/1 done)\n  #1 [~] write tests"));
-        screen.update(todo_finish("Removed #1\n\nTodos (none)"));
+        screen.update(todo_finish("Chapter 1 (0/1 done)\n  #1 [~] write tests"));
+        screen.update(todo_finish("Removed #1\n\nChapter 1 (none)"));
         assert!(screen.working_todos.is_empty());
         assert_eq!(
             (screen.sidebar.todos_done, screen.sidebar.todos_total),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn switching_chapters_moves_the_strip_and_the_counts() {
+        let mut screen = SessionScreen::new();
+        screen.update(todo_finish(
+            "Chapter 1 (1/2 done)\n  #1 [x] plan it\n  #2 [~] write tests",
+        ));
+        // A new chapter (empty), then items added to it.
+        screen.update(todo_finish(
+            "Started chapter 2 \"Auth refactor\"\n\nChapter 2 \"Auth refactor\" (none)",
+        ));
+        assert_eq!(screen.todo_chapter().id, 2);
+        assert!(screen.working_todos.is_empty(), "the new chapter is empty");
+
+        screen.update(todo_finish(
+            "Added #3 \"migrate\"\n\nChapter 2 \"Auth refactor\" (0/1 done)\n  #3 [ ] migrate",
+        ));
+        assert_eq!(screen.todo_chapter().items.len(), 1);
+        assert_eq!(
+            (screen.sidebar.todos_done, screen.sidebar.todos_total),
+            (0, 1)
+        );
+
+        // Back to chapter 1: its own items and counts come back.
+        screen.update(todo_finish(
+            "Switched to chapter 1\n\nChapter 1 (1/2 done)\n  #1 [x] plan it\n  #2 [~] write tests",
+        ));
+        assert_eq!(screen.todo_chapter().id, 1);
+        assert_eq!(screen.working_todos[0].text, "write tests");
+        assert_eq!(
+            (screen.sidebar.todos_done, screen.sidebar.todos_total),
+            (1, 2)
+        );
+    }
+
+    #[test]
+    fn chapters_overview_leaves_the_snapshot_alone() {
+        let mut screen = SessionScreen::new();
+        screen.update(todo_finish("Chapter 1 (0/1 done)\n  #1 [~] write tests"));
+        screen.update(todo_finish(
+            "Chapters (2, current #1)\n  #1 [current] (0/1 done)\n  #2 \"Docs\" (none)",
+        ));
+        assert_eq!(screen.todo_chapter().id, 1);
+        assert_eq!(screen.working_todos.len(), 1);
     }
 
     #[test]
@@ -2570,7 +2638,7 @@ mod tests {
     #[test]
     fn reset_clears_working_todos() {
         let mut screen = SessionScreen::new();
-        screen.update(todo_finish("Todos (0/1 done)\n  #1 [~] write tests"));
+        screen.update(todo_finish("Chapter 1 (0/1 done)\n  #1 [~] write tests"));
         screen.update(SessionMessage::Reset);
         assert!(screen.working_todos.is_empty());
     }
@@ -2686,7 +2754,7 @@ mod tests {
             attachments: Vec::new(),
         });
         screen.update(todo_finish(
-            "Todos (0/1 done)\n  #1 [~] refactor the parser",
+            "Chapter 1 (0/1 done)\n  #1 [~] refactor the parser",
         ));
         let buf = draw(&screen, 80, 24);
         assert!(row_text(&buf, 0).contains("Shuvarie · T"), "title row");
@@ -2836,7 +2904,7 @@ mod tests {
             .map(|i| format!("  #{i} [~] task number {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        screen.update(todo_finish(&format!("Todos (0/4 done)\n{rows}")));
+        screen.update(todo_finish(&format!("Chapter 1 (0/4 done)\n{rows}")));
         assert_eq!(screen.working_todos.len(), 4);
         let buf = draw(&screen, 80, 24);
         let strip = (1..5)
@@ -2858,7 +2926,7 @@ mod tests {
     fn working_strip_truncates_long_text() {
         let mut screen = SessionScreen::new();
         screen.update(todo_finish(
-            "Todos (0/1 done)\n  #1 [~] a very long todo text that should be cut off before the end",
+            "Chapter 1 (0/1 done)\n  #1 [~] a very long todo text that should be cut off before the end",
         ));
         let buf = draw(&screen, 60, 24);
         let strip = content_row_text(&buf, 1);

@@ -3591,7 +3591,7 @@ impl App {
                 self.overlay = Overlay::AssistedBy;
             }
             CommandAction::OpenTodos => {
-                self.todo_popup.open(self.session.todos().to_vec());
+                self.todo_popup.open(self.session.todo_chapter().clone());
                 self.overlay = Overlay::Todos;
             }
             CommandAction::PeakTable => {

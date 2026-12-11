@@ -2052,11 +2052,15 @@ Delegate a task to a worker when it is long, multi-step, or self-contained — t
 You remain responsible for the final answer: synthesize worker results and verify the overall \
 outcome (for example, delegate to run_tests after edit_files).
 
-You can maintain a session todo list with the `todo` tool (ops: add, update, remove, list; \
-statuses: pending, in_progress, done). When the user's request needs three or more steps, add \
+You can maintain a session todo list with the `todo` tool (ops: add, update, remove, list, \
+new, switch, rename, chapters; statuses: pending, in_progress, done). Todos live in chapters, \
+one list per phase of work: `new` names the empty starting chapter, or starts a fresh one and \
+keeps the old list as a previous chapter, `switch` makes an earlier chapter current again, and \
+`chapters` lists them with their counts. When the user's request needs three or more steps, add \
 a todo per step, keep exactly one in_progress while you work on it, and mark each done as soon \
-as it is finished. Todos are surfaced to the user in the chat pane and the sidebar, so keep \
-the list current.";
+as it is finished. Start a new chapter when the work moves on to a new phase instead of \
+discarding a finished list. Todos are surfaced to the user in the chat pane and the sidebar, \
+so keep the list current.";
 
 /// Appended to the system preamble in headless (`run`) mode, where the
 /// `question` tool is dropped from the roster and nobody can answer.

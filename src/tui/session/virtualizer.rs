@@ -183,16 +183,17 @@ impl TurnEst {
 }
 
 /// Collapsed-visible output rows of a persisted tool call. `question` blocks
-/// reload collapsed (no body rows); `todo` shows the tail rows like other
-/// tools; `run_shell` prefers the stderr tail for display; `read_file` and
-/// `list_dir` show no body rows at all when they succeeded.
+/// reload collapsed (no body rows); `todo` shows the tail of its item rows (or
+/// of the raw output for a chapter overview); `run_shell` prefers the stderr
+/// tail for display; `read_file` and `list_dir` show no body rows at all when
+/// they succeeded.
 fn output_row_est(record: &ToolRecord) -> u32 {
     match record.name.as_str() {
         "question" => 0,
-        "todo" => {
-            let rows = parse_items(&record.output).map_or(0, |items| items.len() as u32);
-            collapsed_rows(rows)
-        }
+        "todo" => match parse_items(&record.output) {
+            Some(items) => collapsed_rows(items.len() as u32),
+            None => collapsed_rows(record.output.lines().count() as u32),
+        },
         name if hides_output_when_collapsed(name) && record.ok => 0,
         name => {
             let display = if name == "run_shell" && !record.stderr.is_empty() {

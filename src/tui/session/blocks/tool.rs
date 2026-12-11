@@ -340,7 +340,13 @@ impl ToolBlock {
                 }
             }
             "todo" => {
-                let rows = parse_items(&self.output).map_or(0, |items| items.len() as u32);
+                // Mirrors `build_body`: item rows when the call rendered a
+                // chapter, the raw output rows for a chapter overview or an
+                // error.
+                let rows = match parse_items(&self.output) {
+                    Some(items) => items.len() as u32,
+                    None => output_rows,
+                };
                 est.tool_rows += if self.expanded {
                     rows
                 } else {
@@ -988,7 +994,7 @@ fn push_tail_rows(body: &mut BodyBuilder, text: &str, fg: Color) -> bool {
 }
 
 /// A short human summary of the todo operation for the block header, parsed
-/// from the call args: `+ "text"`, `#2 → done`, `− #1`.
+/// from the call args: `+ "text"`, `#2 → done`, `− #1`, `+ chapter "title"`.
 fn todo_op_summary(args: &Value) -> Option<String> {
     let truncate = |raw: &str| -> String { raw.chars().take(40).collect() };
     match args.get("op").and_then(Value::as_str)? {
@@ -1011,6 +1017,19 @@ fn todo_op_summary(args: &Value) -> Option<String> {
             let id = args.get("id").and_then(Value::as_u64)?;
             Some(format!("− #{id}"))
         }
+        "new" => {
+            let title = args.get("title").and_then(Value::as_str)?;
+            Some(format!("+ chapter \"{}\"", truncate(title)))
+        }
+        "switch" => {
+            let chapter = args.get("chapter").and_then(Value::as_u64)?;
+            Some(format!("chapter → #{chapter}"))
+        }
+        "rename" => {
+            let title = args.get("title").and_then(Value::as_str)?;
+            Some(format!("chapter → \"{}\"", truncate(title)))
+        }
+        "chapters" => Some("chapters".to_string()),
         _ => None,
     }
 }
@@ -1964,7 +1983,7 @@ mod tests {
     }
 
     fn todo_output() -> String {
-        "Added #3 \"update UI\"\n\nTodos (1/3 done)\n  #1 [x] set up schema\n  #2 [~] write migration\n  #3 [ ] update UI".to_string()
+        "Added #3 \"update UI\"\n\nChapter 1 \"Setup\" (1/3 done)\n  #1 [x] set up schema\n  #2 [~] write migration\n  #3 [ ] update UI".to_string()
     }
 
     #[test]
@@ -1995,7 +2014,7 @@ mod tests {
         assert!(text.contains("● write migration"), "header/body: {text}");
         assert!(text.contains("○ update UI"), "header/body: {text}");
         assert!(
-            !text.contains("Todos (1/3 done)"),
+            !text.contains("Chapter 1"),
             "raw output rows leaked: {text}"
         );
         assert!(!text.contains("Added #3"), "model summary leaked: {text}");
@@ -2011,7 +2030,7 @@ mod tests {
         let block = ToolBlock::from_record(&ToolRecord {
             name: "todo".to_string(),
             args_json: r#"{"op":"list"}"#.to_string(),
-            output: "Todos (1/3 done)\n  #1 [x] set up schema\n  #2 [~] write migration\n  #3 [ ] update UI".to_string(),
+            output: "Chapter 1 \"Setup\" (1/3 done)\n  #1 [x] set up schema\n  #2 [~] write migration\n  #3 [ ] update UI".to_string(),
             stderr: String::new(),
             ok: true,
             killed: false,
@@ -2028,6 +2047,25 @@ mod tests {
         assert!(text.contains("● write migration"), "header/body: {text}");
         assert!(text.contains("○ update UI"), "header/body: {text}");
         assert!(text.contains("1/3 done"), "header/body: {text}");
+    }
+
+    #[test]
+    fn todo_header_summarizes_the_chapter_ops() {
+        let summary = |json: &str| todo_op_summary(&serde_json::from_str(json).unwrap());
+        assert_eq!(
+            summary(r#"{"op":"new","title":"Auth refactor"}"#).as_deref(),
+            Some("+ chapter \"Auth refactor\"")
+        );
+        assert_eq!(
+            summary(r#"{"op":"switch","chapter":2}"#).as_deref(),
+            Some("chapter → #2")
+        );
+        assert_eq!(
+            summary(r#"{"op":"rename","title":"Phase two"}"#).as_deref(),
+            Some("chapter → \"Phase two\"")
+        );
+        assert_eq!(summary(r#"{"op":"chapters"}"#).as_deref(), Some("chapters"));
+        assert_eq!(summary(r#"{"op":"list"}"#), None);
     }
 
     #[test]
