@@ -20,15 +20,19 @@ daemon serving a fiction: the agent you "closed" has to keep running, and the th
 still be there tomorrow. A channel that is a database row with no host is equally a fiction: "unread
 output" and "a turn I started an hour ago" need something running them.
 
-This is a plan, not a record: the later sections are the intended landing order, and the earlier
-ones are the decisions each phase implements.
+**This is a record now.** Every phase below has landed; each one keeps its landed notes rather
+than being rewritten into a tidy summary, because what a phase found on the way is the part worth
+reading twice. The sections before the phases describe the decisions the phases implemented, in the
+tense they were written in.
 
-- `src/spawn.rs`, `src/main.rs` — the client side of spawning today
-- `src/tui/tabs.rs`, `src/tui.rs` (`Cores`, `:110`), `docs/designs/agent-tabs.md` — what becomes views
-- `crates/core/src/core_task.rs` (`run`, `:299`) — the loop that becomes a channel host
-- `crates/core/src/command.rs`, `crates/core/src/event.rs` — the seam the split lands on
-- `crates/db/src/store.rs` (`for_workspace` `:283`, `open_global_in` `:390`), `crates/db/src/dir_map.rs`
-- `crates/db/src/model.rs:196` — `Session`, the row that becomes `Channel`
+What the work touched, as it stood when the plan was written:
+
+- `src/spawn.rs`, `src/main.rs` — the client side of spawning *(now the IPC client)*
+- `src/tui/tabs.rs`, `src/tui.rs` (`Cores`, `:110`) — what became views (`Cores` → `Views`)
+- `crates/core/src/core_task.rs` (`run`, `:299`) — the loop that became a channel host
+- `crates/core/src/command.rs`, `crates/core/src/event.rs` — the seam the split landed on
+- `crates/db/src/store.rs`, `crates/db/src/dir_map.rs` — *(one unscoped store; `dir_map` gone)*
+- `crates/db/src/model.rs:196` — `Session`, the row that became `Channel`
 - `crates/ipc`, `crates/server` — new: the IPC layer and the channel hosts
 
 ## What a channel is
@@ -220,7 +224,8 @@ Why the shape is worth it, beyond being tidy:
 
 Not loopback TCP anywhere: a socket in a `0700` directory is the access control, and
 `local_socket::PeerCreds` reports the peer's uid/gid/pid, so the Linux hardening is a comparison
-rather than a raw `SO_PEERCRED` call.
+rather than a raw `SO_PEERCRED` call. The comparison is `front_door::peer_is_self`, called in the
+accept path before a frame is read; see [Phase 5](#phase-5--hardening-and-docs) for its tests.
 
 ```rust
 fn runtime_dir() -> PathBuf   // $XDG_RUNTIME_DIR/shuvarie[-dev]
@@ -522,12 +527,12 @@ Windows, stdin from `/dev/null`, stdout/stderr into `log_path`. The daemon must 
 client — it is not a child in any meaningful sense — or closing the terminal kills every other
 client's channels.
 
-The daemon inherits the environment of whoever started it. One visible consequence worth planning
-around: `provider_env` scanning (`/scan-providers`) and `run_shell` see the **daemon's**
-environment, not the TUI's. `ServerInfo::env_fingerprint` (a hash of the provider-relevant
-variables, never the values) lets a client notice drift and suggest `shuvarie server restart`.
-Provider keys belong in `connections.kdl` or in the environment the daemon was started with; both
-are documented.
+The daemon inherits the environment of whoever started it. One visible consequence:
+`provider_env` scanning (`/scan-providers`) and `run_shell` see the **daemon's** environment, not
+the TUI's. `ServerInfo::env_fingerprint` (a hash of the provider-relevant variables, never the
+values) lets a client notice drift and suggest `shuvarie server restart`; it is implemented in
+`crates/ipc/src/compat.rs` and documented in `README.md`. Provider keys belong in
+`connections.kdl` or in the environment the daemon was started with; both are documented.
 
 ### Quiescence, not a server idle timeout
 
@@ -799,11 +804,16 @@ The guards in `docs/designs/agent-tabs.md` carry over unchanged (`SessionsLoaded
 `SearchResults` dropped while a channel is staged), except that "the foreground channel" is now
 whichever view controls the slot rather than whichever tab is active.
 
-## Plan
+## How it landed
 
-Each phase ends green on `cargo build`, `cargo test`, `cargo clippy --all-targets`, `cargo fmt
---check`, and leaves the tree shippable. The order keeps the database work ahead of the process
-split: the global DB works today via `global-store`, and only then does the process boundary move.
+Six phases, in the order they shipped. Each ended green on `cargo build`, `cargo test`, `cargo
+clippy --all-targets` and `cargo fmt --check`, and left the tree shippable. The order put the
+database work ahead of the process split: the global DB worked first (via the `global-store` flag),
+and only then did the process boundary move.
+
+The phase list is kept as written — including the items each phase found it had to add — because it
+is the only record of why the sequence is what it is. What actually shipped is the *Landed* notes
+under each heading.
 
 ### Phase 0 — foundations (no behaviour change)
 
@@ -1197,6 +1207,74 @@ live channel means moving its conversation out of `WorkerSet` and into a host of
 4. Docs: this file loses its "plan" framing; `README.md` gains "the daemon" and "channels";
    `AGENTS.md` gains the two new crates; `CHANGELOG.md` gains the upgrade path.
 5. Only if profiling asks: batching beyond coalescing; attachment probes client-side.
+
+#### Landed
+
+**Version skew is a warning, never a refusal.** `crates/ipc/src/compat.rs` holds both comparisons,
+beside the protocol range, because a client and a server that disagreed about what counts as skew
+would each be confident and one of them wrong. `Skew::of` is symmetric — a client ahead of its
+daemon and a daemon ahead of its client are the same situation — and the advice differs by direction:
+restarting fixes an older daemon, and an *older client* is told to update instead (restarting would
+change nothing). `Client` now keeps the `ServerInfo` its `Welcome` carried instead of discarding it,
+so `skew()` is answerable anywhere a connection exists.
+
+The TUI checks once at startup — the one moment the user is not mid-something — and shows the full
+explanation in the warning popup plus a marker on the sidebar's version line, which *is* a version
+fact and is where someone looks to ask "what am I running". `shuvarie server status` prints the same
+warnings, because `status` is where someone looks *because* something felt stale. `shuvarie update`
+stops the daemon before the binary swap, with `force`: a graceful wait could block on a human who has
+walked away, and the caller has already decided the binary is being replaced.
+
+**The environment fingerprint.** `env_fingerprint()` hashes `PATH`, `SHELL`, `HOME` and every key
+variable the catalog names — the *values* hashed, never kept, so rotating a key counts as drift. That
+last part is the design decision worth stating: presence-only would miss the common case, which is a
+key that changed value since the daemon started. The daemon samples it once at startup (the
+environment it inherited is the thing being described, so re-reading `std::env` later could only
+describe its own mutations) and reports it in `ServerInfo`. An empty fingerprint from an older daemon
+is read as "no opinion", not as drift: absence is not a difference, and warning about it would put a
+permanent complaint in front of someone with nothing to fix.
+
+The warning names the two features that read the daemon's environment — provider keys and `run_shell`
+— because a user who does not know that will debug the wrong process. It is documented in `README.md`
+under "The daemon".
+
+**Log rotation and `shuvarie server logs`.** `paths::rotate_log` moves a log past 4 MiB to
+`server.log.1`, called from `spawn_detached` before the file is opened for append — the only moment
+nothing holds it, and one rotation per daemon start is the right frequency. One generation, replaced
+rather than numbered, so a long-lived install cannot fill the data dir. A failed rotation is reported
+and ignored: losing a generation of log is not a reason to refuse to start.
+
+`server logs [-n N] [-f] [--previous] [--path]` reads it. `--follow` polls rather than watching, since
+this is a human watching a log and one loop is portable without a second file-watching dependency;
+a file that shrinks is re-read from the start, so a daemon restart does not leave the follow silently
+past the end.
+
+**The `PeerCreds` check and the permission assertions.** The check was already wired into the accept
+path (`lifecycle.rs`); what was missing was the tests. `a_connection_from_this_user_passes_the_peer_
+check` pins the *accepting* half — a false negative here would refuse every client on a platform whose
+credentials look different from ours — and `ensure_private_dir` gained tests for a directory created
+`0700` and for a pre-existing `0755` one being tightened. The socket's `0600` and the lock file's were
+already asserted; that is now the complete set: directory, socket, lock.
+
+Writing those assertions found a real hole. The **runtime** directory was `0700` and the socket
+`0600` — the pair this document had been calling "the security boundary" — but the **data**
+directory was created with a bare `create_dir_all` under the usual `0022` umask, so it was `0755`,
+holding `data.db` (every prompt, every tool output, every transcript in the install) and a
+`0644` `server.log`. On a shared machine any local user could read all of it. The socket was the
+front door and it was locked; the room behind it was not. Both directories now go through
+`ensure_private_dir`, the log is created `0600` by `paths::open_log`, and
+`the_daemon_creates_private_directories` asserts the modes on a live daemon so the next
+`create_dir_all` cannot quietly reintroduce it. The database files stay `0644`: they are inside a
+`0700` directory, which is the intended pattern, and the test says so.
+
+**Docs.** This file lost its plan framing (above); `README.md` gained "The daemon" and "Channels";
+`AGENTS.md` gained both crates in phase 4; `CHANGELOG.md` gained a hand-written "Upgrade notes"
+section, deliberately outside the generated release sections — git-cliff writes the release bodies
+from commits, and an upgrade path is the one thing a commit log cannot say.
+
+**Not done, and why.** Item 5 (batching beyond coalescing, attachment probes client-side) was
+conditional on profiling asking, and it has not: the pump's coalescing has not shown up in any
+measurement taken while landing these phases. The two are noted as available rather than outstanding.
 
 ## Risks
 

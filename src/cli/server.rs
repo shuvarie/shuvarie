@@ -39,8 +39,26 @@ pub enum ServerSubcommand {
     /// Run the daemon in the foreground, logging to the terminal
     #[command(hide = true)]
     Run(RunArgs),
+    /// Show the daemon's log
+    Logs(LogsArgs),
     /// Delete the channels of workspaces whose directory has gone
     Vacuum(VacuumArgs),
+}
+
+#[derive(clap::Args)]
+pub struct LogsArgs {
+    /// How many trailing lines to print
+    #[arg(short = 'n', long, default_value_t = 50, value_name = "N")]
+    pub lines: usize,
+    /// Keep printing lines as they are written
+    #[arg(short = 'f', long)]
+    pub follow: bool,
+    /// Print the log's path instead of its contents
+    #[arg(long)]
+    pub path: bool,
+    /// Show the previous log — the one the last rotation moved aside — instead of the current one
+    #[arg(long)]
+    pub previous: bool,
 }
 
 #[derive(clap::Args)]
@@ -109,6 +127,7 @@ pub async fn run(args: ServerArgs, config_path: Option<&PathBuf>) -> color_eyre:
             .await
             .map_err(|message| color_eyre::eyre::eyre!(message))
         }
+        ServerSubcommand::Logs(logs) => logs_cmd(logs).await,
         ServerSubcommand::Vacuum(vacuum) => {
             // A destructive command goes through the daemon, because the daemon is the
             // one process allowed to open the store.
@@ -177,9 +196,110 @@ async fn status() -> color_eyre::Result<()> {
         if let Some(fds) = info.open_fds {
             println!("  fds      {fds}");
         }
+        // The same comparison the TUI makes at startup, printed rather than popped up:
+        // `status` is where someone looks *because* something felt stale, so the one place
+        // the answer already exists should say it.
+        for warning in skew(&info.version, &info.env_fingerprint).warnings() {
+            println!("  ⚠ {warning}");
+        }
     }
     println!("  lock     {}", status.lock.display());
     Ok(())
+}
+
+/// This client against a daemon described by `version` and `env_fingerprint`.
+///
+/// A free function so the comparison is testable without a socket: `status` reads the
+/// daemon's own report, which is exactly the pair [`shuvarie_ipc::Skew::of`] takes.
+fn skew(version: &str, env_fingerprint: &str) -> shuvarie_ipc::Skew {
+    shuvarie_ipc::Skew::of(
+        &shuvarie_ipc::ServerInfo {
+            version: version.to_string(),
+            env_fingerprint: env_fingerprint.to_string(),
+            ..shuvarie_ipc::ServerInfo::default()
+        },
+        &shuvarie_ipc::env_fingerprint(),
+    )
+}
+
+/// `shuvarie server logs`: the daemon's own output.
+///
+/// The daemon detaches, so its stdout and stderr go to a file and there is no terminal to
+/// scroll back. Without this the log is only reachable by knowing the path, which is the sort
+/// of thing that turns "why did it not start" into a bug report.
+async fn logs_cmd(args: LogsArgs) -> color_eyre::Result<()> {
+    let path = if args.previous {
+        shuvarie_ipc::paths::rotated_log_path()
+    } else {
+        shuvarie_ipc::paths::log_path()
+    }
+    .map_err(|e| color_eyre::eyre::eyre!("resolve the log path: {e}"))?;
+    if args.path {
+        println!("{}", path.display());
+        return Ok(());
+    }
+    if !path.exists() {
+        // Not an error: a daemon that has never started has no log, and that is a
+        // legitimate state for a fresh install.
+        println!("no log yet at {}", path.display());
+        return Ok(());
+    }
+    let contents = std::fs::read_to_string(&path)
+        .map_err(|e| color_eyre::eyre::eyre!("read {}: {e}", path.display()))?;
+    for line in tail(&contents, args.lines) {
+        println!("{line}");
+    }
+    if args.follow {
+        follow(&path).await?;
+    }
+    Ok(())
+}
+
+/// The last `count` lines of `contents`, without the trailing newline artifacts of a
+/// partially written line.
+fn tail(contents: &str, count: usize) -> Vec<&str> {
+    let lines: Vec<&str> = contents.lines().collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].to_vec()
+}
+
+/// Prints what is appended to `path` until interrupted.
+///
+/// Polls rather than using an inotify watch: this is a human watching a log, so 250 ms of
+/// latency is invisible, and one loop is portable to Windows without a second file-watching
+/// dependency. A daemon that restarts rotates the log underneath, so a file that shrinks is
+/// re-read from the beginning instead of silently going quiet.
+async fn follow(path: &Path) -> color_eyre::Result<()> {
+    use std::io::Read as _;
+
+    let mut offset = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() < offset {
+            // Truncated or replaced: start over rather than sit past the end forever.
+            offset = 0;
+        }
+        if meta.len() == offset {
+            continue;
+        }
+        let Ok(mut file) = std::fs::File::open(path) else {
+            continue;
+        };
+        use std::io::Seek as _;
+        if file.seek(std::io::SeekFrom::Start(offset)).is_err() {
+            continue;
+        }
+        let mut fresh = String::new();
+        if file.read_to_string(&mut fresh).is_ok() && !fresh.is_empty() {
+            print!("{fresh}");
+            use std::io::Write as _;
+            let _ = std::io::stdout().flush();
+            offset = meta.len();
+        }
+    }
 }
 
 /// Spawns `shuvarie server run --foreground` as a detached process.
@@ -195,10 +315,15 @@ fn spawn_detached(config_path: Option<&PathBuf>, transient: bool) -> color_eyre:
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
+    // Rotate before opening for append, which is the only moment nothing holds the file.
+    // A failed rotation is reported and ignored: losing a generation of log is not a reason
+    // to refuse to start the daemon.
+    match shuvarie_ipc::paths::rotate_log(&log_path, shuvarie_ipc::paths::LOG_MAX_BYTES) {
+        Ok(true) => println!("rotated the previous log to server.log.1"),
+        Ok(false) => {}
+        Err(error) => eprintln!("warning: could not rotate {}: {error}", log_path.display()),
+    }
+    let log = shuvarie_ipc::paths::open_log(&log_path)?;
 
     // The daemon re-invokes this binary in its hidden foreground form, so there is one
     // code path for serving and no second entry point to keep in sync.

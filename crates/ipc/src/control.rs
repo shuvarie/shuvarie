@@ -101,6 +101,13 @@ pub struct ServerInfo {
     /// Open file descriptors, where the platform can count them.
     #[serde(default)]
     pub open_fds: Option<usize>,
+    /// A hash of the provider-relevant environment the daemon was started with, never the
+    /// values ([`crate::compat::env_fingerprint`]).
+    ///
+    /// Empty from a daemon built before this field existed; a client reads empty as "no
+    /// opinion" rather than as drift, since there is nothing for the user to fix.
+    #[serde(default)]
+    pub env_fingerprint: String,
     pub data_dir: PathBuf,
     pub socket: PathBuf,
 }

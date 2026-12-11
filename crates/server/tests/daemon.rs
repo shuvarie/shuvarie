@@ -544,6 +544,41 @@ async fn export_and_import_go_through_the_daemon() {
     daemon.stop().await;
 }
 
+/// The directories the daemon creates are private, and so are the files inside them.
+///
+/// The runtime dir's `0700` protects the socket; the data dir holds every transcript in the
+/// install, which is the more valuable of the two and was the easier one to forget — a
+/// `create_dir_all` under the usual `0022` umask lands on `0755`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daemon_creates_private_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let daemon = Daemon::start().await;
+    let info = daemon.client().await.status().await.unwrap();
+
+    for dir in [
+        &info.data_dir,
+        info.socket.parent().expect("the socket has a dir"),
+    ] {
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert!(
+            mode & 0o077 == 0,
+            "{} is mode {mode:o}; it must not be reachable by other users",
+            dir.display()
+        );
+    }
+    // The store lives in the data dir, so it inherits the protection; the socket has its own.
+    let socket = std::fs::metadata(&info.socket)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(socket, 0o600, "the socket is mode {socket:o}");
+
+    daemon.stop().await;
+}
+
 /// The strip round-trips through the daemon, and a child channel reaches the catalogue with
 /// its parent named.
 ///

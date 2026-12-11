@@ -26,6 +26,7 @@
 //! `SHUVARIE_RUNTIME_DIR`, or the `*_from` functions here and in
 //! `shuvarie_config`), so a test run never touches a developer's real daemon.
 
+pub mod compat;
 pub mod control;
 pub mod error;
 pub mod front_door;
@@ -33,6 +34,7 @@ pub mod lock;
 pub mod paths;
 pub mod wire;
 
+pub use compat::{Skew, client_version, env_fingerprint};
 pub use control::{
     ChannelEntry, ClientHello, Control, PROTOCOL_MAX, PROTOCOL_MIN, ServerInfo, ViewRole,
     WorkspaceEntry,

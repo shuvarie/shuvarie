@@ -29,7 +29,7 @@
 - **Rule by the code of chivalry** — every tool call passes the permission wards: allowed, denied, or brought before your seat. A denied incantation cuts the turn; a questionable one waits for your seal.
 - **Swear oaths (scenes)** — change the knight's oath mid-campaign: each scene is a named bundle of system prelude, injected hooks, and a tool roster, forged in KDL. `Ctrl+Alt+←`/`Ctrl+Alt+→` ride through the configured oaths (wrapping at either end, stepping over the start-only ones once the quest is under way), `/scene` opens the list to pick one. Built-in oaths ride along: **Advisor** (advice and planning, read-only), **Reviewer** (code review without edits), and **Orchestrator** (agent orchestration: delegate subtasks to subagent workers — a planning bench for design-heavy topics, the execution workers for the doing — then verify and integrate) — reshaped fieldwise in KDL or shadowed by your own.
 - **Gather a party** — worker subagents ride out on their own errands with their own preambles and tools — scenes can also forge extra members (`description` + `toolset`) — or stand down by decree.
-- **Ride several quests at once (tabs)** — each tab is its own knight in its own keep: `/newtab ~/another-project` summons a second agent there, and the first rides on undisturbed while you talk to the second. `Alt+←`/`Alt+→` between them, `Alt+1…9` leaps straight to one, `/closetab` sends one home.
+- **Ride several quests at once (tabs)** — each tab is its own knight in its own keep: `/newtab ~/another-project` summons a second agent there, and the first rides on undisturbed while you talk to the second. `Alt+←`/`Alt+→` between them, `Alt+1…9` leaps straight to one, `/closetab` only closes the view — the channel keeps its watch in the daemon.
 - **Walk the threads of fate** — every turn is a branch in a living tree: `/tree` to walk it, fork it, strike it from the tale; `/undo` and `/replay` to ride the roads not taken. No file is ever reverted — only fate re-chosen.
 - **Employ scribes of Candlekeep** — when a quest outgrows the patron's memory, the elder scrolls are condensed into a summary while the recent past stays verbatim, and the ride goes on unbroken.
 - **Fill the spellbook (skills)** — lay `SKILL.md` scrolls in `.agents/skills`; they are found, validated, shelved in the sidebar, and cast with `/skill:<name>`.
@@ -40,6 +40,51 @@
 - **Honor the law of leave** — entering an untraveled workspace, the knight asks which scrolls it may read (context files, skills, configs) and remembers your answer.
 - **Cast your own spells** — defining and using your own commands.
 - **Summon your stdio and MCP** — letting your knights use stdio commands and MCP servers like a druid.
+
+## The daemon
+
+> *In order to keep the knights at their posts, we should:*
+
+The knights do not live in the TUI. They live in a long-lived daemon — `shuvarie-server` — and the TUI is but a window onto it: a client that owns the terminal and the view state, and nothing more. The daemon owns the one global database (`data.db`), the agent loops, and the LSP and MCP child processes those loops call upon.
+
+It rides out unasked. Every command that needs the daemon connects first, and if none answers it spawns a detached one to wait in the stables.
+
+```sh
+shuvarie server start    # summon it by hand
+shuvarie server status   # ask whether it still stands watch
+shuvarie server restart  # dismiss it and summon it anew
+shuvarie server logs     # read what it muttered in the night
+shuvarie server vacuum  # tend the database
+shuvarie server stop     # dismiss it — and every agent with it
+```
+
+**Its environment is its own.** The daemon inherits the environment of whoever started it, so the provider key variables (`$ANTHROPIC_API_KEY` and its kin) and `run_shell` answer to the *daemon's* environment, never the TUI's. A key exported after the daemon rode out is not in effect until `shuvarie server restart`. The client smells the mismatch at the gate: it compares a hash of the provider-relevant variables — never their values — and warns at startup and in `shuvarie server status`.
+
+**Closing a tab no longer stops the agent** — it detaches the view, and the knight keeps its watch in the daemon.
+
+**Old builds still parley.** If the client and the daemon are of different builds, attaching still works, but you are warned and told the remedy: `shuvarie server restart`, or `shuvarie update`, which dismisses the daemon before replacing the binary.
+
+## Channels
+
+> *In order to keep a conversation across the ages, we should:*
+
+A channel is a durable, named conversation: it outlives the tab that showed it, the process that drew it, and the daemon that hosted it. What `/sessions` once listed and a tab once showed are now one and the same thing.
+
+Every channel bears a readable name that `@` can take hold of — `@brisk-falcon` — alongside a title, a workspace, an optional parent (for child channels and workers), and an approval policy (`ask`, `allow`, or `deny`).
+
+**Stored and hosted.** Every channel is durable; a channel is *hosted* while the daemon runs its agent. An idle, unattended channel's host quiesces — tune the wait with `channels { idle-minutes }` — and attaching revives it.
+
+**Views, not the channel.** A client attaches a *view*. Exactly one view controls the channel: it owns the input and answers the permission asks. Any number of others watch it read-only — a second terminal can see what the first is doing, and cannot type into it.
+
+**The strip belongs to the client.** Tab order and scroll are per-client, and durable: reopen the TUI and the tabs you were watching return. Closing a tab deliberately forgets your scroll in it; a crash does not, for nothing ever sent a shorter strip.
+
+Words of command:
+
+- `/channels` (alias `/sessions`) — list the durable catalogue, children beneath their root
+- `/open <id|name>` — attach a view to a channel
+- `/detach` (alias `/closetab`) — stop watching, and leave it running
+- `/new`, `/newtab [path]` — begin a fresh channel, here or in another keep
+- `/send @name text` — deliver a message into another channel's agent
 
 ## Install
 
@@ -129,6 +174,10 @@ The whole hall can be sworn at once: `/scan-providers` reads every variable the 
 - `/export [path]` — have this quest's chronicle scribed to JSON
 - `/reload` — re-read the scrolls and spellbooks without leaving the saddle
 - `/skill:<name> [args]` — cast a learned spell
-- `/newtab [path]`, `/closetab` — summon another knight in another keep, or send one home; `Alt+←`/`Alt+→` and `Alt+1…9` ride between them
+- `/newtab [path]`, `/closetab` — summon another knight in another keep, or close your view while it keeps its watch; `Alt+←`/`Alt+→` and `Alt+1…9` ride between them
+- `/channels` — list the durable catalogue of conversations, children beneath their root (`/sessions` is an alias)
+- `/open <id|name>` — attach a view to a channel, waking its host if it slumbers
+- `/detach` — stop watching a channel and leave it running (`/closetab` is an alias)
+- `/send @name text` — deliver a message into another channel's agent
 
 > The wards are set, the pact is sworn, the dice are cast. Ride forth, True Soul — the dungeon awaits. ⚔️

@@ -187,9 +187,15 @@ pub async fn run_foreground(options: RunOptions) -> Result<(), String> {
             data_dir: shuvarie_config::data_dir().map_err(|e| e.to_string())?,
         },
     };
-    std::fs::create_dir_all(&dirs.data_dir).map_err(|e| format!("data dir: {e}"))?;
+    // Private, not merely created: this directory holds `data.db` — every transcript, every
+    // prompt, every tool output — and the daemon's log. The runtime dir's `0700` protects the
+    // socket; this one protects the conversations, and it is the more valuable of the two.
+    // `create_dir_all` alone would honour the process umask and land on `0755`.
+    shuvarie_config::ensure_private_dir(&dirs.data_dir).map_err(|e| format!("data dir: {e}"))?;
     if let Some(parent) = dirs.socket.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("runtime dir: {e}"))?;
+        // `Dirs` is supplied by tests and embedded callers, so the directory the socket is
+        // bound into is not necessarily the one `paths::socket_path` already made private.
+        shuvarie_config::ensure_private_dir(parent).map_err(|e| format!("runtime dir: {e}"))?;
     }
     let lock_path = dirs.lock.clone();
     let socket = dirs.socket.clone();
@@ -246,6 +252,9 @@ pub async fn run_foreground(options: RunOptions) -> Result<(), String> {
         started: Instant::now(),
         data_dir: data_dir.clone(),
         socket: socket.clone(),
+        // Sampled here, at startup, from the environment this process inherited: that is
+        // exactly what a later client will compare its own environment against.
+        env_fingerprint: shuvarie_ipc::env_fingerprint(),
         shutdown: broadcast::channel(1).0,
     });
     let mut shutdown = ctx.shutdown.subscribe();
@@ -331,6 +340,11 @@ async fn accept(
 /// A blocking-free control-plane client, for the CLI's `status` and `stop`.
 pub struct Client {
     stream: interprocess::local_socket::tokio::Stream,
+    /// What the daemon said about itself at `Hello`.
+    ///
+    /// Kept rather than discarded because the version and environment it reports are the
+    /// only way a client can tell whether the daemon is the one its own binary expects.
+    info: shuvarie_ipc::ServerInfo,
 }
 
 impl Client {
@@ -346,9 +360,25 @@ impl Client {
         let stream = shuvarie_ipc::front_door::connect_to(socket)
             .await
             .map_err(|e| e.to_string())?;
-        let mut client = Self { stream };
+        let mut client = Self {
+            stream,
+            info: shuvarie_ipc::ServerInfo::default(),
+        };
         client.hello().await?;
         Ok(client)
+    }
+
+    /// What the daemon reported at `Hello`: pid, version, protocol, environment fingerprint.
+    pub fn server_info(&self) -> &shuvarie_ipc::ServerInfo {
+        &self.info
+    }
+
+    /// How this client differs from the daemon it is talking to, in either direction.
+    ///
+    /// `Ok(Skew)` is normal and usually empty; a mismatch is a warning, not a failure, because
+    /// a client one build behind a running daemon works fine.
+    pub fn skew(&self) -> shuvarie_ipc::Skew {
+        shuvarie_ipc::Skew::of(&self.info, &shuvarie_ipc::env_fingerprint())
     }
 
     async fn hello(&mut self) -> Result<(), String> {
@@ -360,7 +390,10 @@ impl Client {
         };
         self.request(Control::Hello { hello }).await?;
         match self.read().await? {
-            Control::Welcome { .. } => Ok(()),
+            Control::Welcome { info, .. } => {
+                self.info = info;
+                Ok(())
+            }
             Control::Error { message } => Err(message),
             other => Err(format!("unexpected reply to hello: {}", other.kind())),
         }

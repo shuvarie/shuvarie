@@ -55,6 +55,21 @@ impl DetectedProvider {
     }
 }
 
+/// Every environment variable the catalog names as a key source, sorted and deduplicated.
+/// Read-only and independent of what is set: the callers are the environment fingerprint (which
+/// must not change shape when a key is exported) and anything that wants to describe "the variables
+/// this install cares about" without scanning for values.
+pub fn key_variables() -> Vec<String> {
+    let mut names: Vec<String> = catalog::providers()
+        .iter()
+        .filter_map(|provider| provider.api_key.as_deref())
+        .filter_map(normalize_env_name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Every catalog provider whose key variable is set here, minus the ones
 /// `connections` already registers — by catalog id, or by the variable it
 /// reads.

@@ -423,6 +423,19 @@ impl CoreSpawner {
         }
     }
 
+    /// Whether this client and the running daemon agree about versions and environment.
+    ///
+    /// `Ok(vec![])` is the normal answer. An `Err` means there is no daemon to compare
+    /// against, which is not a skew — the caller decides whether that is worth saying.
+    pub async fn server_skew(&self) -> Result<Vec<String>, String> {
+        let control = self.control().await?;
+        let guard = control.lock().await;
+        let Some(client) = guard.as_ref() else {
+            return Ok(Vec::new());
+        };
+        Ok(client.skew().warnings())
+    }
+
     /// Every channel the daemon knows, with every project, for the picker and the
     /// welcome screen.
     ///

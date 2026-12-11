@@ -237,6 +237,14 @@ pub enum AppMessage {
     SendFailed {
         error: String,
     },
+    /// The running daemon and this client disagree, in either direction.
+    ///
+    /// A warning, never a failure: a client one build behind a daemon works fine, and the
+    /// environment mismatch only means a key exported since the daemon started is not in
+    /// effect yet.
+    ServerSkew {
+        warnings: Vec<String>,
+    },
     /// The strip changed: write its order so a restart restores it.
     SaveStrip,
     /// Reorder the strip to the saved order (reply to [`AppEffect::RestoreStrip`]).
@@ -386,6 +394,8 @@ pub enum AppEffect {
     /// Fired once at startup. A restore is a set of attaches, so it has to happen here
     /// (the loop owns the spawner) and each one reports back like any other open.
     RestoreStrip,
+    /// Ask the daemon to compare versions and environments with this client.
+    CheckSkew,
     /// Record this client's strip order so a restart restores it.
     SaveStrip {
         channels: Vec<uuid::Uuid>,
@@ -445,6 +455,11 @@ pub struct App {
     /// Filled by [`AppMessage::CatalogueLoaded`]; empty until the first catalogue arrives,
     /// which is why the welcome screen draws nothing rather than an empty box.
     pub recent_projects: Vec<shuvarie_ipc::WorkspaceEntry>,
+    /// Why this client and the running daemon disagree, for a caller that wants to re-ask.
+    ///
+    /// The popup shows it once at startup; this keeps it after the popup is dismissed, so
+    /// `/status`-style surfaces and tests can see it without re-reading the wire.
+    pub server_skew: Option<String>,
     /// Set while the loop is reattaching the saved strip.
     ///
     /// The strip write is authoritative (a channel it omits is a closed view), so a partial
@@ -833,6 +848,7 @@ impl App {
             model_picker: ModelPicker::new(),
             session_picker: SessionPicker::new(),
             recent_projects: Vec::new(),
+            server_skew: None,
             restoring: false,
             tree_popup: TreePopup::new(),
             scene_picker: scene::ScenePicker::new(),
@@ -2886,6 +2902,29 @@ impl App {
             }
             AppMessage::SendFailed { error } => {
                 self.session.update(SessionMessage::ShowError { error });
+            }
+            AppMessage::ServerSkew { warnings } => {
+                self.server_skew = warnings.first().cloned();
+                if !warnings.is_empty() {
+                    // The first warning is the marker (one line, in the status row); the
+                    // popup carries all of them, joined, because there are at most two and
+                    // a user who has just attached wants the whole story once.
+                    let marker = if warnings.len() > 1 {
+                        "client/server mismatch".to_string()
+                    } else if self
+                        .server_skew
+                        .as_deref()
+                        .is_some_and(|w| w.contains("environment"))
+                    {
+                        "server environment differs".to_string()
+                    } else {
+                        "server version differs".to_string()
+                    };
+                    self.session.sidebar.update(SidebarMessage::SetServerSkew {
+                        marker: Some(marker),
+                    });
+                    self.warning.open(warnings.join("\n\n"));
+                }
             }
             AppMessage::SaveStrip => {
                 return Some(AppEffect::SaveStrip {

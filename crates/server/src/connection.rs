@@ -61,6 +61,12 @@ pub struct Ctx {
     pub started: Instant,
     pub data_dir: PathBuf,
     pub socket: PathBuf,
+    /// The provider-relevant environment this daemon was started with, hashed once.
+    ///
+    /// Computed at startup and kept: the point of the fingerprint is the environment the
+    /// daemon *inherited*, so re-reading `std::env` on every `status` would describe
+    /// nothing new and could only ever differ if the process mutated its own environment.
+    pub env_fingerprint: String,
     /// Fires when the daemon is shutting down.
     pub shutdown: broadcast::Sender<()>,
 }
@@ -77,6 +83,7 @@ impl Ctx {
             hosted_channels: self.registry.len().await,
             attached_views: self.registry.view_count().await,
             open_fds: open_fd_count(),
+            env_fingerprint: self.env_fingerprint.clone(),
             data_dir: self.data_dir.clone(),
             socket: self.socket.clone(),
         }

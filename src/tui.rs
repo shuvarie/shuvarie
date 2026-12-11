@@ -434,6 +434,17 @@ where
         &attachments,
     )
     .await;
+    // Third: the daemon it just talked to may not be the binary this client was built with,
+    // or may have been started in a different shell. Both are warnings, and the startup
+    // moment is the only one where the user is not in the middle of something.
+    apply_loop_effect(
+        &mut app,
+        &mut views,
+        rat.backend_mut().terminal_mut(),
+        AppEffect::CheckSkew,
+        &attachments,
+    )
+    .await;
 
     let session_id = 'render_loop: loop {
         sync_window_title(
@@ -817,6 +828,20 @@ async fn apply_loop_effect(
             app.restoring = false;
             let _ = app.update(AppMessage::SaveStrip);
         }
+        AppEffect::CheckSkew => {
+            // No daemon is not a skew: the loop has just made one, and a client that could
+            // not connect has already reported that.
+            if let Ok(warnings) = views.spawner.server_skew().await
+                && !warnings.is_empty()
+            {
+                apply_msg(
+                    app,
+                    terminal,
+                    Some(AppMessage::ServerSkew { warnings }),
+                    &mut sink,
+                );
+            }
+        }
         AppEffect::SaveStrip { channels } => {
             // Best-effort: losing the tab order costs the user a little surprise on the
             // next start, which is not worth an error banner now.
@@ -965,6 +990,7 @@ fn apply_msg(
                 | AppEffect::OpenChannel { .. }
                 | AppEffect::LoadCatalogue
                 | AppEffect::RestoreStrip
+                | AppEffect::CheckSkew
                 | AppEffect::SaveStrip { .. }
                 | AppEffect::SendTo { .. }
                 | AppEffect::KillServer { .. }),

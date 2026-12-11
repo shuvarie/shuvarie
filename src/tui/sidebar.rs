@@ -104,6 +104,13 @@ pub enum SidebarMessage {
     SetScene {
         name: Option<String>,
     },
+    /// The running daemon and this client disagree (version, or environment).
+    ///
+    /// `None` clears it. The text is the marker on the version line, not the full
+    /// explanation — that is the popup's job, and a sidebar line is one line.
+    SetServerSkew {
+        marker: Option<String>,
+    },
     /// Applies the `[ui] sidebar` pref and clears any manual override.
     SetPref {
         pref: SidebarPref,
@@ -198,6 +205,9 @@ impl Sidebar {
             }
             SidebarMessage::SetScene { name } => {
                 self.scene = name;
+            }
+            SidebarMessage::SetServerSkew { marker } => {
+                self.version_bar.set_warning(marker);
             }
             SidebarMessage::SetPref { pref } => {
                 self.pref = pref;

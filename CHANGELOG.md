@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### ⚠️ Upgrade notes
+
+- Agents now live in a long-lived daemon (`shuvarie-server`). The first run auto-starts it; there is nothing to configure.
+- Per-workspace databases are folded into one global store in the data dir. Run `shuvarie migrate --dry-run` first to see what moves.
+- `shuvarie migrate` refuses while a daemon is running (`shuvarie server stop` first).
+- `-s/--session` becomes `--channel <ID|NAME>`; `-s` still works as an alias.
+- `/closetab` no longer stops the agent: it detaches the view and the channel keeps running in the daemon. Use `shuvarie server stop` or `/kill-server` to end agents.
+- The daemon's environment governs provider key variables and `run_shell`; restart it after exporting a new key.
+- A daemon from an older build must be restarted (`shuvarie server restart`); `shuvarie update` stops it automatically.
+
 ## [0.6.6] - 2026-11-19
 
 ### 🚀 Features

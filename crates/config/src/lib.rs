@@ -3976,6 +3976,36 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// The runtime dir is the access control for the server's socket, so its mode is not a
+    /// detail: `0700` here is what makes the `PeerCreds` check a second line rather than the
+    /// only one.
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_dir_is_created_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("run");
+        assert_eq!(ensure_private_dir(&dir).unwrap(), dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "mode {mode:o}");
+    }
+
+    /// An existing directory someone created permissively is tightened, not merely
+    /// asserted: the mode is set before it is checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_world_readable_runtime_dir_is_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("run");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "mode {mode:o}");
+    }
+
     #[test]
     fn defaults_round_trip() {
         let config = Config::default();

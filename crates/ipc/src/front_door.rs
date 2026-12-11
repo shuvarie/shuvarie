@@ -291,6 +291,51 @@ mod tests {
         assert!(matches!(connect_to(&path).await, Err(IpcError::NoServer)));
     }
 
+    /// The peer check accepts this user's own connection.
+    ///
+    /// A refusal cannot be exercised without a second uid, so the test pins the *accepting*
+    /// half — which is the half that must not misfire, since a false negative here would
+    /// refuse every client on a platform whose credentials look different from ours.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_from_this_user_passes_the_peer_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let listener = bind(&path).await.unwrap();
+        let peer = tokio::spawn(async move {
+            use interprocess::local_socket::traits::tokio::Listener as _;
+            let stream = listener.accept().await.unwrap();
+            peer_is_self(&stream)
+        });
+        let stream = connect_to(&path).await.unwrap();
+        assert!(
+            peer.await.unwrap().unwrap(),
+            "we are this user, so the check must pass"
+        );
+        drop(stream);
+    }
+
+    /// A peer the platform cannot describe is accepted, because then the `0700` directory is
+    /// the only boundary and refusing would break platforms that report no credentials.
+    ///
+    /// Exercised through the documented contract rather than a real nameless peer: `Ok(true)`
+    /// is what the `else` arms of [`peer_is_self`] return, and this is the assertion that the
+    /// function has no path returning `Err` for an ordinary stream.
+    #[tokio::test]
+    async fn the_peer_check_never_errors_for_an_ordinary_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let listener = bind(&path).await.unwrap();
+        let peer = tokio::spawn(async move {
+            use interprocess::local_socket::traits::tokio::Listener as _;
+            let stream = listener.accept().await.unwrap();
+            peer_is_self(&stream).is_ok()
+        });
+        let stream = connect_to(&path).await.unwrap();
+        assert!(peer.await.unwrap(), "the check reports, never fails");
+        drop(stream);
+    }
+
     /// Unlinking is only for sockets: a regular file at that path is somebody
     /// else's and must survive the attempt.
     #[tokio::test]

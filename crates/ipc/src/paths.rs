@@ -26,6 +26,16 @@ pub const LOCK_FILE: &str = "server.lock";
 /// The log file's name inside the data dir.
 pub const LOG_FILE: &str = "server.log";
 
+/// How large the daemon log may grow before it is rotated to [`ROTATED_LOG_FILE`].
+///
+/// One generation, not a numbered series: the log's useful life is "what happened around the
+/// last failure", and a daemon that has been up for a month writes almost nothing. Rotating
+/// at a few megabytes keeps at worst two files on disk and never needs a retention policy.
+pub const LOG_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The single rotation of [`LOG_FILE`], replaced on the next rotation.
+pub const ROTATED_LOG_FILE: &str = "server.log.1";
+
 /// The runtime dir the socket and lock live in, created `0700` if needed.
 pub fn runtime_dir() -> Result<PathBuf> {
     Ok(shuvarie_config::ensure_private_dir(
@@ -53,6 +63,55 @@ pub fn lock_path() -> Result<PathBuf> {
 /// The daemon's log, in the data dir so it survives a `tmpfs` runtime dir.
 pub fn log_path() -> Result<PathBuf> {
     Ok(shuvarie_config::data_dir()?.join(LOG_FILE))
+}
+
+/// Where the rotated previous log lives, next to the current one.
+pub fn rotated_log_path() -> Result<PathBuf> {
+    Ok(shuvarie_config::data_dir()?.join(ROTATED_LOG_FILE))
+}
+
+/// Opens the log for appending, creating it `0600`.
+///
+/// The file is inside the (private) data dir, so this is the second layer rather than the only
+/// one — but a log carries error text, file paths and fragments of prompts, and a world-readable
+/// one is the kind of thing that only gets noticed after it has been read.
+pub fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Honoured only when the file is created; an existing log keeps its mode, which the
+        // `0700` directory has already made unreachable.
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Rotates the log at `path` if it has grown past `limit`, and reports whether it did.
+///
+/// Called at daemon start, before the log is opened for append: that is the only moment the
+/// file is not being written, and one rotation per daemon start is the right frequency — a
+/// rotation on a size check during writing would need to move a file out from under the
+/// process's own open handle.
+///
+/// The previous generation is replaced rather than numbered, so this cannot accumulate files.
+/// A rename that fails (a permission problem, a Windows share holding the file) is reported and
+/// the daemon keeps logging to the file it already has: losing a rotation is not worth refusing
+/// to start over.
+pub fn rotate_log(path: &Path, limit: u64) -> std::io::Result<bool> {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(false);
+    };
+    if meta.len() < limit {
+        return Ok(false);
+    }
+    let rotated = path.with_file_name(ROTATED_LOG_FILE);
+    // `remove_file` first: `rename` over an existing file is fine on Unix and refused on
+    // Windows, and removing first makes the two platforms behave the same way.
+    let _ = std::fs::remove_file(&rotated);
+    std::fs::rename(path, &rotated)?;
+    Ok(true)
 }
 
 /// `sun_path` is 104 bytes on Linux/macOS including the NUL, so anything longer
@@ -109,6 +168,61 @@ mod tests {
         assert!(fits_sun_path(Path::new(
             "/run/user/1000/shuvarie/server.sock"
         )));
+    }
+
+    /// A log past the limit is moved aside once; the next rotation replaces that copy rather
+    /// than adding a second file, so a long-lived install cannot fill the data dir.
+    #[test]
+    fn a_large_log_rotates_and_keeps_one_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join(LOG_FILE);
+        std::fs::write(&log, b"first run").unwrap();
+        assert!(
+            !rotate_log(&log, 1024).unwrap(),
+            "a small log is left alone"
+        );
+        assert!(log.exists());
+
+        std::fs::write(&log, vec![b'x'; 2048]).unwrap();
+        assert!(rotate_log(&log, 1024).unwrap(), "past the limit: rotated");
+        assert!(!log.exists(), "the current log starts empty after rotation");
+        let rotated = dir.path().join(ROTATED_LOG_FILE);
+        assert_eq!(std::fs::read(&rotated).unwrap().len(), 2048);
+
+        // Second rotation replaces the generation instead of adding one.
+        std::fs::write(&log, vec![b'y'; 4096]).unwrap();
+        assert!(rotate_log(&log, 1024).unwrap());
+        assert_eq!(std::fs::read(&rotated).unwrap().len(), 4096);
+        let files: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 1, "one generation, not a series: {files:?}");
+    }
+
+    #[test]
+    fn rotating_a_missing_log_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!rotate_log(&dir.path().join(LOG_FILE), 1).unwrap());
+    }
+
+    /// The log is created private, like the socket and the lock.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_file_is_private() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE);
+        let mut file = open_log(&path).unwrap();
+        writeln!(file, "started").unwrap();
+        drop(file);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode {mode:o}");
+        // Appending keeps the content and the mode.
+        open_log(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "started\n");
     }
 
     #[test]

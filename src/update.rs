@@ -74,6 +74,12 @@ pub async fn run() -> color_eyre::Result<()> {
     let checksums_data = download_asset(&client, &release, "SHA256SUMS").await?;
     verify_checksum(&archive_data, &archive.name, &checksums_data)?;
 
+    // Stop the daemon *before* the swap. A running server is the old binary: it would keep
+    // serving the old protocol until it was restarted, and every client built from the new
+    // release would then attach to a daemon it does not match. The design says nobody should
+    // upgrade into a permanent warning, and this is where that is enforced.
+    stop_server().await;
+
     let dir = std::env::current_exe()
         .wrap_err("failed to locate the running binary")?
         .parent()
@@ -86,6 +92,22 @@ pub async fn run() -> color_eyre::Result<()> {
 
     println!("Updated shuvarie to {latest}; restart shuvarie to use it.");
     Ok(())
+}
+
+/// Stops a running daemon, reporting what happened and never failing the update.
+///
+/// Two reasons it cannot be an error: an install with no daemon is the common case, and a daemon
+/// that will not answer is exactly the situation an update should fix rather than be blocked by.
+/// A turn in flight is interrupted — `force`, because the caller has already decided the binary is
+/// being replaced and a graceful wait could block on a human who has walked away.
+async fn stop_server() {
+    if shuvarie_server::Client::connect().await.is_err() {
+        return;
+    }
+    match shuvarie_server::stop(true).await {
+        Ok(report) => println!("{report}"),
+        Err(error) => eprintln!("warning: could not stop the running server: {error}"),
+    }
 }
 
 /// Fetches the latest release. `None` means there is no published release.

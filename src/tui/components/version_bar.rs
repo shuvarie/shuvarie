@@ -9,30 +9,51 @@ use crate::tui::theme;
 
 pub struct VersionBar {
     alignment: HorizontalAlignment,
+    /// Why this client and the running daemon disagree, when they do.
     line: Line<'static>,
+    warning: Option<String>,
 }
 
 impl VersionBar {
     pub fn new(alignment: HorizontalAlignment) -> Self {
         Self {
             alignment,
+            warning: None,
             line: Self::build_line(alignment),
         }
+    }
+
+    /// Shows (or clears) the "this client and the server disagree" marker.
+    ///
+    /// The marker lives on the version line because it *is* a version fact, and because the
+    /// status row is where a user looks to ask "what am I running". The full explanation goes
+    /// to the popup at startup; this is the reminder that keeps being true afterwards.
+    pub fn set_warning(&mut self, warning: Option<String>) {
+        self.warning = warning;
+        self.line = Self::build_line_with(self.alignment, self.warning.as_deref());
     }
 
     /// Re-bakes the cached line after the theme palette changed (theme picker
     /// preview/apply/restore or a config reload); the line's colors are
     /// captured from [`theme`] at build time.
     pub fn theme_changed(&mut self) {
-        self.line = Self::build_line(self.alignment);
+        self.line = Self::build_line_with(self.alignment, self.warning.as_deref());
     }
 
     fn build_line(alignment: HorizontalAlignment) -> Line<'static> {
-        Line::from(vec![
+        Self::build_line_with(alignment, None)
+    }
+
+    fn build_line_with(alignment: HorizontalAlignment, warning: Option<&str>) -> Line<'static> {
+        let mut spans = vec![
             Span::raw("⚔️ Shuvarie ").fg(theme::accent()).bold(),
             Span::raw(version_label()).fg(theme::text_dim()),
-        ])
-        .alignment(alignment)
+        ];
+        if let Some(warning) = warning {
+            spans.push(Span::raw("  ⚠ ").fg(theme::warning()));
+            spans.push(Span::raw(warning.to_string()).fg(theme::warning()));
+        }
+        Line::from(spans).alignment(alignment)
     }
 
     pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {

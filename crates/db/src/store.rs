@@ -361,7 +361,10 @@ impl Store {
     /// This is what a server opens. It still adopts a pre-global-store dir map,
     /// because the daemon is likely to be the first thing an upgraded install runs.
     pub async fn open_catalogue_in(data_dir: &Path, db: &DbConfig) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)
+        // The catalogue holds every transcript in the install, so its directory is private even
+        // when nothing else has made it so: a `0755` data dir would let any local user read every
+        // prompt and every tool output.
+        shuvarie_config::ensure_private_dir(data_dir)
             .map_err(|e| DbError::Open(format!("create dir {}: {e}", data_dir.display())))?;
         let mut store = Self::open_turso(&Self::resolve_path(data_dir, db)).await?;
         store.adopt_legacy_dir_map(data_dir).await?;
