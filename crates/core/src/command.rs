@@ -221,15 +221,22 @@ pub enum Command {
     },
     /// Manually compact the active session (`/compact [instruction]`): run
     /// the standard compaction flow over the active path (keep the recent
-    /// tail within `keep_recent_tokens`, summarize the head, splice the
-    /// summary in at the cut point, reparent the tail under it) and reload
-    /// the session, reporting [`crate::Event::SessionCompacted`].
+    /// tail within `keep_recent_tokens`, summarize the head, record the result
+    /// as a checkpoint the request view sends in place of those rows) and
+    /// reload the session, reporting [`crate::Event::SessionCompacted`].
     /// `instruction` optionally focuses the summary. Refused with
     /// [`crate::Event::SessionError`] while a turn is in flight, without an
     /// active session/provider/model, or when there is no summarizable span.
     CompactSession {
         instruction: Option<String>,
     },
+    /// Undo the newest compaction (`/uncompact`): the session drops back to the
+    /// checkpoint it replaced, or to its whole transcript when it was the first
+    /// one. The transcript was never rewritten, so this is a pointer write; it
+    /// reloads the session and reports [`crate::Event::SessionCompacted`].
+    /// Refused while a turn is in flight, and reported as a no-op when the
+    /// session has no checkpoint.
+    RestoreCompaction,
     /// Load the active session's tree for the `/tree` popup; reports
     /// [`crate::Event::SessionTree`].
     OpenTree,

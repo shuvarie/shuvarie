@@ -790,10 +790,20 @@ impl ProviderClient {
             };
         };
         let prompt_msg = crate::message::to_rig_message(prompt, blobs);
-        let rig_history: Vec<riglite::message::Message> = history
+        let mut rig_history: Vec<riglite::message::Message> = history
             .iter()
             .map(|msg| crate::message::to_rig_message(msg, blobs))
             .collect();
+        // Stale tool output is dropped from the request rather than from storage:
+        // it is the largest thing a long session carries, the least likely to still
+        // matter, and trivially re-derivable by re-running the call. A view
+        // decision, so storage, the pane and a later compaction all keep the full
+        // text.
+        if let Some(budget) = context_budget
+            && budget.allows_prune()
+        {
+            crate::prune::tool_outputs(&mut rig_history, budget.window());
+        }
         let mut dynamic = tools;
         for worker in workers.iter() {
             dynamic.push(crate::tool::into_dynamic(worker.name(), worker.clone()));
@@ -935,6 +945,7 @@ async fn worker_via(
         None,
         file_hook.clone(),
         None,
+        req.max_tokens,
     );
     run_worker_agent(
         agent,
@@ -944,6 +955,7 @@ async fn worker_via(
         activity_tx,
         usage,
         req.max_turns,
+        req.max_tokens,
         file_hook,
     )
     .await
@@ -974,6 +986,7 @@ async fn stream_via(
         seed_usage,
         file_hook.clone(),
         Some(control.clone()),
+        spec.max_tokens,
     );
     // `tool_concurrency` caps how many tools run at once within an assistant
     // message — a batch of worker briefs in an orchestration scene spawns in
@@ -1010,6 +1023,10 @@ fn agent_with_tools(
     seed_usage: Option<crate::TokenUsage>,
     file_hook: FileChangeHook,
     control: Option<FlowControl>,
+    // The completion this run asks for, when the caller set one: the compaction
+    // trigger keeps room for it, because a provider refuses a request whose
+    // prompt plus `max_tokens` exceeds the window.
+    max_output_tokens: Option<u64>,
 ) -> riglite::agent::Agent {
     let builder = riglite::agent::AgentBuilder::new(model);
     let builder = match preamble {
@@ -1034,9 +1051,14 @@ fn agent_with_tools(
             let cap = result_cap(&budget);
             let policy = match seed_usage {
                 Some(seed) => {
-                    crate::CompactionHook::new(budget.allowed(), cap).seeded(seed, budget.window())
+                    crate::CompactionHook::new(budget.window(), budget.reserved_tokens(), cap)
+                        .seeded(seed, budget.window())
                 }
-                None => crate::CompactionHook::new(budget.allowed(), cap),
+                None => crate::CompactionHook::new(budget.window(), budget.reserved_tokens(), cap),
+            };
+            let policy = match max_output_tokens {
+                Some(tokens) => policy.with_max_output_tokens(tokens),
+                None => policy,
             };
             builder.add_hook(seeded).add_hook(policy)
         }
@@ -1071,9 +1093,18 @@ async fn run_worker_agent(
     activity_tx: tokio::sync::mpsc::Sender<StreamItem>,
     usage: std::sync::Arc<std::sync::Mutex<crate::TokenUsage>>,
     max_turns: usize,
+    // The completion the request asks for, when the caller set one: a
+    // summarizer caps its own output so a nearly full session is not refused
+    // for being too long, which is the failure compaction exists to prevent.
+    max_tokens: Option<u64>,
     file_hook: FileChangeHook,
 ) -> std::result::Result<String, String> {
-    let mut stream = agent.prompt(prompt).max_turns(max_turns).stream();
+    let runner = agent.prompt(prompt).max_turns(max_turns);
+    let runner = match max_tokens {
+        Some(tokens) => runner.max_tokens(tokens),
+        None => runner,
+    };
+    let mut stream = runner.stream();
 
     let mut turn_text = TurnText::default();
     let mut usage_aggregate = crate::TokenUsage::default();
@@ -2055,6 +2086,7 @@ mod tests {
                 activity_tx,
                 usage,
                 2,
+                None,
                 file_hook,
             ));
 

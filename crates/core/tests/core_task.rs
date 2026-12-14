@@ -7,8 +7,25 @@ use shuvarie_core::{
 use shuvarie_db::Store;
 
 fn empty_config() -> Config {
-    Config::default()
+    let mut config = Config::default();
+    // A compaction spills the conversation it replaces, and a test must not write
+    // into the real data directory: each config gets its own scratch root.
+    config.context.transcript_dir = Some(
+        std::env::temp_dir()
+            .join(format!(
+                "shuvarie-transcripts-{}-{}",
+                std::process::id(),
+                NEXT_SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ))
+            .to_string_lossy()
+            .into_owned(),
+    );
+    config
 }
+
+/// Distinguishes one test's scratch transcript root from another's: a shared
+/// root would let two compactions in parallel see each other's spills.
+static NEXT_SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn empty_connections() -> Connections {
     Connections::default()
@@ -2441,7 +2458,7 @@ fn active_path_of(stored: &shuvarie_db::StoredSession) -> Vec<shuvarie_db::Store
 /// pre-compaction tip so the compacted history stays on the active path, and
 /// the summarizer request carries the instruction plus the summary format.
 #[tokio::test]
-async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
+async fn manual_compact_records_a_checkpoint_and_forwards_the_focus() {
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let addr = spawn_mock_openai_recording("Compacted summary.", bodies.clone());
     let mut connections = empty_connections();
@@ -2464,8 +2481,18 @@ async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let config = empty_config();
+    // The scratch root this test's spill is asserted against, captured before the
+    // config moves into the core.
+    let transcripts = std::path::PathBuf::from(
+        config
+            .context
+            .transcript_dir
+            .clone()
+            .expect("a scratch root"),
+    );
     let handle = tokio::spawn(run(
-        empty_config(),
+        config,
         connections,
         store,
         StartupSession::None,
@@ -2525,22 +2552,80 @@ async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
     let stored = store_handle.load_session(sid).await.unwrap();
     let summaries: Vec<_> = stored.messages.iter().filter(|m| m.summary).collect();
     assert_eq!(summaries.len(), 1, "exactly one summary was appended");
-    assert_eq!(summaries[0].content, "Compacted summary.");
+    // The row carries the model's prose and, after it, the footer the compaction
+    // generated: what the checkpoint replaced, what it kept, and where the
+    // displaced text went.
+    let content = &summaries[0].content;
+    assert!(
+        content.starts_with("Compacted summary."),
+        "the model's prose leads: {content}"
+    );
+    assert!(
+        content.contains("<compaction_info replaced_messages=\"2\""),
+        "the footer counts the replaced head: {content}"
+    );
+    assert!(
+        content.contains("kept_messages=\"4\""),
+        "the footer counts the kept tail: {content}"
+    );
+    assert!(
+        content.trim_end().ends_with("</compaction_info>"),
+        "the footer is written last: {content}"
+    );
+    // The merged body is what a later compaction reads again; the footer must not
+    // survive into it.
+    assert_eq!(
+        shuvarie_core::compaction::body(content),
+        "Compacted summary."
+    );
     let path = active_path_of(&stored);
-    let summary_pos = path
-        .iter()
-        .position(|m| m.id == summaries[0].id)
-        .expect("summary sits on the active path");
-    // Head [u1, a1], summary, kept tail [u2, a2, u3, a3]: the tail's first
-    // message hangs under the summary and the leaf is the old tip.
-    assert_eq!(summary_pos, 2);
-    assert_eq!(path.len(), 7, "summary + 6 original messages");
+    // The transcript is untouched: the checkpoint is a row of its own, off the
+    // tree, so the active path still holds every original message and the leaf
+    // never moved.
+    assert_eq!(path.len(), 6, "the six original messages, nothing inserted");
+    assert!(path.iter().all(|m| !m.summary), "no summary on the path");
+    assert_eq!(
+        summaries[0].parent_id, None,
+        "a checkpoint hangs from nothing"
+    );
+    assert_eq!(stored.leaf_id, Some(path[5].id), "the leaf never moved");
     assert_eq!(path[0].content, "first");
-    assert_eq!(summaries[0].parent_id, Some(path[1].id));
-    assert_eq!(path[3].content, "second");
-    assert_eq!(path[3].parent_id, Some(summaries[0].id));
-    assert_eq!(stored.leaf_id, Some(path[6].id), "leaf back at the old tip");
-    assert_eq!(path[6].role, shuvarie_db::MsgRole::Assistant);
+    assert_eq!(path[5].role, shuvarie_db::MsgRole::Assistant);
+    // The session points at the checkpoint and at the first message it keeps.
+    assert_eq!(stored.summary_id, Some(summaries[0].id));
+    assert_eq!(
+        stored.summary_cut_id,
+        Some(path[2].id),
+        "kept from \"second\""
+    );
+    // The request view is the checkpoint followed by the kept tail; the head it
+    // replaced is not sent, though it is still stored.
+    let view: Vec<String> = shuvarie_core::Session::from_stored(stored.clone())
+        .history_for_send()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert!(view[0].starts_with("Compacted summary."), "{view:?}");
+    // `history_for_send` stops before the pending tip, so the tail is every kept
+    // row but the newest.
+    let kept: Vec<String> = path[2..path.len() - 1]
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(
+        view[1..],
+        kept[..],
+        "the checkpoint leads and the kept tail follows word for word"
+    );
+
+    // The spilled region lives where the config pointed, not in the data
+    // directory: a test that compacts must not touch a real one.
+    let dir = transcripts.join("compaction").join(sid.to_string());
+    assert!(
+        dir.is_dir(),
+        "the displaced region was kept under {}: {content}",
+        dir.display()
+    );
 
     // The summarizer request carried the focus instruction and the summary
     // format over a transcript of the summarized head.
@@ -2555,6 +2640,97 @@ async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
 
     drop(cmd_tx);
     let _ = handle.await;
+}
+
+/// A second compaction has to fold the first checkpoint in, not re-summarize the
+/// whole session: the checkpoint is off the message tree, so the planner is told
+/// where to resume rather than looking for a summary row that is no longer there.
+#[tokio::test]
+async fn a_second_compaction_resumes_from_the_first_checkpoint() {
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let addr = spawn_mock_openai_recording("Compacted summary.", bodies.clone());
+    let mut connections = empty_connections();
+    connections.providers.insert(
+        "mock".into(),
+        ProviderConfig::new(
+            "mock",
+            "openai-compat",
+            Some("sk-test".into()),
+            Some(format!("http://{addr}/v1")),
+        ),
+    );
+    connections.active = Some(Active {
+        provider: "mock".into(),
+        model: Some("test-model".into()),
+        variant: None,
+    });
+    let store = Store::open_in_memory().await.unwrap();
+    let config = empty_config();
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let handle = tokio::spawn(run(
+        config,
+        connections,
+        store,
+        StartupSession::None,
+        None,
+        None,
+        permissions_for_tests(),
+        TrustGrants::all(),
+        shuvarie_core::SceneSet {
+            scenes: Default::default(),
+            warnings: Vec::new(),
+        },
+        cmd_rx,
+        event_tx,
+    ));
+    recv_skills_loaded(&mut event_rx).await;
+
+    // Three turns, then a compaction that summarizes the first two messages and
+    // keeps four.
+    for prompt in ["first task", "second task", "third task"] {
+        send_and_drain(&cmd_tx, &mut event_rx, prompt).await;
+    }
+    compact_and_wait(&cmd_tx, &mut event_rx).await;
+
+    // Three more turns put enough rows after the cut for a second pass to have
+    // something to summarize.
+    for prompt in ["fourth task", "fifth task", "sixth task"] {
+        send_and_drain(&cmd_tx, &mut event_rx, prompt).await;
+    }
+    compact_and_wait(&cmd_tx, &mut event_rx).await;
+
+    drop(cmd_tx);
+    let _ = handle.await;
+
+    let chats = recorded_chats(&bodies);
+    // Six turns, two summarizer calls: the model answers once per prompt.
+    assert_eq!(chats.len(), 8, "requests recorded: {}", chats.len());
+    let second = chats.last().expect("the second summarizer call");
+
+    // The first checkpoint's prose rides along as prior context: dropping it is
+    // what made a repeated compaction lose the session's distilled memory.
+    assert!(
+        second.contains("<previous_checkpoint>"),
+        "the second pass folds the first checkpoint in: {second}"
+    );
+    assert!(
+        second.contains("Compacted summary."),
+        "the first checkpoint's prose is carried forward: {second}"
+    );
+    // And it does not re-summarize the rows the first checkpoint already
+    // replaced, which are still stored but no longer part of the view.
+    for compacted in ["first task", "reply-1"] {
+        assert!(
+            !second.contains(compacted),
+            "the already-compacted {compacted:?} is not summarized twice: {second}"
+        );
+    }
+    assert!(
+        second.contains("second task"),
+        "the rows the first checkpoint kept verbatim are still read: {second}"
+    );
 }
 
 /// A mock registry server: serves `body` as JSON, recording each request's
@@ -4459,8 +4635,8 @@ async fn a_new_prompt_after_a_restart_on_a_compacted_session_keeps_the_tail() {
     recv_skills_loaded(&mut event_rx).await;
     let loaded = recv_session_loaded(&mut event_rx).await;
     assert!(
-        !loaded.summaries.is_empty(),
-        "the reload marks the summary node, or the compacted head would be sent again"
+        loaded.checkpoint.is_some(),
+        "the reload carries the checkpoint, or the compacted head would be sent again"
     );
     send_and_drain(&cmd_tx, &mut event_rx, "fourth task").await;
     drop(cmd_tx);

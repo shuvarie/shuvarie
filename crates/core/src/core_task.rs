@@ -1414,6 +1414,7 @@ pub async fn run(
                         } else {
                             None
                         };
+                        let limits = active_compaction_settings(&ctx);
                         match fork_session(
                             &mut ctx.store,
                             sid,
@@ -1421,6 +1422,7 @@ pub async fn run(
                             summarize,
                             after,
                             summarizer.as_ref(),
+                            limits,
                             &ctx.event_tx,
                         )
                         .await
@@ -1560,12 +1562,13 @@ pub async fn run(
                             continue;
                         };
                         let _ = ctx.event_tx.send(Event::CompactionStarted).await;
+                        let limits = active_compaction_settings(&ctx);
                         let compacted = compact_active_path(
                             &mut ctx.store,
                             sid,
                             &client,
                             &model,
-                            ctx.config.context.keep_recent_tokens,
+                            limits,
                             instruction.as_deref(),
                             None,
                         )
@@ -1605,6 +1608,52 @@ pub async fn run(
                             }
                         }
                     }
+                    Command::RestoreCompaction => {
+                        if is_busy(&ctx, pending_retry.as_ref()) {
+                            let _ = ctx
+                                .event_tx
+                                .send(Event::SessionError {
+                                    error: "a turn is in flight; wait for it to finish before \
+                                           undoing a compaction"
+                                        .into(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        let Some(s) = &ctx.session else { continue };
+                        let Some(sid) = s.lock().await.id else { continue };
+                        match restore_compaction(&mut ctx.store, sid).await {
+                            Ok(true) => match reload_session(&mut ctx, sid).await {
+                                Ok(session) => {
+                                    let _ = ctx.event_tx.send(Event::SessionCompacted { session }).await;
+                                }
+                                Err(e) => {
+                                    let _ = ctx
+                                        .event_tx
+                                        .send(Event::SessionError { error: e })
+                                        .await;
+                                }
+                            },
+                            Ok(false) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::SessionError {
+                                        error: "nothing to undo — this session has not been \
+                                               compacted"
+                                            .into(),
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::SessionError {
+                                        error: format!("undoing the compaction failed: {e}"),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
                     Command::Replay => {
                         if stream_busy(&ctx.active_stream, &ctx.event_tx).await {
                             continue;
@@ -1617,6 +1666,7 @@ pub async fn run(
                         let Some(sid) = session_id else { continue; };
                         let last_user = s.lock().await.last_user_node()
                             .map(|n| (n.content.clone(), n.attachments.clone()));
+                        let replay_limits = active_compaction_settings(&ctx);
                         match fork_session(
                             &mut ctx.store,
                             sid,
@@ -1624,6 +1674,7 @@ pub async fn run(
                             false,
                             false,
                             None,
+                            replay_limits,
                             &ctx.event_tx,
                         )
                             .await
@@ -2532,6 +2583,7 @@ async fn delete_branch(
 /// a recall. `node: None` walks to the active path's last user prompt
 /// (`/undo`). Returns the recalled content, `None` when there was nothing
 /// to fork.
+#[allow(clippy::too_many_arguments)]
 async fn fork_session(
     store: &mut Store,
     session_id: uuid::Uuid,
@@ -2539,6 +2591,7 @@ async fn fork_session(
     summarize: bool,
     after: bool,
     summarizer: Option<&(ProviderClient, String)>,
+    limits: crate::compaction::CompactionSettings,
     event_tx: &Sender<Event>,
 ) -> Result<Option<String>, String> {
     let stored = store
@@ -2615,7 +2668,19 @@ async fn fork_session(
             return Err("summarization requested without an active provider".into());
         };
         let _ = event_tx.send(Event::CompactionStarted).await;
-        let summary = crate::compaction::summarize(client, model, &head_text, None).await;
+        let summary = crate::compaction::summarize(
+            client,
+            model,
+            &head_text,
+            &crate::compaction::CheckpointContext {
+                limits: limits.limits,
+                instruction: None,
+                previous: None,
+                transcript: None,
+                notices: None,
+            },
+        )
+        .await;
         let _ = event_tx.send(Event::CompactionFinished).await;
         let summary = summary.map_err(|e| format!("summarization failed: {e}"))?;
         // The summary takes the fork point's place in the chain: it hangs
@@ -2637,6 +2702,25 @@ async fn fork_session(
     } else {
         store
             .set_active_leaf(session_id, fork_tip)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    // A fork rewinds the path, so a checkpoint whose cut is no longer on it
+    // describes a conversation that is not being sent: drop it and the session
+    // sends whatever its new path holds. A fork that keeps the cut keeps the
+    // checkpoint, which is what makes forking inside a compacted tail continue
+    // from the same view.
+    let reloaded = store
+        .load_session(session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if reloaded.summary_id.is_some()
+        && !reloaded
+            .summary_cut_id
+            .is_some_and(|cut| chain_of(&reloaded).contains(&cut))
+    {
+        store
+            .set_checkpoint(session_id, None, None, None, None)
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -2681,12 +2765,16 @@ async fn summarizer_for(ctx: &mut CoreCtx) -> Option<(ProviderClient, String)> {
 
 /// Run one compaction pass over the active path: select the split (keep the
 /// recent tail within `keep_recent_tokens`), serialize the head, summarize it
-/// (with the optional focus `instruction`), splice the summary into the chain
-/// at the cut point, reparent the first tail message under it, and point the
-/// active leaf back at the pre-compaction tip so the compacted history —
-/// summary plus kept tail — stays on the active path (and, for the
-/// auto-resume flow, the tip is the interrupted turn's partial reply:
-/// `resume_last_turn` continues it, keeping the partial on the active path).
+/// (with the optional focus `instruction`), and record the result as a
+/// **checkpoint**.
+///
+/// Nothing in the transcript is rewritten. The summary is appended as a row of
+/// its own and the session is pointed at it and at the first message it keeps
+/// verbatim; the rows before that stay where they are, so the history remains
+/// whole and navigable, and undoing this is a pointer write
+/// ([`restore_compaction`]). The active leaf is not moved either: a compaction
+/// is a view of the conversation, not a fork of it.
+///
 /// `events` brackets the summarizer call with
 /// `CompactionStarted`/`CompactionFinished` when given. `Ok(false)` when
 /// there is no summarizable span.
@@ -2695,7 +2783,7 @@ async fn compact_active_path(
     session_id: uuid::Uuid,
     client: &ProviderClient,
     model: &str,
-    keep_recent_tokens: u64,
+    limits: crate::compaction::CompactionSettings,
     instruction: Option<&str>,
     events: Option<&Sender<Event>>,
 ) -> Result<bool, String> {
@@ -2715,38 +2803,176 @@ async fn compact_active_path(
     // The whole path's tool activity sizes the tail: the kept tail is what the
     // next request replays, tool calls and results included.
     let path_records = span_tool_records(&stored, &chain_index, 0..chain.len());
-    let Some(plan) = crate::compaction::select_plan(&path, &path_records, keep_recent_tokens)
-    else {
+    // Where this pass resumes: the first row the session's current checkpoint did
+    // not replace. A checkpoint is off the message tree, so this cannot be
+    // inferred from the rows — inferring it was how a second compaction lost the
+    // first one's distilled memory and re-summarized the whole session.
+    let start = resume_start(&stored, &path);
+    let Some(plan) = crate::compaction::select_plan(
+        &path,
+        &path_records,
+        limits.limits.keep_recent_tokens,
+        start,
+    ) else {
         return Ok(false);
     };
+    // What this checkpoint stands in for, across every generation: the record
+    // appended to it is regenerated from this span, so a merge supersedes the
+    // previous record rather than carrying both.
+    let covered: Vec<crate::tool_record::ToolRecord> = path_records
+        .iter()
+        .filter(|record| (record.message_seq as usize) < plan.cut)
+        .cloned()
+        .collect();
     let head = &path[plan.start..plan.cut];
     let records: Vec<crate::tool_record::ToolRecord> = path_records
         .into_iter()
         .filter(|record| (plan.start..plan.cut).contains(&(record.message_seq as usize)))
         .collect();
     let head_text = crate::compaction::serialize_head(head, &records, plan.start);
+    // The spilled copy keeps every word. The checkpoint tells the next model to
+    // read an exact quote, error string or file body from that file, so a copy
+    // cut to the summarizer's per-message cap would make the pointer lie about
+    // the one thing it exists for.
+    let full_text = crate::compaction::serialize_head_full(head, &records, plan.start);
     if let Some(event_tx) = events {
+        if plan.over_ceiling() {
+            // The tail could not be shrunk under the policy's ceiling — the
+            // newest message alone is larger than it — so this checkpoint leaves
+            // the session over budget and the next turn compacts again. Say so
+            // rather than let a checkpoint that honored nothing look clean.
+            let _ = event_tx
+                .send(Event::CompactionNotice {
+                    text: format!(
+                        "compaction kept {kept} tokens, above its {ceiling}-token ceiling: the \
+                         newest message alone is that large, so the next turn may compact again",
+                        kept = plan.kept_tokens,
+                        ceiling = plan.ceiling,
+                    ),
+                })
+                .await;
+        }
         let _ = event_tx.send(Event::CompactionStarted).await;
     }
-    let summary = crate::compaction::summarize(client, model, &head_text, instruction).await?;
+    // The displaced text is kept outside the context window and the checkpoint
+    // points at it, so a quote, an error message or a file body from before this
+    // point can be read rather than guessed at. Best-effort: a region that could
+    // not be written leaves the footer without a path.
+    let transcript = limits
+        .transcripts
+        .as_ref()
+        .and_then(|root| crate::compaction::write_transcript_in(root, session_id, &full_text));
+    // The previous checkpoint's prose, read from the row the session points at
+    // rather than from the path: the row is what carries it now.
+    let previous = stored
+        .summary_id
+        .and_then(|id| stored.messages.iter().find(|message| message.id == id))
+        .map(|message| crate::compaction::body(&message.content));
+    let checkpoint = crate::compaction::CheckpointContext {
+        limits: limits.limits,
+        instruction,
+        previous,
+        transcript: transcript.as_deref(),
+        notices: events,
+    };
+    let summary = match crate::compaction::summarize(client, model, &head_text, &checkpoint).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            // A checkpoint that was never written names no region, so the copy
+            // written for it would be a file nothing points at.
+            if let Some(path) = &transcript {
+                crate::compaction::remove_transcript(path);
+            }
+            return Err(error);
+        }
+    };
     if let Some(event_tx) = events {
         let _ = event_tx.send(Event::CompactionFinished).await;
     }
-    let parent = path[plan.cut - 1].id;
+    let summary = format!(
+        "{summary}{}\n\n{}",
+        match crate::compaction::appendix(&covered) {
+            Some(appendix) => format!("\n\n{appendix}"),
+            None => String::new(),
+        },
+        crate::compaction::Info {
+            replaced_messages: plan.summarized,
+            replaced_tokens: shuvarie_llm::estimate_text_tokens(&head_text),
+            kept_messages: plan.kept,
+            kept_tokens: plan.kept_tokens,
+            transcript,
+        }
+        .render()
+    );
+    // The checkpoint is a row off the message tree, so nothing hangs from it and
+    // the leaf stays at the tip: the transcript is untouched, and the request
+    // view puts this in front of the kept tail
+    // (`Session::history_for_send_until`).
     let msg = store
-        .append_summary(session_id, Some(parent), &summary)
+        .append_checkpoint(session_id, &summary)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(first_tail) = path.get(plan.cut) {
-        let _ = store.set_message_parent(first_tail.id, Some(msg.id)).await;
+    // What this checkpoint replaces becomes the session's previous one, so undo
+    // can step back a generation instead of only clearing.
+    store
+        .set_checkpoint(
+            session_id,
+            Some(msg.id),
+            path.get(plan.cut).map(|message| message.id),
+            stored.summary_id,
+            stored.summary_cut_id,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// The index a compaction of `path` resumes from: the first row the session's
+/// current checkpoint did not replace.
+///
+/// A projected checkpoint is off the message tree, so its cut is the only record
+/// of where it stopped. A session compacted before the projection existed still
+/// carries its checkpoint on the path as a `summary` row, so that row is the
+/// resume point there. A cut that no longer resolves means the checkpoint is
+/// dropped from the view anyway ([`Session::from_stored`]), so resuming at 0
+/// matches what the session sends.
+fn resume_start(stored: &shuvarie_db::StoredSession, path: &[shuvarie_db::StoredMessage]) -> usize {
+    if stored.summary_id.is_some() {
+        return stored
+            .summary_cut_id
+            .and_then(|cut| path.iter().position(|message| message.id == cut))
+            .unwrap_or(0);
     }
-    // `append_summary` points the leaf at the summary (the fork flow wants
-    // that); compaction keeps summarizing forward, so the leaf must return
-    // to the pre-compaction tip — the kept tail's last message — or the
-    // tail would fall off the active path.
-    if let Some(tip) = path.last() {
-        let _ = store.set_active_leaf(session_id, Some(tip.id)).await;
-    }
+    path.iter()
+        .rposition(|message| message.summary)
+        .unwrap_or(0)
+}
+
+/// Undo the session's newest compaction: restore the checkpoint it replaced, or
+/// drop back to the whole transcript when it was the first one. The undone
+/// checkpoint row is deleted. `Ok(false)` when the session has no checkpoint.
+async fn restore_compaction(store: &mut Store, session_id: uuid::Uuid) -> Result<bool, String> {
+    let stored = store
+        .load_session(session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(current) = stored.summary_id else {
+        return Ok(false);
+    };
+    store
+        .set_checkpoint(
+            session_id,
+            stored.prev_summary_id,
+            stored.prev_cut_id,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .delete_message(current)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -3440,7 +3666,7 @@ impl CoreCtx {
         let store_shared = self.store.clone();
         let model_shared = model.clone();
         let worker_usage = worker_set.usage;
-        let keep_recent_tokens = self.config.context.keep_recent_tokens;
+        let limits = compaction_settings(&self.config, catalog_provider.as_ref(), &model);
         let embedding_shared = self.embedding_setup.clone();
         let turn_state_shared = Arc::new(Mutex::new(TurnState {
             attribution: attribution.clone(),
@@ -3484,7 +3710,7 @@ impl CoreCtx {
                     store_shared,
                     model_shared,
                     attribution,
-                    keep_recent_tokens,
+                    limits,
                     worker_usage,
                     embedding_shared,
                     tx,
@@ -3887,7 +4113,7 @@ async fn stream_stream_to_events(
     mut store: Store,
     model: String,
     attribution: shuvarie_db::Attribution,
-    keep_recent_tokens: u64,
+    limits: crate::compaction::CompactionSettings,
     worker_usage: Arc<std::sync::Mutex<shuvarie_llm::TokenUsage>>,
     embedding_setup: Option<EmbeddingSetup>,
     event_tx: Sender<Event>,
@@ -4541,7 +4767,7 @@ async fn stream_stream_to_events(
                         sid,
                         &client,
                         &model,
-                        keep_recent_tokens,
+                        limits,
                         None,
                         Some(&event_tx),
                     )
@@ -5371,6 +5597,12 @@ fn tool_result_tokens(chars: usize) -> u64 {
 /// Build a context budget for the active model from the catalog's known
 /// context length (or the config's fallback) and the `[context]` settings.
 /// Returns `None` when context management is disabled.
+///
+/// Both sizes follow the model's window: the reserve is the one the window
+/// affords (a configured `reserved` replaces it), and the tail is a share of
+/// the window up to a cap (a configured `keep-recent-tokens` is held to that
+/// cap). A fixed twenty thousand tokens is most of a sixty-five-thousand-token
+/// window and a rounding error on a six-hundred-thousand-token one.
 fn context_budget(
     config: &Config,
     provider: Option<&selune::Provider>,
@@ -5379,14 +5611,72 @@ fn context_budget(
     if config.context.disabled {
         return None;
     }
-    let context_length = provider
+    let window = request_window(config, provider, model);
+    let reserved = match config.context.reserved {
+        0 => shuvarie_llm::reserve(window, 0),
+        reserved => reserved,
+    };
+    Some(
+        shuvarie_llm::ContextBudget::new(window)
+            .reserved(reserved)
+            .tail(shuvarie_llm::tail_budget(
+                window,
+                config.context.keep_recent_tokens,
+            ))
+            .per_result(tool_result_tokens(config.context.tool_output_max_chars))
+            // Pruning is this crate's reclaiming layer, so a request trimmed below
+            // the window never silently becomes a fragment of the conversation the
+            // store holds: the run stops and the caller compacts instead.
+            .allow_drop(false)
+            .prune(config.context.prune_tool_results),
+    )
+}
+
+/// The request window `model` is budgeted against: the catalog's context length
+/// for it, or the configured fallback when the catalog does not know it.
+fn request_window(config: &Config, provider: Option<&selune::Provider>, model: &str) -> u64 {
+    provider
         .and_then(|p| crate::catalog::context_length(p, model))
         .map(|n| n.max(0) as u64)
-        .unwrap_or(config.context.fallback_context_length);
-    Some(
-        shuvarie_llm::ContextBudget::new(context_length)
-            .reserved(config.context.reserved)
-            .tail(config.context.keep_recent_tokens)
-            .per_result(tool_result_tokens(config.context.tool_output_max_chars)),
-    )
+        .unwrap_or(config.context.fallback_context_length)
+}
+
+/// The `[context]` limits one compaction runs under for `model`, and where it
+/// keeps what it replaces.
+///
+/// The spill directory comes from the config so a test that compacts does not
+/// write into a real user's data directory; unset means the platform data
+/// directory.
+fn compaction_settings(
+    config: &Config,
+    provider: Option<&selune::Provider>,
+    model: &str,
+) -> crate::compaction::CompactionSettings {
+    let window = request_window(config, provider, model);
+    let limits = crate::compaction::CompactionLimits {
+        keep_recent_tokens: shuvarie_llm::tail_budget(window, config.context.keep_recent_tokens),
+        window,
+    };
+    match &config.context.transcript_dir {
+        Some(dir) => crate::compaction::CompactionSettings::data_dir(limits)
+            .with_transcripts(Some(std::path::PathBuf::from(dir))),
+        None => crate::compaction::CompactionSettings::data_dir(limits),
+    }
+}
+
+/// [`compaction_settings`] for the active connection, resolved through the catalog.
+fn active_compaction_settings(ctx: &CoreCtx) -> crate::compaction::CompactionSettings {
+    let providers = crate::catalog::providers();
+    let provider = ctx
+        .connections
+        .active
+        .as_ref()
+        .and_then(|active| crate::catalog::find_provider(&providers, &active.provider));
+    let model = ctx
+        .connections
+        .active
+        .as_ref()
+        .and_then(|active| active.model.as_deref())
+        .unwrap_or_default();
+    compaction_settings(&ctx.config, provider, model)
 }

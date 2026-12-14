@@ -197,6 +197,8 @@ async fn import_of_a_file_without_a_leaf_falls_back_to_none() {
             model: None,
             scene: None,
             leaf_id: None,
+            summary_id: None,
+            summary_cut_id: None,
             created_at: None,
             updated_at: None,
         },
@@ -232,6 +234,44 @@ async fn import_of_a_file_without_a_leaf_falls_back_to_none() {
         loaded.leaf_id, None,
         "the stored leaf stays unset; the reload path falls back to the newest message"
     );
+}
+
+/// A compacted session exports its conversation, not the checkpoint row. The
+/// checkpoint is off the tree and names ids the import regenerates, so exporting
+/// it would carry the full text of a region the session no longer sends — as an
+/// invisible parentless summary once imported.
+#[tokio::test]
+async fn export_leaves_the_checkpoint_row_out() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let id = store
+        .create_session("compacted", None, None, None)
+        .await
+        .unwrap();
+    let user = store
+        .append_message(id, None, Role::User, "please look")
+        .await
+        .unwrap();
+    let checkpoint = store
+        .append_checkpoint(id, "a checkpoint standing in for history")
+        .await
+        .unwrap();
+    store
+        .set_checkpoint(id, Some(checkpoint.id), Some(user.id), None, None)
+        .await
+        .unwrap();
+
+    let stored = store.load_session(id).await.unwrap();
+    let file = SessionFile::from_stored(&stored);
+    assert_eq!(file.messages.len(), 1, "the conversation travels");
+    assert_eq!(file.messages[0].content, "please look");
+    assert!(
+        file.messages
+            .iter()
+            .all(|message| message.id != checkpoint.id),
+        "the checkpoint row does not"
+    );
+    assert_eq!(file.session.summary_id, None, "the pointers travel unset");
+    assert_eq!(file.session.summary_cut_id, None);
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ pub mod flow;
 pub mod message;
 pub mod model;
 pub mod provider;
+pub mod prune;
 pub mod retry;
 pub mod stream;
 pub mod tool;
@@ -23,6 +24,14 @@ pub use context_policy::{CompactionHook, OVERFLOW_REASON, estimate_text_tokens};
 /// rig's request budget, re-exported so callers of this crate need not name rig.
 pub use riglite::context::Budget as ContextBudget;
 
+/// The budget arithmetic compaction is sized by, re-exported for the same reason:
+/// the trigger, the reserve, the tail, the summarizer's output cap and the
+/// region it may read all follow the model's window rather than a constant.
+pub use riglite::memory::{
+    checkpoint_output_budget, output_reserve, region_limit, reserve, should_compact, tail_budget,
+    tail_ceiling,
+};
+
 pub use error::{LlmError, Result};
 pub use file_change::{
     DiffLine, DiffLineKind, FileChange, PatchFileChange, PatchFileKind, ShellStreams,
@@ -33,6 +42,7 @@ pub use flow::{
 pub use message::{ChatMsg, ChatToolCall, ChatToolResult, Role, to_rig_message};
 pub use model::Model;
 pub use provider::{ControlledStream, ProviderClient, ProviderKind};
+pub use prune::tool_outputs as prune_tool_outputs;
 pub use retry::{ConnectionFailure, classify_connection_error};
 /// rig's run spec: every request setting and run policy one turn applies,
 /// re-exported for the same reason.

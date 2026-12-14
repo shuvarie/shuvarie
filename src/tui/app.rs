@@ -1819,6 +1819,11 @@ impl App {
             CoreEvent::CompactionFinished => {
                 Some(AppMessage::Session(SessionMessage::CompactionFinished))
             }
+            CoreEvent::CompactionNotice { text } => {
+                Some(AppMessage::Session(SessionMessage::CompactionNotice {
+                    text,
+                }))
+            }
             CoreEvent::RetryScheduled {
                 reason,
                 message,
@@ -3559,6 +3564,15 @@ impl App {
                     let instruction = args.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
                     self.ctx
                         .send(shuvarie_core::Command::CompactSession { instruction });
+                }
+            }
+            CommandAction::Uncompact => {
+                if self.session.session_id.is_none() {
+                    self.session.update(SessionMessage::ShowError {
+                        error: "no active session".into(),
+                    });
+                } else {
+                    self.ctx.send(shuvarie_core::Command::RestoreCompaction);
                 }
             }
             CommandAction::Reload => {

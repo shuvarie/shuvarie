@@ -774,9 +774,10 @@ fn default_max_turns() -> usize {
 /// Context-window management: bounds the input tokens sent to the LLM. The
 /// budget drives two layers — a per-call mechanical trim (forecast-driven,
 /// cheap and recoverable) and the LLM prompt compaction, which triggers only
-/// on measured usage: the last completed request's real input cost crossing
-/// `context_length - reserved`. A genuine overflow that slips past the
-/// trigger is still caught reactively when the provider rejects the request.
+/// on measured usage: the last completed request's real input cost leaving less
+/// than the reserve free, where the reserve follows the model's window unless
+/// `reserved` names one. A genuine overflow that slips past the trigger is
+/// still caught reactively when the provider rejects the request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextConfig {
     /// Stored inverted in the file as `disabled #true`; defaults to enabled.
@@ -784,7 +785,7 @@ pub struct ContextConfig {
 
     /// Tokens reserved for the model's reply and a safety buffer. The input
     /// budget is `context_length - reserved`; prompt compaction triggers once
-    /// the measured input cost crosses it.
+    /// the measured input cost leaves less than it free.
     pub reserved: u64,
 
     /// Tokens kept verbatim as the "tail" when trimming older messages (both
@@ -795,6 +796,24 @@ pub struct ContextConfig {
     /// are truncated with a marker hinting the model to read ranges. `0`
     /// disables the cap.
     pub tool_output_max_chars: usize,
+
+    /// Where a compaction keeps the conversation a checkpoint replaces, before
+    /// pointing the checkpoint at it. Unset uses the platform data directory
+    /// (`$XDG_DATA_HOME/shuvarie`), under which the spill's own `compaction/`
+    /// subdirectory is created: setting this to `/mnt/big` puts regions in
+    /// `/mnt/big/compaction/<session>/`.
+    ///
+    /// It is a setting rather than a constant so the spill can live on another
+    /// volume, and so a test that compacts does not write into a real user's
+    /// data directory.
+    pub transcript_dir: Option<String>,
+
+    /// Whether the output of tool calls that are no longer part of the recent
+    /// working set is replaced, in the request only, by a one-line skeleton naming
+    /// what ran. The call itself stays, so the model knows what it already tried
+    /// and can run it again; stored history, the pane and a later compaction all
+    /// keep the full text.
+    pub prune_tool_results: bool,
 
     /// Maximum bytes of a tool result's text sent to the model. Applies on
     /// top of `tool_output_max_chars` (whichever caps first). `0` disables.
@@ -809,19 +828,14 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             disabled: false,
-            reserved: 20_000,
-            keep_recent_tokens: 20_000,
+            reserved: 0,
+            keep_recent_tokens: 0,
             tool_output_max_chars: 16_000,
+            prune_tool_results: true,
+            transcript_dir: None,
             tool_output_max_bytes: 50_000,
             fallback_context_length: 128_000,
         }
-    }
-}
-
-impl ContextConfig {
-    /// Usable input-token budget for the given model context length.
-    pub fn usable(&self, context_length: u64) -> u64 {
-        context_length.saturating_sub(self.reserved)
     }
 }
 
@@ -4061,6 +4075,33 @@ mod tests {
         let text = config_kdl::to_kdl(&parsed).unwrap();
         let reparsed = config_kdl::from_kdl(&text).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    /// The two keys compaction added round-trip: a `#false` prune and an explicit
+    /// spill directory survive being written and read again.
+    #[test]
+    fn the_compaction_keys_round_trip() {
+        let text = r#"
+            context {
+                prune-tool-results #false
+                transcript-dir "/mnt/big"
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        assert!(!parsed.context.prune_tool_results);
+        assert_eq!(parsed.context.transcript_dir.as_deref(), Some("/mnt/big"));
+
+        let written = config_kdl::to_kdl(&parsed).unwrap();
+        let reparsed = config_kdl::from_kdl(&written).unwrap();
+        assert!(!reparsed.context.prune_tool_results);
+        assert_eq!(reparsed.context.transcript_dir.as_deref(), Some("/mnt/big"));
+        assert_eq!(parsed, reparsed);
+
+        // The defaults write nothing: an unset spill is the data directory, and
+        // a default prune is on.
+        let defaults = config_kdl::to_kdl(&Config::default()).unwrap();
+        assert!(!defaults.contains("transcript-dir"), "{defaults}");
+        assert!(!defaults.contains("prune-tool-results"), "{defaults}");
     }
 
     #[test]

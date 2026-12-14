@@ -58,6 +58,16 @@ pub struct FileSession {
     /// Message id of the active branch's tip.
     #[serde(default)]
     pub leaf_id: Option<u64>,
+    /// The checkpoint standing in for the messages before
+    /// [`summary_cut_id`](Self::summary_cut_id). An import regenerates message
+    /// ids, so these are written as `None`: an imported session sends its whole
+    /// transcript and compacts again when it needs to, rather than pointing at
+    /// rows that no longer exist.
+    #[serde(default)]
+    pub summary_id: Option<u64>,
+    /// The first message the checkpoint keeps verbatim.
+    #[serde(default)]
+    pub summary_cut_id: Option<u64>,
     /// Session row timestamps, epoch milliseconds; `None` = import with the
     /// current time.
     #[serde(default)]
@@ -156,10 +166,23 @@ impl SessionFile {
                 model: stored.model.clone(),
                 scene: stored.scene.clone(),
                 leaf_id: stored.leaf_id,
+                // The ids are regenerated on import, so the pointers travel as
+                // `None` and the import sends its whole transcript.
+                summary_id: None,
+                summary_cut_id: None,
                 created_at: Some(stored.created_at.as_millisecond()),
                 updated_at: Some(stored.updated_at.as_millisecond()),
             },
-            messages: stored.messages.iter().map(FileMessage::from).collect(),
+            // A checkpoint row is off the tree and is not part of the
+            // conversation an import rebuilds; exporting it would carry the full
+            // text of a region the session no longer sends, as an invisible
+            // parentless summary once imported.
+            messages: stored
+                .messages
+                .iter()
+                .filter(|message| Some(message.id) != stored.summary_id)
+                .map(FileMessage::from)
+                .collect(),
             tool_calls: stored.tool_calls.iter().map(FileToolCall::from).collect(),
             scroll: stored.scroll,
         }

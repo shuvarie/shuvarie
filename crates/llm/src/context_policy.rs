@@ -7,12 +7,19 @@
 //!
 //! - **Compaction trigger.** Shuvarie summarizes a conversation when it gets
 //!   long, and only it owns those summaries. The trigger is the measured
-//!   request-side cost of the last completed call crossing the usable budget,
-//!   which is exact where a forecast is a guess; the run stops so the caller
-//!   can compact and continue. Estimates never stop the run here.
+//!   request-side cost of the last completed call leaving less than the
+//!   model's reserve free, which is exact where a forecast is a guess; the run
+//!   stops so the caller can compact and continue. Estimates never stop the run
+//!   here.
 //! - **Output cap.** One tool result larger than the cap is truncated as it
 //!   lands, so it never enters the history at full size. rig's trim stubs old
 //!   results past the tail, which leaves a fresh oversized one untouched.
+//!
+//! The reserve a stop is measured against follows the model's window
+//! ([`reserve`](crate::reserve)) rather than a constant: a provider rejects a
+//! request whose prompt plus `max_tokens` exceeds the window, so a pending
+//! completion that does not fit has to be paid for before the cliff edge rather
+//! than at it. A configured reserve replaces the derived one.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,12 +44,19 @@ pub fn estimate_text_tokens(text: &str) -> u64 {
     text.chars().count() as u64 / CHARS_PER_TOKEN as u64
 }
 
-/// Stops the run when the conversation has outgrown the budget, and caps one
-/// tool result on its way into the history.
+/// Stops the run when the conversation has outgrown its window's reserve, and
+/// caps one tool result on its way into the history.
 #[derive(Debug)]
 pub struct CompactionHook {
-    /// What a request may read before the conversation needs compacting.
-    usable: u64,
+    /// The model's request window in tokens. `0` disables the trigger: an
+    /// unknown window must not summarize a model out from under the user on
+    /// its first turn.
+    window: u64,
+    /// An explicit reserve that replaces the window-derived one. `0` derives it.
+    reserved: u64,
+    /// The completion the next request will ask for, once a caller knows it.
+    /// `0` derives the reserve from the window alone.
+    max_output_tokens: u64,
     /// The most characters of one tool result the model sees. `0` disables it.
     cap: usize,
     /// Request tokens the last completed call reported.
@@ -50,14 +64,26 @@ pub struct CompactionHook {
 }
 
 impl CompactionHook {
-    /// A hook for a window that reads up to `usable` tokens per request, with
-    /// tool results capped at `cap` characters.
-    pub fn new(usable: u64, cap: usize) -> Self {
+    /// A hook for a model whose request window is `window` tokens, keeping
+    /// `reserved` free (0 derives it from the window), with tool results capped
+    /// at `cap` characters.
+    pub fn new(window: u64, reserved: u64, cap: usize) -> Self {
         Self {
-            usable,
+            window,
+            reserved,
+            max_output_tokens: 0,
             cap,
             last_request: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// This hook measuring the stop against a pending completion of `tokens`,
+    /// so a generous `max_tokens` moves the cliff edge closer instead of
+    /// walking over it. Ignored when an explicit reserve was given.
+    #[must_use = "the setting applies to the returned value"]
+    pub fn with_max_output_tokens(mut self, tokens: u64) -> Self {
+        self.max_output_tokens = tokens;
+        self
     }
 
     /// Seed the measured trigger from the previous turn's last main request,
@@ -81,6 +107,30 @@ impl CompactionHook {
     /// Request tokens the last completed call reported.
     pub fn last_request_tokens(&self) -> u64 {
         self.last_request.load(Ordering::Relaxed)
+    }
+
+    /// The tokens the trigger keeps free: the configured reserve (else the one
+    /// the window affords), extended to cover the completion the next request
+    /// will ask for.
+    ///
+    /// A configured reserve is a floor, not a cap: an explicit number says how
+    /// much room the user wants left, and a pending `max_tokens` larger than that
+    /// still has to fit or the provider refuses the request.
+    pub fn reserve_tokens(&self) -> u64 {
+        let base = match self.reserved {
+            0 => crate::reserve(self.window, 0),
+            reserved => reserved,
+        };
+        base.max(crate::output_reserve(self.window, self.max_output_tokens))
+    }
+
+    /// Whether the measured request leaves less than the reserve free, so the
+    /// next round trip is at risk. An unknown window never stops.
+    pub fn should_compact(&self) -> bool {
+        if self.window == 0 {
+            return false;
+        }
+        self.window.saturating_sub(self.last_request_tokens()) <= self.reserve_tokens()
     }
 }
 
@@ -113,7 +163,7 @@ impl AgentHook for CompactionHook {
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
-        if self.last_request_tokens() > self.usable {
+        if self.should_compact() {
             return CompletionCallAction::stop_with(ErrorKind::ContextOverflow, OVERFLOW_REASON);
         }
         CompletionCallAction::Continue

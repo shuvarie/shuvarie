@@ -221,6 +221,12 @@ pub enum SessionMessage {
     /// The compaction summarizer call finished; the core replays the
     /// interrupted turn.
     CompactionFinished,
+    /// A compaction did something worth a line of status without it being a
+    /// failure — today, a retained tail larger than its ceiling, which leaves
+    /// the session over budget and will compact again next turn.
+    CompactionNotice {
+        text: String,
+    },
     Reset,
     Loaded {
         id: uuid::Uuid,
@@ -1401,6 +1407,14 @@ impl SessionScreen {
                 self.busy_kind = BusyKind::Generating;
                 self.status = Some(COMPACT_RESUME_STATUS.to_string());
                 self.retry = None;
+                None
+            }
+            // A notice lands between `CompactionStarted` and
+            // `CompactionFinished`, so it replaces the busy line with what went
+            // wrong rather than clearing it: the summarizer call is still the
+            // next thing to happen.
+            SessionMessage::CompactionNotice { text } => {
+                self.status = Some(text);
                 None
             }
             SessionMessage::SessionCompacted { session } => {

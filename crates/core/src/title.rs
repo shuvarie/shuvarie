@@ -86,6 +86,7 @@ pub async fn generate(
         usage: Arc::new(Mutex::new(TokenUsage::default())),
         max_turns: 1,
         context_budget: None,
+        max_tokens: None,
     };
     let reply = client.run_worker(&req).await.ok()?;
     // Drain activity to avoid backpressure. The receiver is closed first so

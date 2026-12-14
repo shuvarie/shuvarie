@@ -237,6 +237,12 @@ pub enum Event {
     /// forked session (fork with summary), or reports
     /// [`Event::SessionCompacted`] (manual `/compact`) afterwards.
     CompactionFinished,
+    /// A compaction did something the user should know about without it being a
+    /// failure: a retained tail larger than its ceiling, so the session is still
+    /// over budget and the next turn will compact again.
+    CompactionNotice {
+        text: String,
+    },
     /// A manual compaction (`/compact`) finished and the session was
     /// reloaded: the summary message sits in the active path with the kept
     /// tail hanging under it, and the leaf points at the tail's tip so the

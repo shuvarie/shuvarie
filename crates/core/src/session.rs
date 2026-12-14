@@ -122,6 +122,15 @@ pub struct Session {
     /// Dense indices (within `messages`) of the summary nodes on the active
     /// path. `history_for_send` drops everything before the newest one.
     pub summaries: BTreeSet<u64>,
+    /// The checkpoint standing in for the rows before its cut, when the session
+    /// has been compacted.
+    ///
+    /// It is not part of `messages`: a compaction no longer rewrites the
+    /// transcript, so this row is off the message tree and only the request view
+    /// puts it in front of the kept tail ([`Self::history_for_send_until`]).
+    /// Undoing a compaction is therefore a pointer write, and the whole history
+    /// stays navigable while it is compacted.
+    pub checkpoint: Option<Checkpoint>,
     /// The full stored tree (all branches, not just the active path); drives
     /// the `/tree` popup. Only populated on load.
     pub nodes: Vec<TreeNode>,
@@ -176,6 +185,21 @@ pub enum TurnResume {
     /// when it left no tool activity behind either, since a blank assistant
     /// message with nothing to replay carries nothing.
     Continue { prior: Vec<ChatMsg> },
+}
+
+/// The checkpoint a compacted session sends in place of its older messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// The checkpoint row's id.
+    pub id: u64,
+    pub content: String,
+    /// The dense index of the first row kept verbatim. Everything before it is
+    /// represented by this checkpoint and is not sent.
+    pub cut: usize,
+    /// The row's session-wide sequence. Every message a request was measured
+    /// against was written before it, which is what tells a pre-compaction usage
+    /// report from a post-compaction one.
+    pub seq: u64,
 }
 
 /// The reply row an interrupted turn attempt left on the active path, ready to
@@ -370,6 +394,31 @@ impl Session {
             .map(|(i, id)| (*id, i))
             .collect();
 
+        // The checkpoint is resolved before usage is read: a request made before
+        // the cut describes the conversation the checkpoint replaced, so it must
+        // not seed the measured trigger against a history that just shrank.
+        let checkpoint = stored.summary_id.and_then(|id| {
+            let row = stored.messages.iter().find(|m| m.id == id)?;
+            let content = row.content.clone();
+            let seq = row.seq;
+            let cut = match stored.summary_cut_id {
+                // A cut that is no longer on the path means the boundary is
+                // dangling. Sending a checkpoint whose tail is gone would lose
+                // the conversation between them, so the session sends all of it
+                // instead — the same rule a missing checkpoint follows.
+                Some(cut_id) => dense_of.get(&cut_id).copied()?,
+                // A session compacted before cuts existed keeps everything after
+                // its checkpoint.
+                None => 0,
+            };
+            Some(Checkpoint {
+                id,
+                content,
+                cut,
+                seq,
+            })
+        });
+
         let mut s = Self {
             id: Some(stored.id),
             title: Some(stored.title),
@@ -379,18 +428,23 @@ impl Session {
             scroll: stored.scroll,
             ..Self::default()
         };
-        // Usage anchoring: requests made after the newest compaction summary
-        // describe the current conversation's size. Everything before it was
-        // replaced by that summary, so its stored usage would over-state the
-        // context — and re-arm the measured compaction trigger against a
-        // history that just shrank. With no summary on the path, every
-        // request qualifies.
-        let newest_summary: Option<u64> = path_ids
+        // Usage anchoring: a request describes the conversation **it** was sent
+        // with. Rows written after the newest checkpoint were measured against a
+        // history the checkpoint has since replaced, so seeding the trigger from
+        // one re-arms it with the pre-compaction size and compacts again at once.
+        // The test is therefore on the rows' `seq`, which is session-wide and
+        // monotonic: only requests written after the checkpoint itself qualify.
+        let mut newest_checkpoint_seq: Option<u64> = path_ids
             .iter()
-            .enumerate()
-            .filter(|(_, id)| stored.messages[by_id[id]].summary)
-            .map(|(idx, _)| idx as u64)
-            .next_back();
+            .map(|id| &stored.messages[by_id[id]])
+            .filter(|message| message.summary)
+            .map(|message| message.seq)
+            .max();
+        if let Some(checkpoint) = &checkpoint {
+            let seq = checkpoint.seq;
+            newest_checkpoint_seq =
+                Some(newest_checkpoint_seq.map_or(seq, |newest| newest.max(seq)));
+        }
         for (idx, id) in path_ids.iter().enumerate() {
             let m = &stored.messages[by_id[id]];
             s.input_tokens = s.input_tokens.saturating_add(m.input_tokens);
@@ -421,7 +475,7 @@ impl Session {
             }
             if m.summary {
                 s.summaries.insert(idx);
-            } else if newest_summary.is_none_or(|pos| idx > pos)
+            } else if newest_checkpoint_seq.is_none_or(|seq| m.seq > seq)
                 && let Some(usage) = request_usage_of(m)
             {
                 s.last_usage = Some(usage);
@@ -448,6 +502,13 @@ impl Session {
                 Some(record)
             })
             .collect();
+        s.checkpoint = checkpoint;
+        // A checkpoint is off the message tree, so it would otherwise appear in
+        // the `/tree` popup as a root with nothing under it. Only that row is
+        // dropped: a summary a fork spliced into the tree is a branch head the
+        // popup is meant to show.
+        let checkpoint_id = s.checkpoint.as_ref().map(|checkpoint| checkpoint.id);
+        nodes.retain(|node| node.on_path || Some(node.id) != checkpoint_id);
         s.nodes = nodes;
         s
     }
@@ -468,6 +529,7 @@ impl Session {
         self.reasoning_tokens = 0;
         self.cached_tokens = 0;
         self.summaries.clear();
+        self.checkpoint = None;
         self.nodes.clear();
         self.leaf_id = None;
         self.scene = None;
@@ -687,9 +749,20 @@ impl Session {
     /// the span. A turn resume passes the index of the turn's pending prompt
     /// so the partial assistant tip after it stays out of the retried
     /// request.
+    ///
+    /// A compacted session sends its checkpoint first and then every row from
+    /// its cut: the rows before the cut stay in storage, navigable and
+    /// undoable, but are not part of the request.
     pub fn history_for_send_until(&self, end: usize) -> Vec<ChatMsg> {
         if end == 0 {
             return Vec::new();
+        }
+        if let Some(checkpoint) = &self.checkpoint {
+            let from = checkpoint.cut.min(end);
+            let mut out = Vec::with_capacity(end - from + 1);
+            out.push(ChatMsg::assistant(checkpoint.content.clone()));
+            out.extend(self.replay_tool_activity(from, end));
+            return out;
         }
         let begin = self
             .summaries
@@ -863,6 +936,10 @@ mod tests {
             provider: None,
             model: None,
             leaf_id: None,
+            summary_id: None,
+            summary_cut_id: None,
+            prev_summary_id: None,
+            prev_cut_id: None,
             messages,
             tool_calls: Vec::new(),
             scroll: shuvarie_db::StoredScroll::default(),
@@ -1014,6 +1091,22 @@ mod tests {
         }
     }
 
+    /// Record `checkpoint` as a compaction over `stored`, keeping everything
+    /// from message index `cut` on. The row hangs from nothing: a checkpoint is
+    /// not a link in the conversation chain.
+    fn checkpoint_off_tree(
+        stored: &mut shuvarie_db::StoredSession,
+        mut checkpoint: shuvarie_db::StoredMessage,
+        cut: usize,
+    ) {
+        // A checkpoint row is flagged as a summary, as `append_checkpoint` writes
+        // it; only the pointers make it the view's first message.
+        checkpoint.summary = true;
+        stored.summary_cut_id = Some(stored.messages[cut].id);
+        stored.summary_id = Some(checkpoint.id);
+        stored.messages.push(checkpoint);
+    }
+
     #[test]
     fn from_stored_walks_the_active_path_from_the_leaf() {
         let mut stored = stored_session(vec![
@@ -1151,6 +1244,188 @@ mod tests {
             new_content: None,
             duration_ms: 0,
         }
+    }
+
+    /// A compacted session sends its checkpoint and then the rows from its cut,
+    /// and nothing before it — while the transcript those rows came from stays
+    /// whole.
+    #[test]
+    fn history_for_send_projects_the_checkpoint_and_the_kept_tail() {
+        let mut stored = stored_session(vec![
+            stored_message(0, MsgRole::User, "u1"),
+            stored_message(1, MsgRole::Assistant, "a1"),
+            stored_message(2, MsgRole::User, "u2"),
+            stored_message(3, MsgRole::Assistant, "a2"),
+            stored_message(4, MsgRole::User, "u3"),
+            stored_message(5, MsgRole::Assistant, "a3"),
+        ]);
+        chain(&mut stored.messages);
+        stored.leaf_id = Some(stored.messages[5].id);
+        let checkpoint = stored_message(6, MsgRole::Assistant, "the checkpoint");
+        checkpoint_off_tree(&mut stored, checkpoint, 1);
+        let session = Session::from_stored(stored);
+        // The whole path is still there: nothing was rewritten or reparented.
+        assert_eq!(session.messages.len(), 6, "the transcript stays whole");
+        let history: Vec<String> = session
+            .history_for_send_until(6)
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(
+            history,
+            vec!["the checkpoint", "a1", "u2", "a2", "u3", "a3"],
+            "the checkpoint leads and the rows before the cut are not sent"
+        );
+    }
+
+    /// A checkpoint whose cut is gone describes rows that are not on the path
+    /// any more. Sending it would drop everything between the two, so the session
+    /// sends its whole transcript instead — the same rule a missing checkpoint
+    /// follows.
+    #[test]
+    fn a_dangling_cut_sends_the_whole_transcript() {
+        let mut stored = stored_session(vec![
+            stored_message(0, MsgRole::User, "u1"),
+            stored_message(1, MsgRole::Assistant, "a1"),
+        ]);
+        chain(&mut stored.messages);
+        stored.leaf_id = Some(stored.messages[1].id);
+        let checkpoint = stored_message(2, MsgRole::Assistant, "the checkpoint");
+        checkpoint_off_tree(&mut stored, checkpoint, 0);
+        stored.summary_cut_id = Some(9_999);
+
+        let session = Session::from_stored(stored);
+        assert!(session.checkpoint.is_none(), "a dangling cut is dropped");
+        let history: Vec<String> = session
+            .history_for_send_until(2)
+            .iter()
+            .map(|m| m.content.clone())
+            .collect();
+        assert_eq!(
+            history,
+            vec!["u1", "a1"],
+            "the whole session, not a fragment"
+        );
+    }
+
+    /// A checkpoint is not on the message tree, so it must not appear in the
+    /// `/tree` popup as a root with nothing under it.
+    #[test]
+    fn a_checkpoint_stays_out_of_the_tree() {
+        let mut stored = stored_session(vec![
+            stored_message(0, MsgRole::User, "u1"),
+            stored_message(1, MsgRole::Assistant, "a1"),
+        ]);
+        chain(&mut stored.messages);
+        stored.leaf_id = Some(stored.messages[1].id);
+        let checkpoint = stored_message(2, MsgRole::Assistant, "the checkpoint");
+        checkpoint_off_tree(&mut stored, checkpoint, 0);
+
+        let session = Session::from_stored(stored);
+        assert_eq!(session.nodes.len(), 2, "the tree shows the conversation");
+        assert!(session.nodes.iter().all(|node| !node.summary));
+    }
+
+    /// A request describes the conversation **it** was sent with. Rows the
+    /// checkpoint keeps verbatim were written before it, so their usage was
+    /// measured against the full history — seeding the trigger from one re-arms
+    /// it with the pre-compaction size and compacts again at once.
+    #[test]
+    fn a_pre_compaction_request_does_not_seed_the_trigger() {
+        let mut stored = stored_session(vec![
+            stored_message(0, MsgRole::User, "u1"),
+            stored_message(1, MsgRole::Assistant, "a1"),
+            stored_message(2, MsgRole::User, "u2"),
+            stored_message(3, MsgRole::Assistant, "a2"),
+            stored_message(4, MsgRole::User, "u3"),
+            stored_message(5, MsgRole::Assistant, "a3"),
+        ]);
+        chain(&mut stored.messages);
+        stored.leaf_id = Some(stored.messages[5].id);
+        // The newest reply tripped the trigger, measured against the whole
+        // history the checkpoint is about to replace.
+        stored.messages[5].request = TokenUsage::new().total_tokens(Some(90_000));
+        let checkpoint = stored_message(6, MsgRole::Assistant, "the checkpoint");
+        checkpoint_off_tree(&mut stored, checkpoint, 2);
+
+        let session = Session::from_stored(stored);
+        assert!(
+            session.last_usage.is_none(),
+            "a usage report from before the cut must not seed the trigger"
+        );
+    }
+
+    /// A request sent after the checkpoint is measured against what the session
+    /// now sends, so it is the anchor the next turn should start from.
+    #[test]
+    fn a_post_compaction_request_seeds_the_trigger() {
+        let mut stored = stored_session(vec![
+            stored_message(0, MsgRole::User, "u1"),
+            stored_message(1, MsgRole::Assistant, "a1"),
+            stored_message(2, MsgRole::User, "u2"),
+            stored_message(3, MsgRole::Assistant, "a2"),
+        ]);
+        chain(&mut stored.messages);
+        stored.leaf_id = Some(stored.messages[3].id);
+        stored.messages[3].request = TokenUsage::new().total_tokens(Some(90_000));
+        let checkpoint = stored_message(4, MsgRole::Assistant, "the checkpoint");
+        checkpoint_off_tree(&mut stored, checkpoint, 2);
+        // A reply written after the checkpoint, measured against the compacted
+        // view.
+        let mut after = stored_message(5, MsgRole::Assistant, "a3");
+        after.id = 99;
+        after.parent_id = Some(stored.messages[3].id);
+        after.request = TokenUsage::new().total_tokens(Some(12_000));
+        stored.messages.push(after);
+        stored.leaf_id = Some(99);
+
+        let session = Session::from_stored(stored);
+        assert_eq!(
+            session.last_usage.and_then(|usage| usage.total_tokens),
+            Some(12_000),
+            "the newest request after the checkpoint is the anchor"
+        );
+    }
+
+    /// A checkpoint is off the message tree, so it is hidden from the popup — but
+    /// a summary a fork spliced into the tree is a branch head the popup shows.
+    #[test]
+    fn the_tree_hides_the_checkpoint_and_keeps_a_forked_summary() {
+        let mut stored = stored_session(vec![
+            stored_message(0, MsgRole::User, "u1"),
+            stored_message(1, MsgRole::Assistant, "a1"),
+        ]);
+        chain(&mut stored.messages);
+        stored.leaf_id = Some(stored.messages[1].id);
+        // A summary a fork with `summarize` spliced in: it hangs from a parent,
+        // which is what tells it apart from a checkpoint, and it is a branch the
+        // popup is meant to show.
+        let mut forked = stored_message(2, MsgRole::Assistant, "a fork's summary");
+        forked.summary = true;
+        forked.parent_id = Some(stored.messages[0].id);
+        let forked_id = forked.id;
+        stored.messages.push(forked);
+        let checkpoint = stored_message(3, MsgRole::Assistant, "the checkpoint");
+        let checkpoint_id = checkpoint.id;
+        checkpoint_off_tree(&mut stored, checkpoint, 0);
+
+        let session = Session::from_stored(stored);
+        let shown: Vec<u64> = session
+            .nodes
+            .iter()
+            .filter(|node| node.summary)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            shown,
+            vec![forked_id],
+            "the fork's summary stays in the tree"
+        );
+        assert!(
+            !shown.contains(&checkpoint_id),
+            "the checkpoint is represented by `Session::checkpoint`, not a tree root"
+        );
+        assert!(session.checkpoint.is_some());
     }
 
     #[test]

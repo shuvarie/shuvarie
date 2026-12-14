@@ -192,6 +192,8 @@ fn toggle_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
     match node.name().value() {
         "disabled" => Ok(arg),
         "enabled" => Ok(arg.map(|value| !value)),
+        // A switch whose default is on: a bare node turns it off's sibling.
+        "prune-tool-results" => Ok(arg),
         _ => unreachable!("toggle_flag called on `{}`", node.name().value()),
     }
 }
@@ -913,6 +915,8 @@ fn parse_context(node: &KdlNode, input: &str) -> Result<ContextConfig> {
     let mut reserved = None;
     let mut keep_recent_tokens = None;
     let mut tool_output_max_chars = None;
+    let mut transcript_dir = None;
+    let mut prune_tool_results = None;
     let mut tool_output_max_bytes = None;
     let mut fallback_context_length = None;
     for child in child_nodes(node) {
@@ -929,6 +933,18 @@ fn parse_context(node: &KdlNode, input: &str) -> Result<ContextConfig> {
                     scalar_u64(input, child),
                 )?;
             }
+            "prune-tool-results" => set_once(
+                input,
+                child,
+                &mut prune_tool_results,
+                toggle_flag(input, child),
+            )?,
+            "transcript-dir" => set_once(
+                input,
+                child,
+                &mut transcript_dir,
+                scalar_string(input, child),
+            )?,
             "tool-output-max-chars" => set_once(
                 input,
                 child,
@@ -962,6 +978,12 @@ fn parse_context(node: &KdlNode, input: &str) -> Result<ContextConfig> {
     }
     if let Some(value) = tool_output_max_chars {
         config.tool_output_max_chars = value;
+    }
+    if let Some(value) = transcript_dir {
+        config.transcript_dir = Some(value);
+    }
+    if let Some(value) = prune_tool_results {
+        config.prune_tool_results = value;
     }
     if let Some(value) = tool_output_max_bytes {
         config.tool_output_max_bytes = value;
@@ -3970,6 +3992,14 @@ fn context_node(cfg: &ContextConfig) -> Option<KdlNode> {
             "tool-output-max-chars",
             cfg.tool_output_max_chars as i128,
         ));
+    }
+    if cfg.transcript_dir != defaults.transcript_dir
+        && let Some(dir) = &cfg.transcript_dir
+    {
+        children.push(value_node("transcript-dir", dir.as_str()));
+    }
+    if cfg.prune_tool_results != defaults.prune_tool_results {
+        children.push(value_node("prune-tool-results", cfg.prune_tool_results));
     }
     if cfg.tool_output_max_bytes != defaults.tool_output_max_bytes {
         children.push(int_node(
