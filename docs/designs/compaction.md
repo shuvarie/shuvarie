@@ -313,13 +313,35 @@ untouched; a short session is left alone; an old `read_file` is cleared beside a
 protection window, protected tools, the start threshold, batching, the skeleton
 form, and `Budget::allow_drop(false)` leaving the history standing.
 
-### P6 — Deterministic appendix (optional)
+### P6 — Deterministic appendix — **done**
 
-Render the parts of a checkpoint that need no model from `tool_records` and the
-todo state: files modified with change kind, commands run with exit status, open
-todos. Attach verbatim to every checkpoint, so it survives generations of
-summaries. This is Crush's ledger idea without the per-turn model call and
-without its opt-in flag. Only if P3's footer proves too thin in practice.
+The part of a checkpoint no model writes: `compaction::appendix(records)` renders
+what the span actually did, from records the session already stores, and costs no
+call.
+
+- **Files changed** — one line per path with the last thing that happened to it
+  (`edited`, `written`, `deleted`, `added`/`updated` from a patch, `moved to`), in
+  first-touched order. A path edited and then deleted appears once, as deleted.
+- **Commands run** — distinct `run_shell` commands with how their last run ended,
+  failures first: a command that did not work is what tells a successor not to
+  repeat the attempt, and it is the fact prose most often drops. Capped at ten.
+- **Open todos** — replayed from the span's own `todo` calls via
+  `replay_board`, chapter by chapter, finished items omitted.
+
+The block is attached to every checkpoint verbatim, after the prose and before
+the footer. It is regenerated from the records the checkpoint *stands in for*
+(`message_seq < cut`), so a merge supersedes the previous record rather than
+carrying two, and `body()` strips both generated blocks before a summary is
+folded in.
+
+This is Crush's ledger claim without its cost: they run a small model per turn to
+distill observations, and their memory flag defaults to off. Files, commands and
+tasks are already facts we hold, so recording them needs no model and cannot
+drift.
+
+Tests: the appendix names files, commands and open todos with failures first; a
+path keeps only its newest change; nothing to record renders nothing; and a merge
+strips the appendix as well as the footer.
 
 ## Config surface
 
@@ -342,7 +364,27 @@ without its opt-in flag. Only if P3's footer proves too thin in practice.
 - **Their `chars/4` estimator** — inherited only because we have nothing better
   today. If a provider exposes a token-count endpoint, prefer it.
 
-## Open questions
+## Where this leaves us
+
+All six phases have landed. Compaction now: sizes itself from the model's window
+(P0), triggers on a measured reserve and budgets its own summarizer request (P1),
+cuts on turn boundaries under a ceiling (P2), writes a checkpoint with a generated
+footer and a spilled transcript (P3), **projects** over a transcript it never
+rewrites, so undo is a pointer write (P4), prunes stale tool output from the
+request before compacting (P5), and attaches a deterministic record of what the
+span did (P6).
+
+What is still open:
+
+- The checkpoint is sent to the model as an **assistant** message; Crush sends its
+the summary as a **user** turn. Changing that has its own provider-compatibility
+evidence to gather (question 3 above).
+- Fork-with-summary still splices the tree, deliberately: a fork genuinely is a
+new branch and its prefix summary hangs from the fork point. The two mechanisms
+cannot be confused because a checkpoint is never on a chain.
+- Tests write real region files into the data directory, because
+  `write_transcript` resolves `data_dir()` itself. Threading an optional root
+  through `CompactionLimits` would confine them.
 
 1. **P4 now or after a release?** It is the phase that pays for itself across
    undo, preview, and dangling-safety, but it is also the only one that can

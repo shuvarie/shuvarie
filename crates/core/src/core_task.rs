@@ -2807,6 +2807,14 @@ async fn compact_active_path(
     else {
         return Ok(false);
     };
+    // What this checkpoint stands in for, across every generation: the record
+    // appended to it is regenerated from this span, so a merge supersedes the
+    // previous record rather than carrying both.
+    let covered: Vec<crate::tool_record::ToolRecord> = path_records
+        .iter()
+        .filter(|record| (record.message_seq as usize) < plan.cut)
+        .cloned()
+        .collect();
     let head = &path[plan.start..plan.cut];
     let records: Vec<crate::tool_record::ToolRecord> = path_records
         .into_iter()
@@ -2851,7 +2859,11 @@ async fn compact_active_path(
         let _ = event_tx.send(Event::CompactionFinished).await;
     }
     let summary = format!(
-        "{summary}\n\n{}",
+        "{summary}{}\n\n{}",
+        match crate::compaction::appendix(&covered) {
+            Some(appendix) => format!("\n\n{appendix}"),
+            None => String::new(),
+        },
         crate::compaction::Info {
             replaced_messages: plan.summarized,
             replaced_tokens: shuvarie_llm::estimate_text_tokens(&head_text),

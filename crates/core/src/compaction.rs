@@ -24,6 +24,7 @@
 use shuvarie_db::{MsgRole, StoredMessage};
 use shuvarie_llm::FileChange;
 use shuvarie_llm::ProviderClient;
+use shuvarie_llm::file_change::PatchFileKind;
 
 use std::path::Path;
 
@@ -132,6 +133,16 @@ const INFO_OPEN: &str = "<compaction_info";
 /// What it closes with.
 const INFO_CLOSE: &str = "</compaction_info>";
 
+/// What the generated record of the span opens with.
+pub const RECORDS_OPEN: &str = "<session_records>";
+/// What it closes with.
+pub const RECORDS_CLOSE: &str = "</session_records>";
+
+/// How many distinct commands the appendix names. A session runs the same build
+/// dozens of times; the durable lesson is which commands exist and how the last
+/// one ended, not every attempt.
+const MAX_COMMANDS: usize = 10;
+
 impl Info {
     /// The footer, without any surrounding model output.
     ///
@@ -178,24 +189,176 @@ impl Info {
 /// footer in would have it re-summarize counts and a path that describe the
 /// previous generation rather than the current one.
 pub fn body(summary: &str) -> &str {
-    let Some(start) = summary.find(INFO_OPEN) else {
-        return summary;
-    };
-    if summary
+    let end = generated(summary, INFO_OPEN, INFO_CLOSE)
+        .into_iter()
+        .chain(generated(summary, RECORDS_OPEN, RECORDS_CLOSE))
+        .min()
+        .unwrap_or(summary.len());
+    summary.get(..end).unwrap_or_default().trim_end()
+}
+
+/// Where the block `open`…`close` begins, when `summary` holds it whole.
+///
+/// An unterminated block is left alone: a model that echoed an opening tag would
+/// otherwise have everything after it thrown away.
+fn generated(summary: &str, open: &str, close: &str) -> Option<usize> {
+    let start = summary.find(open)?;
+    summary
         .get(start..)
-        .and_then(|rest| rest.find(INFO_CLOSE))
-        .is_none()
-    {
-        return summary;
-    }
-    // The footer is written last, so the body is everything before it.
-    summary.get(..start).unwrap_or_default().trim_end()
+        .and_then(|rest| rest.find(close))
+        .map(|_| start)
 }
 
 /// `text` with its footer stripped as an owned string, for a caller that needs
 /// to keep it past the summary it came from.
 pub fn body_owned(text: &str) -> String {
     body(text).to_string()
+}
+
+/// The part of a checkpoint no model writes: what the span actually did.
+///
+/// A summary is prose about the work, and prose loses the things a successor
+/// trips over — which files were touched, how the commands it ran ended, which
+/// tasks are still open. Those are already in the session's tool records; this
+/// renders them rather than asking a model to reconstruct them, and it costs no
+/// call. The block is attached to every checkpoint verbatim and is regenerated
+/// from the records the checkpoint stands in for, so it stays a record of what
+/// happened rather than a summary of a summary.
+///
+/// `None` when the span changed no file, ran no command and left no task open.
+pub fn appendix(records: &[ToolRecord]) -> Option<String> {
+    let mut sections: Vec<String> = Vec::new();
+    let files = changed_files(records);
+    if !files.is_empty() {
+        let mut out = String::from("Files changed:\n");
+        for (path, kind) in &files {
+            out.push_str(&format!("- {path} ({kind})\n"));
+        }
+        sections.push(out.trim_end().to_string());
+    }
+    let commands = commands(records);
+    if !commands.is_empty() {
+        let mut out = String::from("Commands run:\n");
+        for (command, status) in &commands {
+            out.push_str(&format!("- {command} ({status})\n"));
+        }
+        sections.push(out.trim_end().to_string());
+    }
+    if let Some(todos) = open_todos(records) {
+        sections.push(todos);
+    }
+    if sections.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{RECORDS_OPEN}\nThis block is generated from the span's tool calls, not written by a \
+         model: it is what happened, not a description of it.\n\n{}\n{RECORDS_CLOSE}",
+        sections.join("\n\n")
+    ))
+}
+
+/// The files the span changed, with the last thing that happened to each, in the
+/// order they were first touched.
+///
+/// A path that is edited and then deleted appears once, as deleted: the newest
+/// fact about it is the one that holds.
+fn changed_files(records: &[ToolRecord]) -> Vec<(String, &'static str)> {
+    let mut files: Vec<(String, &'static str)> = Vec::new();
+    for record in records {
+        for (path, kind) in change_kinds(&record.file_change) {
+            match files.iter_mut().find(|(seen, _)| *seen == path) {
+                Some(slot) => slot.1 = kind,
+                None => files.push((path, kind)),
+            }
+        }
+    }
+    files
+}
+
+/// The path-level facts of one file change.
+fn change_kinds(change: &Option<FileChange>) -> Vec<(String, &'static str)> {
+    match change {
+        Some(FileChange::Edit { path, .. }) => vec![(path.clone(), "edited")],
+        Some(FileChange::Write { path, .. }) => vec![(path.clone(), "written")],
+        Some(FileChange::Delete { path, .. }) => vec![(path.clone(), "deleted")],
+        Some(FileChange::Patch { files }) => files
+            .iter()
+            .flat_map(|file| {
+                let kind = match file.kind {
+                    PatchFileKind::Add => "added",
+                    PatchFileKind::Update => "updated",
+                    PatchFileKind::Delete => "deleted",
+                };
+                let mut out = vec![(file.path.clone(), kind)];
+                if let Some(moved_to) = &file.moved_to {
+                    out.push((moved_to.clone(), "moved to"));
+                }
+                out
+            })
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The distinct commands the span ran, each with how its last run ended.
+///
+/// Failures come first: a command that did not work is what tells a successor not
+/// to repeat the attempt, and it is the fact a prose summary most often drops.
+fn commands(records: &[ToolRecord]) -> Vec<(String, &'static str)> {
+    let mut seen: Vec<(String, &'static str)> = Vec::new();
+    for record in records {
+        if record.name != "run_shell" {
+            continue;
+        }
+        let Some(command) = serde_json::from_str::<serde_json::Value>(&record.args_json)
+            .ok()
+            .and_then(|args| args.get("command")?.as_str().map(str::to_string))
+        else {
+            continue;
+        };
+        let status = match (record.ok, record.killed) {
+            (_, true) => "cut off",
+            (true, _) => "ok",
+            (false, _) => "failed",
+        };
+        match seen.iter_mut().find(|(seen, _)| *seen == command) {
+            Some(slot) => slot.1 = status,
+            None => seen.push((command, status)),
+        }
+    }
+    seen.sort_by_key(|(_, status)| *status == "ok");
+    seen.truncate(MAX_COMMANDS);
+    seen
+}
+
+/// The tasks the span left open, chapter by chapter.
+///
+/// The list is replayed from the span's own `todo` calls, so it is the state the
+/// work was actually in when it was compacted. Finished items are left out: what
+/// a successor needs is what is left to do.
+fn open_todos(records: &[ToolRecord]) -> Option<String> {
+    let board = crate::tools::todos::replay_board(records);
+    let mut out = String::new();
+    for chapter in board.chapters() {
+        let open: Vec<&crate::tools::todos::TodoItem> = chapter
+            .items
+            .iter()
+            .filter(|item| item.status != crate::tools::todos::TodoStatus::Done)
+            .collect();
+        if open.is_empty() {
+            continue;
+        }
+        let title = match chapter.title.trim() {
+            "" => format!("Open todos — chapter {}:", chapter.id),
+            title => format!("Open todos — chapter {}: {title}:", chapter.id),
+        };
+        out.push_str(&title);
+        out.push('\n');
+        for item in open {
+            out.push_str(&format!("- [{}] {}\n", item.status.as_str(), item.text));
+        }
+    }
+    (!out.is_empty()).then(|| out.trim_end().to_string())
 }
 
 /// Everything a checkpoint request is built from beyond the transcript itself.
@@ -843,6 +1006,131 @@ mod tests {
             new_content: None,
             duration_ms: 0,
         }
+    }
+
+    /// The appendix is a record, not a summary: it names the files the span
+    /// changed, how its commands ended, and which tasks are still open, so a
+    /// successor cannot lose them to prose.
+    #[test]
+    fn the_appendix_records_what_the_span_did() {
+        let mut edit = record("edit_file", "src/main.rs", 1);
+        edit.file_change = Some(FileChange::Edit {
+            path: "src/main.rs".into(),
+            diff: Vec::new(),
+            original: String::new(),
+            new: String::new(),
+        });
+        let mut write = record("write_file", "src/lib.rs", 1);
+        write.file_change = Some(FileChange::Write {
+            path: "src/lib.rs".into(),
+            content: String::new(),
+            original: None,
+        });
+        let mut failed = shell("cargo test", false);
+        failed.message_seq = 1;
+        let mut ok = shell("cargo build", true);
+        ok.message_seq = 1;
+        let mut todo = record("todo", "", 1);
+        // A replay rebuilds the list from the calls' own arguments.
+        todo.args_json = serde_json::json!({
+            "items": [
+                { "op": "add", "text": "wire the projection" },
+                { "op": "add", "text": "update the doc tests" },
+                { "op": "update", "id": 2, "status": "done" },
+            ],
+        })
+        .to_string();
+
+        let appendix = appendix(&[edit, write, failed, ok, todo]).expect("a record");
+        assert!(appendix.starts_with(RECORDS_OPEN), "{appendix}");
+        assert!(appendix.contains("src/main.rs (edited)"), "{appendix}");
+        assert!(appendix.contains("src/lib.rs (written)"), "{appendix}");
+        assert!(appendix.contains("cargo test (failed)"), "{appendix}");
+        assert!(appendix.contains("cargo build (ok)"), "{appendix}");
+        // A failed command is what tells the next model not to repeat it, so it
+        // is named before the ones that worked.
+        assert!(
+            appendix.find("cargo test").unwrap() < appendix.find("cargo build").unwrap(),
+            "{appendix}"
+        );
+        assert!(appendix.contains("wire the projection"), "{appendix}");
+        // A finished task is not something a successor has to pick up.
+        assert!(!appendix.contains("update the doc tests"), "{appendix}");
+        assert!(appendix.ends_with(RECORDS_CLOSE), "{appendix}");
+    }
+
+    /// The newest fact about a path is the one that holds.
+    #[test]
+    fn the_appendix_keeps_the_last_change_to_a_path() {
+        let mut edit = record("edit_file", "src/a.rs", 1);
+        edit.file_change = Some(FileChange::Edit {
+            path: "src/a.rs".into(),
+            diff: Vec::new(),
+            original: String::new(),
+            new: String::new(),
+        });
+        let mut delete = record("delete_file", "src/a.rs", 2);
+        delete.file_change = Some(FileChange::Delete {
+            path: "src/a.rs".into(),
+            original: None,
+        });
+
+        let appendix = appendix(&[edit, delete]).expect("a record");
+        assert!(
+            appendix.contains("src/a.rs (deleted)"),
+            "the newest change wins: {appendix}"
+        );
+        assert!(!appendix.contains("edited"), "{appendix}");
+        assert_eq!(
+            appendix.matches("src/a.rs").count(),
+            1,
+            "a path appears once: {appendix}"
+        );
+    }
+
+    /// Nothing to record is nothing to say: the block is omitted rather than
+    /// written empty.
+    #[test]
+    fn the_appendix_is_absent_when_nothing_happened() {
+        assert!(appendix(&[]).is_none());
+        assert!(appendix(&[record("read_file", "src/main.rs", 1)]).is_none());
+    }
+
+    /// Both generated blocks come off before a merge; the prose is what a later
+    /// checkpoint carries forward.
+    #[test]
+    fn a_merge_strips_the_appendix_as_well_as_the_footer() {
+        let footer = Info {
+            replaced_messages: 2,
+            replaced_tokens: 10,
+            kept_messages: 1,
+            kept_tokens: 5,
+            transcript: None,
+        }
+        .render();
+        let appendix = appendix(&{
+            let mut edit = record("edit_file", "src/main.rs", 1);
+            edit.file_change = Some(FileChange::Edit {
+                path: "src/main.rs".into(),
+                diff: Vec::new(),
+                original: String::new(),
+                new: String::new(),
+            });
+            [edit]
+        })
+        .expect("a record");
+        let summary = format!("## Objective\nship it\n\n{appendix}\n\n{footer}");
+        assert_eq!(body(&summary), "## Objective\nship it");
+        // An appendix alone, with no footer, comes off too.
+        assert_eq!(body(&format!("prose\n\n{appendix}")), "prose");
+    }
+
+    /// `shell` as a session records it: the command it ran and how it ended.
+    fn shell(command: &str, ok: bool) -> ToolRecord {
+        let mut record = record("run_shell", "", 0);
+        record.args_json = serde_json::json!({ "command": command }).to_string();
+        record.ok = ok;
+        record
     }
 
     #[test]
