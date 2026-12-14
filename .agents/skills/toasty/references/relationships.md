@@ -80,7 +80,7 @@ One-sided relationships (only `#[belongs_to]` on child, no `#[has_many]` on pare
 
 ### Embedded `#[belongs_to]`
 
-(v0.10) `#[belongs_to]` fields work inside embedded structs and enum variants. Key/references inference is unchanged (`key` defaults to `<field>_id`; composite keys spelled out). The relation must be `Deferred`; eager loading via `.include()` is not supported inside embeds (see `references/fields-advanced.md`).
+`#[belongs_to]` fields work inside embedded structs and enum variants. Key/references inference is unchanged (`key` defaults to `<field>_id`; composite keys spelled out). Inside a multi-variant embed the relation must be `Deferred`; since v0.11 it can be assigned from a model value (`owner: Owner::Human { human: &alice }`), filtered against, and preloaded with `.include(...)` — loading checks the variant as well as the key, so two parents sharing an id stay distinct (see `references/fields-advanced.md`).
 
 ### Composite foreign keys
 

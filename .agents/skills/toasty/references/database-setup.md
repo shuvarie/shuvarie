@@ -126,53 +126,43 @@ Issues `CREATE TABLE` and `CREATE INDEX` directly. Good for prototyping and test
 
 Compares current model definitions against a stored snapshot, computes the diff, generates a SQL migration file with only the changes.
 
-Migrations are managed through a small CLI binary you create in your project using the `toasty-cli` library crate. Toasty cannot ship a ready-made CLI because the tool needs access to your model types to compute the schema.
+Since 0.12 migrations are managed by the standalone `toasty` binary — there is no per-project migration binary and no `toasty-cli` library API.
 
 | Command | What it does |
 |---------|--------------|
-| `migration generate` | Diffs current schema vs last snapshot, writes a SQL migration file |
-| `migration apply` | Runs pending migrations against the database |
-| `migration snapshot` | Prints the current schema as TOML |
-| `migration drop` | Removes a migration from history and deletes its files |
-| `migration reset` | Drops all tables and optionally re-applies all migrations |
+| `migrate generate` | Diffs current schema vs last snapshot, writes a SQL migration file |
+| `migrate apply` | Runs pending migrations against the database named by `--url`/`DATABASE_URL` |
+| `migrate snapshot` | Prints the current schema as TOML (stdout; progress on stderr) |
+| `migrate drop` | Removes a migration from history and deletes its files |
+| `migrate reset` | Drops all tables and optionally re-applies all migrations |
 
-### Setting up the CLI
+### Installing and running the CLI
 
-```toml
-[dependencies]
-toasty = { version = "0.10", features = ["sqlite"] }
-toasty-cli = "0.10"
-tokio = { version = "1", features = ["full"] }
-anyhow = "1"
+```bash
+cargo install toasty-cli                        # every driver except turso, by default
+cargo install toasty-cli --features turso       # add `turso` for `migrate apply --url turso://…`
 ```
 
-Create a CLI binary in `src/bin/cli.rs`:
-```rust
-use toasty_cli::{Config, ToastyCli};
+Install once, then run it from inside the package that owns the models:
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let config = Config::load()?;
-
-    let db = toasty::Db::builder()
-        .models(toasty::models!(crate::*))
-        .connect("sqlite:./my_app.db")
-        .await?;
-
-    let cli = ToastyCli::with_config(db, config);
-    cli.parse_and_run().await?;
-
-    Ok(())
-}
+```bash
+toasty migrate generate --flavor sqlite --name add_posts_table
+toasty -p api migrate generate --flavor postgresql   # select a workspace member with -p
 ```
 
-Add a `Toasty.toml` in your project root:
+`migrate generate` and `migrate snapshot` need the models, so the CLI builds the package (a bin target, else the lib as a `cdylib`) and runs the artifact with `TOASTY_DUMP_SCHEMA=<flavor>` set. A debug-only `linktime` constructor inside `toasty` then writes the lowered `db::Schema` as JSON and exits before `main`; release builds carry none of this. The other subcommands only read migration files or connect to `--url`.
+
+### Configuration: `Toasty.toml`
+
+The CLI looks for `Toasty.toml` in the selected package's directory and writes a default one on first `generate`:
+
 ```toml
 [migration]
 path = "toasty"
-prefix_style = "Sequential"
-checksums = false
-statement_breakpoints = true
+prefix_style = "Timestamp"
+flavor = "turso"
+# table_name_prefix = "app"      # must match Db::builder().table_name_prefix(..)
+# schema_comments = false        # true makes migrations manage table/column comments
 ```
 
 ### Configuration options
@@ -181,14 +171,17 @@ statement_breakpoints = true
 |--------|---------|-------------|
 | `path` | `"toasty"` | Base directory for migration files, snapshots, history |
 | `prefix_style` | `"Sequential"` | `Sequential` (0001_, 0002_) or `Timestamp` (20240112_153045_) |
-| `checksums` | `false` | When true, stores MD5 checksums in history to detect modified migration files |
-| `statement_breakpoints` | `true` | Adds `-- #[toasty::breakpoint]` comments between SQL statements so drivers can split them |
+| `flavor` | unset | Flavor used when `--flavor` is not passed (`sqlite`, `postgresql`, `mysql`, `mariadb`, `turso`) |
+| `table_name_prefix` | unset | Table-name prefix the dumped schema is lowered with; set it to the same value the app passes to `Db::builder().table_name_prefix(..)`, which the dump constructor runs too early to see |
+| `schema_comments` | `false` | When true, generated migrations also manage native table/column comments (PostgreSQL, MySQL) |
+
+The removed `checksums` / `statement_breakpoints` keys still parse and are ignored; `-- #[toasty::breakpoint]` markers are always emitted.
 
 ### Generating a migration
 
 ```bash
-cargo run --bin my-cli -- migration generate
-cargo run --bin my-cli -- migration generate --name add_posts_table
+toasty migrate generate --flavor sqlite
+toasty migrate generate --flavor sqlite --name add_posts_table
 ```
 
 Creates three things inside the configured `path` directory:
@@ -210,14 +203,16 @@ When the diff contains a dropped table and an added table (or dropped/added colu
 ### Applying migrations
 
 ```bash
-cargo run --bin my-cli -- migration apply
+toasty migrate apply --url sqlite:./my_app.db
 ```
 
 Reads `history.toml`, queries the `__toasty_migrations` tracking table, executes each pending migration in order inside a transaction, records it. If all are already applied, prints a message and exits.
 
+`migrate apply` needs the driver compiled into the CLI, so a Turso database requires `cargo install toasty-cli --features turso`.
+
 ### Embedding migrations in the application binary
 
-(v0.10) Single-binary apps can compile the generated migrations in — no CLI at runtime. Requires the `migration` feature. `embed_migrations!` validates `history.toml` and its referenced SQL files at compile time (compile error on invalid history, duplicate IDs/names, or missing SQL files), then packages them in the binary.
+Single-binary apps can compile the generated migrations in — no CLI at runtime. Requires the `migration` feature. `embed_migrations!` validates `history.toml` and its referenced SQL files at compile time (compile error on invalid history, duplicate IDs/names, or missing SQL files), then packages them in the binary.
 
 ```rust
 static MIGRATIONS: toasty::migration::MigrationSet = toasty::embed_migrations!();
@@ -239,26 +234,26 @@ This is what `shuvarie-db` does (`crates/db/src/store.rs`): a static `MIGRATIONS
 ### Inspecting the current schema
 
 ```bash
-cargo run --bin my-cli -- migration snapshot
+toasty migrate snapshot --flavor sqlite > schema.toml
 ```
 
-Outputs the full schema as TOML. Does not modify files.
+Prints the full schema as TOML on stdout (progress goes to stderr). Does not modify files. Useful after upgrading Toasty: lowering can change without any model change (0.12 widened auto-increment key storage types from 4 to 8 bytes while emitting the same DDL), and refreshing the newest snapshot with the printed TOML avoids a pointless table-rebuild migration.
 
 ### Dropping a migration
 
 ```bash
-cargo run --bin my-cli -- migration drop --name 0001_add_posts_table.sql
-cargo run --bin my-cli -- migration drop --latest
-cargo run --bin my-cli -- migration drop  # interactive picker
+toasty migrate drop --name 0001_add_posts_table.sql
+toasty migrate drop --latest
+toasty migrate drop  # interactive picker
 ```
 
-Removes the SQL file, snapshot file, and `history.toml` entry. Does NOT undo applied changes — use `migration reset` and re-apply.
+Removes the SQL file, snapshot file, and `history.toml` entry. Does NOT undo applied changes — use `migrate reset` and re-apply.
 
 ### Resetting the database
 
 ```bash
-cargo run --bin my-cli -- migration reset
-cargo run --bin my-cli -- migration reset --skip-migrations
+toasty migrate reset --url sqlite:./my_app.db        # prompts; -y skips
+toasty migrate reset --url sqlite:./my_app.db --skip-migrations
 ```
 
 Drops all tables, optionally re-applies every migration in history. Prompts for confirmation.
@@ -286,9 +281,9 @@ Toasty tracks applied migrations in a `__toasty_migrations` table it creates aut
 ### Typical workflow
 
 1. Edit your model structs (add a field, change a type, add an index)
-2. `migration generate --name describe_change`
+2. `toasty migrate generate --name describe_change`
 3. Review the generated SQL file
-4. `migration apply`
+4. `toasty migrate apply --url <database>`
 5. Commit the migration files, snapshot, and updated history alongside your code
 
 For early development when the schema changes frequently, `push_schema` is simpler. Switch to migrations when your database has data you want to preserve.

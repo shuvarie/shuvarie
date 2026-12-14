@@ -114,7 +114,12 @@ tokio = { workspace = true, features = ["test-util"] }
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/frameplay", "vendor/selune", "vendor/riglite"]
+exclude = [
+    "vendor/frameplay",
+    "vendor/riglite",
+    "vendor/selune",
+    "vendor/turso_core",
+]
 
 [workspace.package]
 version = "0.6.7"
@@ -146,7 +151,7 @@ globset = "0.4"
 ignore = "0.4"
 http = "1"
 image = "0.25"
-jiff = "0.2"
+jiff = "1"
 kdl = "6.7"
 regex = "1"
 reqwest = "0.13"
@@ -177,3 +182,15 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 unicode-width = "0.2"
 uuid = { version = "1", features = ["fast-rng", "v7"] }
 yaml_serde = "0.10"
+
+# `turso_core` 0.8.4 (the engine under Toasty's Turso driver) does not compile
+# with the `fts` feature on a toolchain where `allocator_api` is stable: the
+# inherent `Vec::new_in` shadows `TursoVecInExt::new_in`, so the FTS directory
+# code fails to type-check. Upstream fixed both call sites in
+# `index_method/fts/directory.rs` (tursodatabase/turso commit 28972ff382,
+# "call TursoVecInExt::new_in explicitly so fts builds on nightly"), but the fix
+# is not in any 0.8.x release yet. `vendor/turso_core` is the 0.8.4 crate with
+# exactly that patch applied; drop the `[patch]` block once the fix ships in a
+# release the driver accepts.
+[patch.crates-io]
+turso_core = { path = "vendor/turso_core" }

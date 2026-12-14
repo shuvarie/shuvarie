@@ -4,136 +4,34 @@ version = 1
 
 [[schema.tables]]
 id = 0
-name = "sessions"
+name = "attachment_blobs"
 primary_key = { columns = [{ table = 0, index = 0 }], index = { table = 0, index = 0 } }
 
 [[schema.tables.columns]]
 id = { table = 0, index = 0 }
-name = "id"
-ty = "Bytes"
-storage_ty = "Blob"
+name = "sha256"
+ty = "String"
+storage_ty = "Text"
 
 [[schema.tables.columns]]
 id = { table = 0, index = 1 }
-name = "title"
-ty = "String"
-storage_ty = "Text"
+name = "size"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
 
 [[schema.tables.columns]]
 id = { table = 0, index = 2 }
-name = "provider"
-ty = "String"
-storage_ty = "Text"
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 3 }
-name = "model"
-ty = "String"
-storage_ty = "Text"
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 4 }
-name = "scene"
-ty = "String"
-storage_ty = "Text"
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 5 }
-name = "session_type"
-ty = "String"
-storage_ty = { Enum = { name = "session_type", variants = [{ name = "main" }, { name = "worker" }] } }
-
-[[schema.tables.columns]]
-id = { table = 0, index = 6 }
-name = "parent_id"
+name = "content"
 ty = "Bytes"
 storage_ty = "Blob"
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 7 }
-name = "leaf_id"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 8 }
-name = "created_at"
-ty = "String"
-storage_ty = "Text"
-
-[[schema.tables.columns]]
-id = { table = 0, index = 9 }
-name = "updated_at"
-ty = "String"
-storage_ty = "Text"
-
-[[schema.tables.columns]]
-id = { table = 0, index = 10 }
-name = "scroll_sticky"
-ty = "Bool"
-storage_ty = "Boolean"
-
-[[schema.tables.columns]]
-id = { table = 0, index = 11 }
-name = "scroll_turn"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 12 }
-name = "scroll_row"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 13 }
-name = "summary_id"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 14 }
-name = "summary_cut_id"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 15 }
-name = "prev_summary_id"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 0, index = 16 }
-name = "prev_cut_id"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-nullable = true
-
 
 [[schema.tables.indices]]
 id = { table = 0, index = 0 }
-name = "index_sessions_by_id"
+name = "index_attachment_blobs_by_sha256"
 on = 0
 columns = [{ column = { table = 0, index = 0 }, op = "Eq", scope = "Partition" }]
 unique = true
 primary_key = true
-
-[[schema.tables.indices]]
-id = { table = 0, index = 1 }
-name = "index_sessions_by_parent_id"
-on = 0
-columns = [{ column = { table = 0, index = 6 }, op = "Eq", scope = "Partition" }]
 
 [[schema.tables]]
 id = 1
@@ -144,7 +42,7 @@ primary_key = { columns = [{ table = 1, index = 0 }], index = { table = 1, index
 id = { table = 1, index = 0 }
 name = "id"
 ty = "U64"
-storage_ty = { UnsignedInteger = 4 }
+storage_ty = { UnsignedInteger = 8 }
 auto_increment = true
 
 [[schema.tables.columns]]
@@ -287,14 +185,14 @@ columns = [{ column = { table = 1, index = 2 }, op = "Eq", scope = "Partition" }
 
 [[schema.tables]]
 id = 2
-name = "message_embeddings"
+name = "message_attachments"
 primary_key = { columns = [{ table = 2, index = 0 }], index = { table = 2, index = 0 } }
 
 [[schema.tables.columns]]
 id = { table = 2, index = 0 }
 name = "id"
 ty = "U64"
-storage_ty = { UnsignedInteger = 4 }
+storage_ty = { UnsignedInteger = 8 }
 auto_increment = true
 
 [[schema.tables.columns]]
@@ -317,19 +215,37 @@ storage_ty = { UnsignedInteger = 8 }
 
 [[schema.tables.columns]]
 id = { table = 2, index = 4 }
-name = "content"
+name = "kind"
+ty = "String"
+storage_ty = { Enum = { name = "stored_attachment_kind", variants = [{ name = "image" }, { name = "document" }] } }
+
+[[schema.tables.columns]]
+id = { table = 2, index = 5 }
+name = "name"
 ty = "String"
 storage_ty = "Text"
 
 [[schema.tables.columns]]
-id = { table = 2, index = 5 }
-name = "vec"
-ty = "Bytes"
-storage_ty = "Blob"
+id = { table = 2, index = 6 }
+name = "media_type"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 2, index = 7 }
+name = "size"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+
+[[schema.tables.columns]]
+id = { table = 2, index = 8 }
+name = "sha256"
+ty = "String"
+storage_ty = "Text"
 
 [[schema.tables.indices]]
 id = { table = 2, index = 0 }
-name = "index_message_embeddings_by_id"
+name = "index_message_attachments_by_id"
 on = 2
 columns = [{ column = { table = 2, index = 0 }, op = "Eq", scope = "Partition" }]
 unique = true
@@ -337,39 +253,39 @@ primary_key = true
 
 [[schema.tables.indices]]
 id = { table = 2, index = 1 }
-name = "index_message_embeddings_by_message_id"
+name = "index_message_attachments_by_message_id"
 on = 2
 columns = [{ column = { table = 2, index = 1 }, op = "Eq", scope = "Partition" }]
 
 [[schema.tables.indices]]
 id = { table = 2, index = 2 }
-name = "index_message_embeddings_by_session_id"
+name = "index_message_attachments_by_session_id"
 on = 2
 columns = [{ column = { table = 2, index = 2 }, op = "Eq", scope = "Partition" }]
 
 [[schema.tables]]
 id = 3
-name = "tool_calls"
+name = "message_embeddings"
 primary_key = { columns = [{ table = 3, index = 0 }], index = { table = 3, index = 0 } }
 
 [[schema.tables.columns]]
 id = { table = 3, index = 0 }
 name = "id"
 ty = "U64"
-storage_ty = { UnsignedInteger = 4 }
+storage_ty = { UnsignedInteger = 8 }
 auto_increment = true
 
 [[schema.tables.columns]]
 id = { table = 3, index = 1 }
-name = "session_id"
-ty = "Bytes"
-storage_ty = "Blob"
-
-[[schema.tables.columns]]
-id = { table = 3, index = 2 }
 name = "message_id"
 ty = "U64"
 storage_ty = { UnsignedInteger = 8 }
+
+[[schema.tables.columns]]
+id = { table = 3, index = 2 }
+name = "session_id"
+ty = "Bytes"
+storage_ty = "Blob"
 
 [[schema.tables.columns]]
 id = { table = 3, index = 3 }
@@ -379,76 +295,19 @@ storage_ty = { UnsignedInteger = 8 }
 
 [[schema.tables.columns]]
 id = { table = 3, index = 4 }
-name = "name"
+name = "content"
 ty = "String"
 storage_ty = "Text"
 
 [[schema.tables.columns]]
 id = { table = 3, index = 5 }
-name = "args_json"
-ty = "String"
-storage_ty = "Text"
-
-[[schema.tables.columns]]
-id = { table = 3, index = 6 }
-name = "output"
-ty = "String"
-storage_ty = "Text"
-
-[[schema.tables.columns]]
-id = { table = 3, index = 7 }
-name = "ok"
-ty = "Bool"
-storage_ty = "Boolean"
-
-[[schema.tables.columns]]
-id = { table = 3, index = 8 }
-name = "killed"
-ty = "Bool"
-storage_ty = "Boolean"
-
-[[schema.tables.columns]]
-id = { table = 3, index = 9 }
-name = "worker"
-ty = "String"
-storage_ty = "Text"
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 3, index = 10 }
-name = "file_change_json"
-ty = "String"
-storage_ty = "Text"
-
-[[schema.tables.columns]]
-id = { table = 3, index = 11 }
-name = "original_content"
-ty = "String"
-storage_ty = "Text"
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 3, index = 12 }
-name = "new_content"
-ty = "String"
-storage_ty = "Text"
-nullable = true
-
-[[schema.tables.columns]]
-id = { table = 3, index = 13 }
-name = "stderr"
-ty = "String"
-storage_ty = "Text"
-
-[[schema.tables.columns]]
-id = { table = 3, index = 14 }
-name = "duration_ms"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
+name = "vec"
+ty = "Bytes"
+storage_ty = "Blob"
 
 [[schema.tables.indices]]
 id = { table = 3, index = 0 }
-name = "index_tool_calls_by_id"
+name = "index_message_embeddings_by_id"
 on = 3
 columns = [{ column = { table = 3, index = 0 }, op = "Eq", scope = "Partition" }]
 unique = true
@@ -456,79 +315,137 @@ primary_key = true
 
 [[schema.tables.indices]]
 id = { table = 3, index = 1 }
-name = "index_tool_calls_by_session_id"
+name = "index_message_embeddings_by_message_id"
 on = 3
 columns = [{ column = { table = 3, index = 1 }, op = "Eq", scope = "Partition" }]
 
 [[schema.tables.indices]]
 id = { table = 3, index = 2 }
-name = "index_tool_calls_by_message_id"
+name = "index_message_embeddings_by_session_id"
 on = 3
 columns = [{ column = { table = 3, index = 2 }, op = "Eq", scope = "Partition" }]
 
 [[schema.tables]]
 id = 4
-name = "message_attachments"
+name = "sessions"
 primary_key = { columns = [{ table = 4, index = 0 }], index = { table = 4, index = 0 } }
 
 [[schema.tables.columns]]
 id = { table = 4, index = 0 }
 name = "id"
-ty = "U64"
-storage_ty = { UnsignedInteger = 4 }
-auto_increment = true
-
-[[schema.tables.columns]]
-id = { table = 4, index = 1 }
-name = "message_id"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
-
-[[schema.tables.columns]]
-id = { table = 4, index = 2 }
-name = "session_id"
 ty = "Bytes"
 storage_ty = "Blob"
 
 [[schema.tables.columns]]
+id = { table = 4, index = 1 }
+name = "title"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 4, index = 2 }
+name = "provider"
+ty = "String"
+storage_ty = "Text"
+nullable = true
+
+[[schema.tables.columns]]
 id = { table = 4, index = 3 }
-name = "seq"
-ty = "U64"
-storage_ty = { UnsignedInteger = 8 }
+name = "model"
+ty = "String"
+storage_ty = "Text"
+nullable = true
 
 [[schema.tables.columns]]
 id = { table = 4, index = 4 }
-name = "kind"
+name = "scene"
 ty = "String"
-storage_ty = { Enum = { name = "stored_attachment_kind", variants = [{ name = "image" }, { name = "document" }] } }
+storage_ty = "Text"
+nullable = true
 
 [[schema.tables.columns]]
 id = { table = 4, index = 5 }
-name = "name"
+name = "session_type"
 ty = "String"
-storage_ty = "Text"
+storage_ty = { Enum = { name = "session_type", variants = [{ name = "main" }, { name = "worker" }] } }
 
 [[schema.tables.columns]]
 id = { table = 4, index = 6 }
-name = "media_type"
-ty = "String"
-storage_ty = "Text"
+name = "parent_id"
+ty = "Bytes"
+storage_ty = "Blob"
+nullable = true
 
 [[schema.tables.columns]]
 id = { table = 4, index = 7 }
-name = "size"
+name = "leaf_id"
 ty = "U64"
 storage_ty = { UnsignedInteger = 8 }
+nullable = true
 
 [[schema.tables.columns]]
 id = { table = 4, index = 8 }
-name = "sha256"
+name = "summary_id"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 4, index = 9 }
+name = "summary_cut_id"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 4, index = 10 }
+name = "prev_summary_id"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 4, index = 11 }
+name = "prev_cut_id"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 4, index = 12 }
+name = "created_at"
 ty = "String"
 storage_ty = "Text"
 
+[[schema.tables.columns]]
+id = { table = 4, index = 13 }
+name = "updated_at"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 4, index = 14 }
+name = "scroll_sticky"
+ty = "Bool"
+storage_ty = "Boolean"
+
+[[schema.tables.columns]]
+id = { table = 4, index = 15 }
+name = "scroll_turn"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 4, index = 16 }
+name = "scroll_row"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+nullable = true
+
 [[schema.tables.indices]]
 id = { table = 4, index = 0 }
-name = "index_message_attachments_by_id"
+name = "index_sessions_by_id"
 on = 4
 columns = [{ column = { table = 4, index = 0 }, op = "Eq", scope = "Partition" }]
 unique = true
@@ -536,43 +453,125 @@ primary_key = true
 
 [[schema.tables.indices]]
 id = { table = 4, index = 1 }
-name = "index_message_attachments_by_message_id"
+name = "index_sessions_by_parent_id"
 on = 4
-columns = [{ column = { table = 4, index = 1 }, op = "Eq", scope = "Partition" }]
-
-[[schema.tables.indices]]
-id = { table = 4, index = 2 }
-name = "index_message_attachments_by_session_id"
-on = 4
-columns = [{ column = { table = 4, index = 2 }, op = "Eq", scope = "Partition" }]
+columns = [{ column = { table = 4, index = 6 }, op = "Eq", scope = "Partition" }]
 
 [[schema.tables]]
 id = 5
-name = "attachment_blobs"
+name = "tool_calls"
 primary_key = { columns = [{ table = 5, index = 0 }], index = { table = 5, index = 0 } }
 
 [[schema.tables.columns]]
 id = { table = 5, index = 0 }
-name = "sha256"
-ty = "String"
-storage_ty = "Text"
+name = "id"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+auto_increment = true
 
 [[schema.tables.columns]]
 id = { table = 5, index = 1 }
-name = "size"
+name = "session_id"
+ty = "Bytes"
+storage_ty = "Blob"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 2 }
+name = "message_id"
 ty = "U64"
 storage_ty = { UnsignedInteger = 8 }
 
 [[schema.tables.columns]]
-id = { table = 5, index = 2 }
-name = "content"
-ty = "Bytes"
-storage_ty = "Blob"
+id = { table = 5, index = 3 }
+name = "seq"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
+
+[[schema.tables.columns]]
+id = { table = 5, index = 4 }
+name = "name"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 5 }
+name = "args_json"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 6 }
+name = "output"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 7 }
+name = "ok"
+ty = "Bool"
+storage_ty = "Boolean"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 8 }
+name = "killed"
+ty = "Bool"
+storage_ty = "Boolean"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 9 }
+name = "worker"
+ty = "String"
+storage_ty = "Text"
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 5, index = 10 }
+name = "file_change_json"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 11 }
+name = "original_content"
+ty = "String"
+storage_ty = "Text"
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 5, index = 12 }
+name = "new_content"
+ty = "String"
+storage_ty = "Text"
+nullable = true
+
+[[schema.tables.columns]]
+id = { table = 5, index = 13 }
+name = "stderr"
+ty = "String"
+storage_ty = "Text"
+
+[[schema.tables.columns]]
+id = { table = 5, index = 14 }
+name = "duration_ms"
+ty = "U64"
+storage_ty = { UnsignedInteger = 8 }
 
 [[schema.tables.indices]]
 id = { table = 5, index = 0 }
-name = "index_attachment_blobs_by_sha256"
+name = "index_tool_calls_by_id"
 on = 5
 columns = [{ column = { table = 5, index = 0 }, op = "Eq", scope = "Partition" }]
 unique = true
 primary_key = true
+
+[[schema.tables.indices]]
+id = { table = 5, index = 1 }
+name = "index_tool_calls_by_session_id"
+on = 5
+columns = [{ column = { table = 5, index = 1 }, op = "Eq", scope = "Partition" }]
+
+[[schema.tables.indices]]
+id = { table = 5, index = 2 }
+name = "index_tool_calls_by_message_id"
+on = 5
+columns = [{ column = { table = 5, index = 2 }, op = "Eq", scope = "Partition" }]

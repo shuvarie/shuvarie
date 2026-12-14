@@ -229,7 +229,9 @@ pub fn resolve_export_path(
 /// `<session_id>-<YYYYMMDD_HHMMSS>.json`, the name used when no export path
 /// is given.
 pub fn default_file_name(session_id: uuid::Uuid) -> String {
-    let stamp = jiff::Zoned::now().strftime("%Y%m%d_%H%M%S").to_string();
+    let stamp = jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d_%H%M%S")
+        .to_string();
     format!("{session_id}-{stamp}.json")
 }
 

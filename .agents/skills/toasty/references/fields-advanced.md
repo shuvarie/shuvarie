@@ -142,7 +142,7 @@ let user = toasty::create!(User {
 assert_eq!(user.email.0, "alice@example.com");
 ```
 
-Newtypes support `#[key]`, `#[unique]`, `#[index]`, filtering, updating — same as primitives. Since v0.10 the comparison operators `ne`/`gt`/`ge`/`lt`/`le` and the sort operators `asc()`/`desc()` are generated directly on the newtype field path — they compare the underlying column using the backend's ordering for the inner type (no `._0()` descent needed):
+Newtypes support `#[key]`, `#[unique]`, `#[index]`, filtering, updating — same as primitives. Since v0.10 the comparison operators `ne`/`gt`/`ge`/`lt`/`le` and the sort operators `asc()`/`desc()` are generated directly on the newtype field path — they compare the underlying column using the backend's ordering for the inner type. The wrapped value is reached through `inner()` (renamed from `_0()` in v0.11; update builders use `inner()`/`set_inner()`):
 
 ```rust
 #[derive(Debug, toasty::Embed)]
@@ -306,7 +306,7 @@ Mixed enums (both unit and data-carrying variants) supported.
 
 ### `#[belongs_to]` inside embedded types
 
-(v0.10) A `#[belongs_to]` field can appear inside an embedded struct or enum variant. Key/references inference works as usual (`key` defaults to `<field>_id`, `references` to `id`; composite keys must be spelled out). The relation must be `Deferred` — eager loading with `.include()` is not supported inside embeds yet:
+A `#[belongs_to]` field can appear inside an embedded struct or enum variant. Key/references inference works as usual (`key` defaults to `<field>_id`, `references` to `id`; composite keys must be spelled out). Use `Deferred<..>` for a relation inside a multi-variant embed; since v0.11 it can be set from a model value and preloaded with `.include(Model::fields().owner().human().human())` (a relation in a non-deferred position loads with its embed). Inverse `has_many`/`has_one` still cannot pair with an embedded relation:
 
 ```rust
 #[derive(Debug, toasty::Embed)]
@@ -472,7 +472,7 @@ Supported inside a document (v0.10): nested embedded structs, scalar lists, opti
 - Embedded enums cannot be inside a document
 - Tuple structs rejected (no field names for document keys)
 - Relations cannot appear inside a document
-- `jiff::Zoned` rejected (no supported document representation)
+- `jiff::ZonedDateTime` rejected (no supported document representation; the type was `jiff::Zoned` before jiff 1.0)
 - `Vec<u8>` rejected (JSON has no binary scalar)
 - `#[column]` renames inside an embedded document rejected (keys use Rust field names)
 - `#[index]`, `#[unique]`, `#[column]` cannot be placed on the `#[document]` field
@@ -486,7 +486,7 @@ Supported inside a document (v0.10): nested embedded structs, scalar lists, opti
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toasty = { version = "0.10", features = ["postgresql", "serde"] }
+toasty = { version = "0.12", features = ["postgresql", "serde"] }
 ```
 
 ### Typed payload

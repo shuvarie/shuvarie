@@ -248,8 +248,11 @@ The structural change: a compaction no longer rewrites the transcript.
 - **Schema.** Migration `20261215_090000_session_compaction_pointers.sql` adds
   `summary_id`, `summary_cut_id`, `prev_summary_id`, `prev_cut_id` to `sessions`
   — additive and nullable. The snapshot beside it was written by hand (no
-  `toasty` CLI in this environment); regenerate it with `toasty migration
-  generate` at the next schema change.
+  `toasty` CLI in this environment); it has since been regenerated with the
+  standalone CLI (`toasty -p shuvarie-db migrate snapshot`) under Toasty 0.12,
+  which only changed the recorded storage width of auto-increment keys — the
+  same `INTEGER PRIMARY KEY AUTOINCREMENT` the earlier snapshots produce, so no
+  migration was needed.
 - **Rows.** `Store::append_checkpoint` writes the summary as a **root of its
   own** and leaves the leaf alone, where `append_summary` reparented the tail and
   moved the tip. `Store::set_checkpoint` writes the pointers.

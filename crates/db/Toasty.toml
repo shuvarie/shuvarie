@@ -1,0 +1,9 @@
+[migration]
+# Migrations, snapshots, and `history.toml` live beside this crate and are
+# embedded into the binary by `toasty::embed_migrations!()` in `store.rs`.
+path = "toasty"
+# Timestamp prefixes keep migration files ordered by when they landed, even
+# when two branches generate one concurrently.
+prefix_style = "Timestamp"
+# The store runs on Turso; migrations are generated for that flavor.
+flavor = "turso"

@@ -14,6 +14,11 @@
 - `./crates/mcp/` (`shuvarie-mcp`): MCP module
 - `./crates/codemode/` (`shuvarie-codemode`): Codemode module
 
+`./vendor/` holds crates pulled in as path dependencies: `riglite` (the Rig
+fork the LLM module runs on) and `turso_core` (the Turso engine with an
+upstream `fts` build fix backported — see `vendor/turso_core/README.vendor.md`;
+drop the `[patch.crates-io]` block once a released version carries it).
+
 ## Architecture
 
 ### The Elm Architecture (TEA)
@@ -48,6 +53,25 @@ cargo test
 cargo clippy --all-targets
 cargo fmt --check
 ```
+
+### Database migrations
+
+The schema lives in `./crates/db/src/model.rs`; migrations, snapshots, and
+`history.toml` live in `./crates/db/toasty/` and are configured by
+`./crates/db/Toasty.toml`. Migrations are managed with the standalone Toasty
+CLI (there is no per-project migration binary):
+
+```sh
+cargo install toasty-cli --features turso   # once; `turso` enables `migrate apply` on the store's DB
+toasty -p shuvarie-db migrate generate --name describe_change
+toasty -p shuvarie-db migrate snapshot      # print the schema the models currently lower to
+```
+
+`shuvarie-db` is lib-only, so the CLI extracts the schema by compiling it as a
+`cdylib` and reading the dump; commit the SQL file, the snapshot, and
+`history.toml` together. The application applies the embedded set itself
+(`toasty::embed_migrations!()` in `crates/db/src/store.rs`), so `migrate apply`
+is only needed to inspect or repair a database by hand.
 
 ## Conventions
 
