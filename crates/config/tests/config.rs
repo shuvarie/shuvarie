@@ -231,8 +231,11 @@ fn agent_config_defaults_when_section_absent() {
     assert_eq!(parsed.agent.effective_max_turns(), usize::MAX);
     assert!(parsed.embedding.disabled);
     assert!(!parsed.context.disabled);
-    assert_eq!(parsed.context.reserved, 20_000);
-    assert_eq!(parsed.context.keep_recent_tokens, 20_000);
+    // 0 is "size it from the window": the reserve and the tail both follow the
+    // model rather than a constant that is most of a small window and a
+    // rounding error on a large one.
+    assert_eq!(parsed.context.reserved, 0);
+    assert_eq!(parsed.context.keep_recent_tokens, 0);
     assert_eq!(parsed.context.tool_output_max_chars, 16_000);
     assert_eq!(parsed.context.fallback_context_length, 128_000);
     assert!(!parsed.lsp.disabled);

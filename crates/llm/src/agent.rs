@@ -82,6 +82,10 @@ pub struct WorkerRequest {
     pub usage: Arc<std::sync::Mutex<TokenUsage>>,
     pub max_turns: usize,
     pub context_budget: Option<riglite::context::Budget>,
+    /// The completion this run asks for, when the caller knows it. A summarizer
+    /// sets it so its request fits the window it is summarizing into; left
+    /// unset, the provider's own default holds.
+    pub max_tokens: Option<u64>,
 }
 
 impl WorkerAgent {
@@ -215,6 +219,7 @@ impl Tool for WorkerAgent {
             usage: Arc::clone(&self.usage),
             max_turns: self.max_turns,
             context_budget: self.context_budget,
+            max_tokens: None,
         };
         self.client
             .run_worker(&request)

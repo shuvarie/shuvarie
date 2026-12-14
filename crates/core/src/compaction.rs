@@ -3,17 +3,23 @@
 //! session can continue without re-sending the full history on every turn.
 //!
 //! Modeled on OpenCode/Pi-style compaction: keep a token-budgeted verbatim
-//! "tail" of recent messages (`keep_recent_tokens` from `[context]`, floored
-//! at a minimum message count only when the budget keeps nothing), summarize
-//! everything before it, and on repeated compactions resume the summarized
-//! span from the previous summary message — folding it in as prior context
-//! instead of summarizing a summary-of-a-summary. The serialized transcript
-//! includes tool activity (name, args, truncated output) and ends with
-//! ground-truth
+//! "tail" of recent messages (`keep_recent_tokens` from `[context]`, sized from
+//! the model's window, floored at a minimum message count only when the budget
+//! keeps nothing), summarize everything before it, and on repeated compactions
+//! resume the summarized span from the previous summary message — folding it in
+//! as prior context instead of summarizing a summary-of-a-summary. The
+//! serialized transcript includes tool activity (name, args, truncated output)
+//! and ends with ground-truth
 //! `<read-files>`/`<modified-files>` lists derived from the tool records of
 //! the span. The summary is persisted as a `summary`-flagged assistant
 //! message; subsequent turns send `[summary, tail]` instead of the full
 //! history.
+//!
+//! Both sizes follow the window rather than a constant ([`CompactionLimits`]):
+//! a fixed twenty thousand tokens is most of a sixty-five-thousand-token window
+//! and a rounding error on a six-hundred-thousand-token one, and a summarizer
+//! that asks for more than the window has left is rejected for being too long,
+//! which is the failure compaction exists to prevent.
 
 use shuvarie_db::{MsgRole, StoredMessage};
 use shuvarie_llm::FileChange;
@@ -24,6 +30,44 @@ use crate::tool_record::ToolRecord;
 const TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
 const TOOL_ARGS_MAX_CHARS: usize = 500;
 const MIN_TAIL_MESSAGES: usize = 4;
+/// The chars/4 heuristic both this crate and rig count tokens with.
+const CHARS_PER_TOKEN: usize = 4;
+
+/// The `[context]` settings one compaction runs under, resolved from the active
+/// model's window.
+///
+/// Both sizes follow the window rather than a constant: a tail of twenty
+/// thousand tokens is most of a sixty-five-thousand-token window and a rounding
+/// error on a six-hundred-thousand-token one, and a summarizer that asks for
+/// more than the window has left is rejected for being too long — the exact
+/// failure compaction exists to prevent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactionLimits {
+    /// Tokens of the most recent conversation kept verbatim.
+    pub keep_recent_tokens: u64,
+    /// The model's request window in tokens; `0` when the catalog does not know
+    /// it.
+    pub window: u64,
+}
+
+impl CompactionLimits {
+    /// The largest transcript one summarizer request may read; `0` when the
+    /// window is unknown and nothing can be said.
+    pub fn region_limit(&self) -> u64 {
+        shuvarie_llm::region_limit(self.window)
+    }
+
+    /// The `max_tokens` to ask a summarizer for when its request is
+    /// `prompt_tokens` long, and whether the window could not afford the floor.
+    ///
+    /// The model's own default is not known here, so the window alone bounds the
+    /// budget. `tight` is reported rather than acted on: such a request is still
+    /// sent, because a summary of a nearly full session is worth more than
+    /// none.
+    pub fn checkpoint_tokens(&self, prompt_tokens: u64) -> (u64, bool) {
+        shuvarie_llm::checkpoint_output_budget(self.window, prompt_tokens, 0)
+    }
+}
 
 const SUMMARY_PREAMBLE: &str = "\
 You are a conversation summarizer for an agentic coding assistant. \
@@ -295,20 +339,58 @@ fn truncate(s: &str, max: usize) -> &str {
     &s[..boundary]
 }
 
+/// The transcript a summarizer is asked to read, cut to the window's region
+/// limit when it is larger.
+///
+/// Some servers truncate an oversized request rather than reject it, which would
+/// write a checkpoint that never saw most of what it replaced. The end of the
+/// region is kept: the newest messages are the ones closest to the work in hand.
+fn cap_region(head_text: &str, limits: CompactionLimits) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    let limit = limits.region_limit();
+    if limit == 0 {
+        return Cow::Borrowed(head_text);
+    }
+    let budget =
+        usize::try_from(limit.saturating_mul(CHARS_PER_TOKEN as u64)).unwrap_or(usize::MAX);
+    if head_text.len() <= budget {
+        return Cow::Borrowed(head_text);
+    }
+    let start = head_text.ceil_char_boundary(head_text.len() - budget);
+    Cow::Owned(format!(
+        "[… {start} earlier characters left out: this transcript is capped at about {limit} \
+         tokens, and its newest part is kept …]\n{}",
+        head_text.get(start..).unwrap_or_default()
+    ))
+}
+
 /// Run the compaction summarizer via a single-shot worker call (no tools).
 /// Returns the summary text, or an error string. `instruction` optionally
 /// focuses the summary (a manual `/compact <instruction>` run).
+///
+/// The request is budgeted like any other: the region is cut to what the window
+/// can carry ([`cap_region`]), and the completion it asks for is capped to the
+/// room the prompt leaves, because a provider applies its own generous default
+/// otherwise and a request to summarize a nearly full session is rejected for
+/// being too long.
 pub async fn summarize(
     client: &ProviderClient,
     model: &str,
     head_text: &str,
     instruction: Option<&str>,
+    limits: CompactionLimits,
 ) -> Result<String, String> {
+    let head_text = cap_region(head_text, limits);
+    let preamble = summary_preamble(instruction);
     let task = format!(
         "Summarize the following conversation transcript. Keep it concise and \
          information-dense, following the format in your instructions.\n\n---\n\
          {head_text}\n---"
     );
+    let prompt_tokens =
+        shuvarie_llm::estimate_text_tokens(&preamble) + shuvarie_llm::estimate_text_tokens(&task);
+    let (max_tokens, _tight) = limits.checkpoint_tokens(prompt_tokens);
     let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<shuvarie_llm::StreamItem>(16);
     let usage = std::sync::Arc::new(std::sync::Mutex::new(shuvarie_llm::TokenUsage::default()));
     let result = {
@@ -317,13 +399,14 @@ pub async fn summarize(
             name: "compaction".to_string(),
             spawn: 0,
             model: model.to_string(),
-            preamble: summary_preamble(instruction),
+            preamble,
             task,
             tools: Vec::new(),
             activity_tx,
             usage,
             max_turns: 2,
             context_budget: None,
+            max_tokens: Some(max_tokens),
         };
         client.run_worker(&req).await
         // `req` still holds an `activity_tx` clone: dropping it here (before
@@ -429,6 +512,72 @@ mod tests {
         let focused = summary_preamble(Some("focus on the migration plan"));
         assert!(focused.starts_with(&base));
         assert!(focused.contains("focus on the migration plan"));
+    }
+
+    /// A transcript the window can carry is summarized whole.
+    #[test]
+    fn cap_region_leaves_a_fitting_transcript_alone() {
+        let limits = CompactionLimits {
+            keep_recent_tokens: 20_000,
+            window: 200_000,
+        };
+        let head = "a transcript that fits";
+        assert_eq!(cap_region(head, limits), head);
+    }
+
+    /// An oversized region is cut rather than sent: some servers truncate such
+    /// a request instead of rejecting it, which would write a checkpoint that
+    /// never saw most of what it replaced. The newest part is what survives.
+    #[test]
+    fn cap_region_keeps_the_newest_part_of_an_oversized_transcript() {
+        let limits = CompactionLimits {
+            keep_recent_tokens: 1_000,
+            window: 1_000, // a 60% region limit: 600 tokens, 2 400 chars
+        };
+        let head = format!("{}{}", "old ".repeat(2_000), "newest message");
+        let capped = cap_region(&head, limits);
+        assert!(capped.len() < head.len(), "the region was cut");
+        assert!(
+            capped.starts_with("[… "),
+            "the cut is named: {}",
+            &capped[..8]
+        );
+        assert!(
+            capped.ends_with("newest message"),
+            "the newest part is kept"
+        );
+    }
+
+    /// An unknown window says nothing about how large a region may be, so it
+    /// caps nothing.
+    #[test]
+    fn cap_region_caps_nothing_without_a_window() {
+        let limits = CompactionLimits {
+            keep_recent_tokens: 1_000,
+            window: 0,
+        };
+        let head = "x".repeat(10_000);
+        assert_eq!(cap_region(&head, limits), head);
+    }
+
+    /// The summarizer's completion is capped to the room its prompt leaves, so a
+    /// nearly full session is not refused for being too long, and floored so a
+    /// summary is still attempted when it barely fits.
+    #[test]
+    fn the_summarizer_budget_follows_the_window() {
+        let limits = CompactionLimits {
+            keep_recent_tokens: 20_000,
+            window: 200_000,
+        };
+        assert_eq!(limits.checkpoint_tokens(10_000), (8_192, false));
+        assert_eq!(limits.checkpoint_tokens(195_000), (5_000, false));
+        assert_eq!(limits.checkpoint_tokens(199_500), (1_024, true));
+        // Nothing known: the largest checkpoint worth writing.
+        let unknown = CompactionLimits {
+            keep_recent_tokens: 20_000,
+            window: 0,
+        };
+        assert_eq!(unknown.checkpoint_tokens(50_000), (8_192, false));
     }
 
     #[test]

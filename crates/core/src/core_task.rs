@@ -1414,6 +1414,7 @@ pub async fn run(
                         } else {
                             None
                         };
+                        let limits = active_compaction_limits(&ctx);
                         match fork_session(
                             &mut ctx.store,
                             sid,
@@ -1421,6 +1422,7 @@ pub async fn run(
                             summarize,
                             after,
                             summarizer.as_ref(),
+                            limits,
                             &ctx.event_tx,
                         )
                         .await
@@ -1560,12 +1562,13 @@ pub async fn run(
                             continue;
                         };
                         let _ = ctx.event_tx.send(Event::CompactionStarted).await;
+                        let limits = active_compaction_limits(&ctx);
                         let compacted = compact_active_path(
                             &mut ctx.store,
                             sid,
                             &client,
                             &model,
-                            ctx.config.context.keep_recent_tokens,
+                            limits,
                             instruction.as_deref(),
                             None,
                         )
@@ -1617,6 +1620,7 @@ pub async fn run(
                         let Some(sid) = session_id else { continue; };
                         let last_user = s.lock().await.last_user_node()
                             .map(|n| (n.content.clone(), n.attachments.clone()));
+                        let replay_limits = active_compaction_limits(&ctx);
                         match fork_session(
                             &mut ctx.store,
                             sid,
@@ -1624,6 +1628,7 @@ pub async fn run(
                             false,
                             false,
                             None,
+                            replay_limits,
                             &ctx.event_tx,
                         )
                             .await
@@ -2532,6 +2537,7 @@ async fn delete_branch(
 /// a recall. `node: None` walks to the active path's last user prompt
 /// (`/undo`). Returns the recalled content, `None` when there was nothing
 /// to fork.
+#[allow(clippy::too_many_arguments)]
 async fn fork_session(
     store: &mut Store,
     session_id: uuid::Uuid,
@@ -2539,6 +2545,7 @@ async fn fork_session(
     summarize: bool,
     after: bool,
     summarizer: Option<&(ProviderClient, String)>,
+    limits: crate::compaction::CompactionLimits,
     event_tx: &Sender<Event>,
 ) -> Result<Option<String>, String> {
     let stored = store
@@ -2615,7 +2622,7 @@ async fn fork_session(
             return Err("summarization requested without an active provider".into());
         };
         let _ = event_tx.send(Event::CompactionStarted).await;
-        let summary = crate::compaction::summarize(client, model, &head_text, None).await;
+        let summary = crate::compaction::summarize(client, model, &head_text, None, limits).await;
         let _ = event_tx.send(Event::CompactionFinished).await;
         let summary = summary.map_err(|e| format!("summarization failed: {e}"))?;
         // The summary takes the fork point's place in the chain: it hangs
@@ -2695,7 +2702,7 @@ async fn compact_active_path(
     session_id: uuid::Uuid,
     client: &ProviderClient,
     model: &str,
-    keep_recent_tokens: u64,
+    limits: crate::compaction::CompactionLimits,
     instruction: Option<&str>,
     events: Option<&Sender<Event>>,
 ) -> Result<bool, String> {
@@ -2715,7 +2722,8 @@ async fn compact_active_path(
     // The whole path's tool activity sizes the tail: the kept tail is what the
     // next request replays, tool calls and results included.
     let path_records = span_tool_records(&stored, &chain_index, 0..chain.len());
-    let Some(plan) = crate::compaction::select_plan(&path, &path_records, keep_recent_tokens)
+    let Some(plan) =
+        crate::compaction::select_plan(&path, &path_records, limits.keep_recent_tokens)
     else {
         return Ok(false);
     };
@@ -2728,7 +2736,8 @@ async fn compact_active_path(
     if let Some(event_tx) = events {
         let _ = event_tx.send(Event::CompactionStarted).await;
     }
-    let summary = crate::compaction::summarize(client, model, &head_text, instruction).await?;
+    let summary =
+        crate::compaction::summarize(client, model, &head_text, instruction, limits).await?;
     if let Some(event_tx) = events {
         let _ = event_tx.send(Event::CompactionFinished).await;
     }
@@ -3440,7 +3449,7 @@ impl CoreCtx {
         let store_shared = self.store.clone();
         let model_shared = model.clone();
         let worker_usage = worker_set.usage;
-        let keep_recent_tokens = self.config.context.keep_recent_tokens;
+        let limits = compaction_limits(&self.config, catalog_provider.as_ref(), &model);
         let embedding_shared = self.embedding_setup.clone();
         let turn_state_shared = Arc::new(Mutex::new(TurnState {
             attribution: attribution.clone(),
@@ -3484,7 +3493,7 @@ impl CoreCtx {
                     store_shared,
                     model_shared,
                     attribution,
-                    keep_recent_tokens,
+                    limits,
                     worker_usage,
                     embedding_shared,
                     tx,
@@ -3887,7 +3896,7 @@ async fn stream_stream_to_events(
     mut store: Store,
     model: String,
     attribution: shuvarie_db::Attribution,
-    keep_recent_tokens: u64,
+    limits: crate::compaction::CompactionLimits,
     worker_usage: Arc<std::sync::Mutex<shuvarie_llm::TokenUsage>>,
     embedding_setup: Option<EmbeddingSetup>,
     event_tx: Sender<Event>,
@@ -4541,7 +4550,7 @@ async fn stream_stream_to_events(
                         sid,
                         &client,
                         &model,
-                        keep_recent_tokens,
+                        limits,
                         None,
                         Some(&event_tx),
                     )
@@ -5371,6 +5380,12 @@ fn tool_result_tokens(chars: usize) -> u64 {
 /// Build a context budget for the active model from the catalog's known
 /// context length (or the config's fallback) and the `[context]` settings.
 /// Returns `None` when context management is disabled.
+///
+/// Both sizes follow the model's window: the reserve is the one the window
+/// affords (a configured `reserved` replaces it), and the tail is a share of
+/// the window up to a cap (a configured `keep-recent-tokens` is held to that
+/// cap). A fixed twenty thousand tokens is most of a sixty-five-thousand-token
+/// window and a rounding error on a six-hundred-thousand-token one.
 fn context_budget(
     config: &Config,
     provider: Option<&selune::Provider>,
@@ -5379,14 +5394,57 @@ fn context_budget(
     if config.context.disabled {
         return None;
     }
-    let context_length = provider
-        .and_then(|p| crate::catalog::context_length(p, model))
-        .map(|n| n.max(0) as u64)
-        .unwrap_or(config.context.fallback_context_length);
+    let window = request_window(config, provider, model);
+    let reserved = match config.context.reserved {
+        0 => shuvarie_llm::reserve(window, 0),
+        reserved => reserved,
+    };
     Some(
-        shuvarie_llm::ContextBudget::new(context_length)
-            .reserved(config.context.reserved)
-            .tail(config.context.keep_recent_tokens)
+        shuvarie_llm::ContextBudget::new(window)
+            .reserved(reserved)
+            .tail(shuvarie_llm::tail_budget(
+                window,
+                config.context.keep_recent_tokens,
+            ))
             .per_result(tool_result_tokens(config.context.tool_output_max_chars)),
     )
+}
+
+/// The request window `model` is budgeted against: the catalog's context length
+/// for it, or the configured fallback when the catalog does not know it.
+fn request_window(config: &Config, provider: Option<&selune::Provider>, model: &str) -> u64 {
+    provider
+        .and_then(|p| crate::catalog::context_length(p, model))
+        .map(|n| n.max(0) as u64)
+        .unwrap_or(config.context.fallback_context_length)
+}
+
+/// The `[context]` limits one compaction runs under for `model`.
+fn compaction_limits(
+    config: &Config,
+    provider: Option<&selune::Provider>,
+    model: &str,
+) -> crate::compaction::CompactionLimits {
+    let window = request_window(config, provider, model);
+    crate::compaction::CompactionLimits {
+        keep_recent_tokens: shuvarie_llm::tail_budget(window, config.context.keep_recent_tokens),
+        window,
+    }
+}
+
+/// [`compaction_limits`] for the active connection, resolved through the catalog.
+fn active_compaction_limits(ctx: &CoreCtx) -> crate::compaction::CompactionLimits {
+    let providers = crate::catalog::providers();
+    let provider = ctx
+        .connections
+        .active
+        .as_ref()
+        .and_then(|active| crate::catalog::find_provider(&providers, &active.provider));
+    let model = ctx
+        .connections
+        .active
+        .as_ref()
+        .and_then(|active| active.model.as_deref())
+        .unwrap_or_default();
+    compaction_limits(&ctx.config, provider, model)
 }

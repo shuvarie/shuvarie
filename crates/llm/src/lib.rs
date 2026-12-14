@@ -23,6 +23,13 @@ pub use context_policy::{CompactionHook, OVERFLOW_REASON, estimate_text_tokens};
 /// rig's request budget, re-exported so callers of this crate need not name rig.
 pub use riglite::context::Budget as ContextBudget;
 
+/// The budget arithmetic compaction is sized by, re-exported for the same reason:
+/// the trigger, the reserve, the tail, the summarizer's output cap and the
+/// region it may read all follow the model's window rather than a constant.
+pub use riglite::memory::{
+    checkpoint_output_budget, region_limit, reserve, should_compact, tail_budget, usable_window,
+};
+
 pub use error::{LlmError, Result};
 pub use file_change::{
     DiffLine, DiffLineKind, FileChange, PatchFileChange, PatchFileKind, ShellStreams,

@@ -12,6 +12,16 @@ fn provider(id: &str, kind: &str) -> ProviderConfig {
     ProviderConfig::new(id, kind, Some("tok".into()), None)
 }
 
+/// `[context]` limits sized as a 128k-window model would have them: the value a
+/// test names is the tail it asked to keep, and the window is what a catalog
+/// entry for such a model reports.
+fn test_limits(keep_recent_tokens: u64) -> crate::compaction::CompactionLimits {
+    crate::compaction::CompactionLimits {
+        keep_recent_tokens,
+        window: 128_000,
+    }
+}
+
 fn connections_with(providers: &[(&str, &str)]) -> Connections {
     let mut connections = Connections::default();
     for (id, kind) in providers {
@@ -284,7 +294,7 @@ async fn stream_events_forward_and_accumulate_usage() {
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -383,7 +393,7 @@ async fn committed_turn_records_model_use_and_broadcasts() {
             store_shared,
             "ollama-model".into(),
             attribution,
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -478,7 +488,7 @@ async fn committed_turn_persists_the_last_main_request_usage() {
             store_shared,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -544,7 +554,7 @@ async fn stream_error_schedules_turn_retry_and_leaves_session_clean() {
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -650,7 +660,7 @@ async fn stream_done_waits_for_queued_worker_items_to_drain() {
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -785,7 +795,7 @@ async fn worker_events_forward_and_usage_accumulates() {
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -884,7 +894,7 @@ async fn overflow_without_plan_reports_error_without_compaction_events() {
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -980,7 +990,7 @@ async fn spawn_stream_core(
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -1686,7 +1696,7 @@ async fn steered_prompt_cuts_mid_stream_when_armed_between_actions() {
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -1890,7 +1900,7 @@ async fn tool_result_clears_the_pending_call() {
             store,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -2164,7 +2174,7 @@ async fn committed_turn_reports_and_persists_its_meta() {
             store,
             "ollama-model".into(),
             attribution,
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -2273,7 +2283,7 @@ async fn text_runs_seal_at_tool_gaps() {
             store_shared,
             "ollama-model".into(),
             shuvarie_db::Attribution::default(),
-            20_000,
+            test_limits(20_000),
             worker_usage,
             None,
             event_tx,
@@ -2336,7 +2346,7 @@ async fn drive_turn_attempt(
         store.clone(),
         "ollama-model".into(),
         shuvarie_db::Attribution::default(),
-        20_000,
+        test_limits(20_000),
         Arc::new(std::sync::Mutex::new(TokenUsage::default())),
         None,
         event_tx,
@@ -2573,9 +2583,18 @@ async fn fork_session_undo_forks_before_the_last_user_prompt() {
     let (mut store, sid, ids) = chain_session().await;
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
 
-    let prompt = fork_session(&mut store, sid, None, false, false, None, &event_tx)
-        .await
-        .unwrap();
+    let prompt = fork_session(
+        &mut store,
+        sid,
+        None,
+        false,
+        false,
+        None,
+        test_limits(20_000),
+        &event_tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(prompt.as_deref(), Some("two"), "the prompt is recalled");
 
     let stored = store.load_session(sid).await.unwrap();
@@ -2592,9 +2611,18 @@ async fn fork_session_at_an_assistant_node_forks_before_it() {
     let (mut store, sid, ids) = chain_session().await;
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
 
-    let prompt = fork_session(&mut store, sid, Some(ids[1]), false, false, None, &event_tx)
-        .await
-        .unwrap();
+    let prompt = fork_session(
+        &mut store,
+        sid,
+        Some(ids[1]),
+        false,
+        false,
+        None,
+        test_limits(20_000),
+        &event_tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(prompt.as_deref(), Some("r1"), "the reply is recalled");
     let stored = store.load_session(sid).await.unwrap();
     assert_eq!(
@@ -2609,9 +2637,18 @@ async fn fork_session_at_a_user_node_forks_before_it() {
     let (mut store, sid, ids) = chain_session().await;
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
 
-    let prompt = fork_session(&mut store, sid, Some(ids[2]), false, false, None, &event_tx)
-        .await
-        .unwrap();
+    let prompt = fork_session(
+        &mut store,
+        sid,
+        Some(ids[2]),
+        false,
+        false,
+        None,
+        test_limits(20_000),
+        &event_tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(prompt.as_deref(), Some("two"), "the prompt is recalled");
     let stored = store.load_session(sid).await.unwrap();
     assert_eq!(
@@ -2626,9 +2663,18 @@ async fn fork_session_at_the_root_prompt_starts_over() {
     let (mut store, sid, ids) = chain_session().await;
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
 
-    let prompt = fork_session(&mut store, sid, Some(ids[0]), false, false, None, &event_tx)
-        .await
-        .unwrap();
+    let prompt = fork_session(
+        &mut store,
+        sid,
+        Some(ids[0]),
+        false,
+        false,
+        None,
+        test_limits(20_000),
+        &event_tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(prompt.as_deref(), Some("one"));
     let stored = store.load_session(sid).await.unwrap();
     assert_eq!(
@@ -2662,6 +2708,7 @@ async fn fork_session_at_a_summary_node_walks_to_it() {
         false,
         false,
         None,
+        test_limits(20_000),
         &event_tx,
     )
     .await
@@ -2695,9 +2742,18 @@ async fn fork_session_after_a_turn_walks_to_the_reply() {
         .unwrap();
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
 
-    let prompt = fork_session(&mut store, sid, Some(ids[1]), false, true, None, &event_tx)
-        .await
-        .unwrap();
+    let prompt = fork_session(
+        &mut store,
+        sid,
+        Some(ids[1]),
+        false,
+        true,
+        None,
+        test_limits(20_000),
+        &event_tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(prompt, None, "walk-to forks recall nothing");
     let stored = store.load_session(sid).await.unwrap();
     assert_eq!(
@@ -2724,9 +2780,18 @@ async fn fork_session_without_summarizer_errors_on_summarize() {
     let (mut store, sid, ids) = chain_session().await;
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
 
-    let err = fork_session(&mut store, sid, Some(ids[2]), true, false, None, &event_tx)
-        .await
-        .unwrap_err();
+    let err = fork_session(
+        &mut store,
+        sid,
+        Some(ids[2]),
+        true,
+        false,
+        None,
+        test_limits(20_000),
+        &event_tx,
+    )
+    .await
+    .unwrap_err();
     assert!(
         err.contains("without an active provider"),
         "unexpected error: {err}"
@@ -2746,9 +2811,18 @@ async fn fork_session_undo_on_a_root_only_session_starts_over() {
         .unwrap();
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<Event>(8);
 
-    let prompt = fork_session(&mut store, sid, None, false, false, None, &event_tx)
-        .await
-        .unwrap();
+    let prompt = fork_session(
+        &mut store,
+        sid,
+        None,
+        false,
+        false,
+        None,
+        test_limits(20_000),
+        &event_tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(prompt.as_deref(), Some("only"));
     let stored = store.load_session(sid).await.unwrap();
     assert_eq!(

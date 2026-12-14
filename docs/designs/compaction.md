@@ -1,0 +1,319 @@
+# Compaction: from splice-and-summarize to budgeted checkpoints
+
+Today our compaction is one operation: walk back from the newest message until
+`keep_recent_tokens` is met, floor the tail at four messages, serialize the head,
+have a model summarize it, then **rewrite the message tree** — append a
+`summary`-flagged row, reparent the first tail message under it, and reset the
+active leaf to the old tip. The summary is lossy, irreversible, and sized from a
+constant that is wrong for most models.
+
+Crush's `internal/compaction` solves the same problem with seven decisions we do
+not make. This document adopts them, in an order where each phase ships on its
+own and can be reverted on its own.
+
+## Where we are
+
+| # | Behaviour | Evidence | Consequence |
+| --- | --- | --- | --- |
+| 1 | Tail is a flat `keep_recent_tokens` (default 20 000) | `crates/config/src/lib.rs:792`, `crates/core/src/compaction.rs:87` | 3 % of a 600 k window, 44 % of a 65 k one. A rounding error on large models, most of the budget on small ones |
+| 2 | No ceiling on the kept tail, no share invariant | `compaction.rs:103-124` | A small-history overflow keeps 4 messages and summarizes 3: the checkpoint replaces less than it keeps |
+| 3 | Cut is chosen by token walk + message-count floor, not by turns | `compaction.rs:93`, `MIN_TAIL_MESSAGES = 4` | The kept tail routinely starts mid-turn: the model resumes on an assistant reply whose user request is already summarized |
+| 4 | Summarizer request is unbudgeted | `compaction.rs:314-328` (`context_budget: None`, no `max_turns`/token cap) | A summarizer on a nearly-full session is rejected for being too long — the failure compaction exists to prevent |
+| 5 | Region is sent whole | `core_task.rs:2727` | Providers that truncate rather than reject silently write a checkpoint that never saw most of what it replaced |
+| 6 | Compaction rewrites the tree | `core_task.rs:2735-2749` | No undo, no preview, no way back to the exact text; the only recovery is navigating a branch, and the model gets no pointer |
+| 7 | Summary carries no machine-readable provenance | `append_summary` (`crates/db/src/store.rs:768`) | Counts and "what was replaced" exist only as prose the next summarizer re-summarizes |
+| 8 | Stale tool output is only capped, never pruned | `crates/llm/src/context_policy.rs:126`, `tool_output_max_chars: 16_000` | Every result is truncated to 16 k chars forever; nothing reclaims the ones that stopped mattering |
+| 9 | Token measure is `chars/4` over text plus tool records | `crates/llm/src/context_policy.rs:36`, `compaction.rs:106` | No framing cost per call/result, no image cost, no measured system-prompt/tool overhead |
+| 10 | `riglite`'s `TrimPlan` silently drops the oldest messages when stubbing is not enough | `vendor/riglite/src/context/trim.rs:65` | A second, unreported rewrite path that the tree does not record and no event surfaces |
+
+What already works and should not be touched: measured trigger from
+`last_usage` (`core_task.rs:3171`), the reactive overflow path with
+`MAX_OVERFLOW_RETRIES` and turn replay (`core_task.rs:1892`, `4499-4560`), the
+`<read-files>`/`<modified-files>` ground truth derived from tool records
+(`compaction.rs:218`), and `/compact <instruction>` focus (`compaction.rs:48`).
+
+## The seven rules
+
+**R1 — Size everything from the usable window, not from constants.**
+`usable = max(window − overhead, window / 2)`; `overhead` is *measured* as
+`reported_prompt_tokens − estimated_messages`, capped at 50 % of the window and
+ignored when either side is unknown. Tail = 15 % of usable (floor 4 096); a
+configured tail is an override capped at 25 %. Reserve = 20 % of the window, or
+20 k above 200 k, extended to the pending `max_tokens` capped at 25 %.
+
+**R2 — The summarizer call is a request like any other.**
+`max_tokens` clamped to `[1 024, 8 192] ∩ (window − prompt)`, with a `tight`
+flag logged when even the floor does not fit. The region handed to it is capped
+at 60 % of usable; beyond that, summarize the *pruned* view instead of a region
+the provider would truncate.
+
+**R3 — The cut respects turns, a ceiling, and a share.**
+Prefer a user-turn boundary; widen backwards for `min_tail_turns = 2` only while
+under the ceiling (`2 × tail`); never let the tail exceed 50 % of the transcript
+being compacted; when one oversized turn blows the ceiling, cut inside it at a
+safe boundary and record that (`split_turn`), reporting `over_ceiling` when even
+that fails.
+
+**R4 — The checkpoint carries provenance the model never writes.**
+A generated footer — replaced/kept counts, token estimates, the spill path —
+appended after generation, stripped before a later merge, and re-parsed for
+display. The model is told to point at the file, not to quote it.
+
+**R5 — Compaction is a projection over history, not a rewrite of it.**
+The session stores `summary_id` + `summary_cut_id`; the send view is rebuilt as
+`[checkpoint] + rows[cut..]`. The tree is left alone, so undo is a pointer write,
+preview is a row that may be deleted, and a dangling pointer falls back to the
+full transcript rather than a fragment.
+
+**R6 — Prune stale tool output before compacting.** A view-only pass that
+replaces old tool-result bodies with a one-line skeleton (call kept, so the model
+can re-run it), protecting the last two turns, a token window, and tools whose
+output cannot be re-derived. Storage untouched. Advance in fixed-size batches so
+the sent prefix stays byte-identical and the prompt cache survives.
+
+**R7 — The deterministic part of the checkpoint is not model prose.**
+Crush builds a memory ledger with a small model per turn. We already hold the
+data it reconstructs: `tool_records` carry file changes, commands, exit status,
+and durations. Render an appendix from those — files modified, commands run and
+how they ended, open todos — and let the model narrate only what the records
+cannot say.
+
+## Riglite already had most of this
+
+`vendor/riglite/src/memory/compaction.rs` is 1 590 lines of compaction machinery
+that nothing in `crates/` imports — `grep CompactionPolicy` over our crates
+returns no matches. It already provides:
+
+| What | Where | Gap against Crush |
+| --- | --- | --- |
+| `cut_at` — token walk that never splits a call from its result | `compaction.rs:184` | No turn boundary, ceiling, share, or split-turn reporting |
+| `keep_recent` = `min(20 000, input_limit / 4)` | `compaction.rs:403` | A flat floor, not a share of the window |
+| `Summarizer::request` — region sizing, `AFTER_OVERFLOW`, snippets | `compaction.rs:1086` | `summary_tokens: 32 000` is 4× the useful cap; reserve is a constant |
+| `ClearToolOutputs` — placeholder for stale tool output | `compaction.rs:1333` | No protected turns/tools, no batching, drops error text |
+| `SummaryState` + `TrackArgument` — tracked tool arguments carried across compactions | `compaction.rs:39`, `:126` | — |
+| `apply_summary` / `undo_summary` / `Compacted` | `compaction.rs:577` | Coupled to `Conversation`'s log, not our message tree |
+
+So P0 and P2 below belong **in the fork**, not in a new `crates/llm` module, and
+P5 and the tracked-file lists of P3 should reuse what is there rather than
+re-derive it. Our `<read-files>`/`<modified-files>` lists are `TrackArgument`
+reimplemented.
+
+## Phases
+
+Each phase is independently shippable and revertable. P0–P3 need no schema
+change.
+
+### P0 — One shared budget module — **done in the fork**
+
+`vendor/riglite/src/memory/compaction/budget.rs`, re-exported from
+`riglite::memory`: Crush's `compaction.go` arithmetic, in integers rather than
+floats.
+
+- `overhead(reported, estimated_messages, window) -> u64`
+- `usable_window(window, overhead) -> u64`
+- `tail_budget(window, configured) -> u64` and `tail_ceiling(tail) -> u64`
+- `reserve(window, max_output_tokens) -> u64`
+- `should_compact(used, window, max_output_tokens) -> bool`
+- `checkpoint_output_budget(window, prompt, model_default) -> (u64, bool)`
+- `region_limit(window) -> u64`
+- `ModelSpec::request_window()` — the input limit when the provider caps it
+  below the window, which is what a request may actually send
+
+Twelve tests port Crush's numeric cases (`TestTailBudget`, `TestOverhead`,
+`TestUsableWindow`, `TestReserve`, `TestShouldCompact`,
+`TestCheckpointOutputBudget`) across 65 536, 128 000, 200 000, 600 000 and an
+unknown window.
+
+Still to do in shuvarie: re-export from `crates/llm` and use it — see P1.
+
+### P1 — Wire the trigger and the summarizer budget — **done**
+
+- `CompactionHook` takes the model's **window** and the reserve, and its stop
+  test is `window - used <= reserve` (`crates/llm/src/context_policy.rs`). A
+  configured reserve replaces the derived one; `with_max_output_tokens` lets a
+  caller fold the pending completion in (`should_compact(window, max_out)`),
+  and an unknown window never stops. The old test subtracted the preamble as
+  well as the reserve, double-counting a system prompt the measured usage
+  already includes; that is gone.
+- `context_budget()` (`core_task.rs`) sizes `reserved` from `reserve(window, 0)`
+  unless configured, and the tail from `tail_budget(window, configured)` — never
+  a bare `0` into `Budget::tail`, which means "keep nothing" there.
+- `compaction::summarize` takes `CompactionLimits { keep_recent_tokens, window }`:
+  the region is cut to `region_limit(window)` keeping its newest part, and the
+  request asks for `checkpoint_output_budget(window, prompt, 0)` tokens through
+  the new `WorkerRequest::max_tokens`.
+- Config: `reserved` and `keep-recent-tokens` default to `0` = size from the
+  window; `ContextConfig::usable` is gone, because under auto sizing it would
+  have returned the whole window.
+
+Tests: the reserve follows the window; a configured reserve replaces it; an
+unknown window never triggers; a pending completion moves the trigger; the
+summarizer budget follows the window and is floored when tight; an oversized
+region keeps its newest part and an unknown window caps nothing.
+
+### P2 — The planner — **done in the fork**
+
+`vendor/riglite/src/memory/compaction/plan.rs`: `plan_cut(messages, from, policy,
+counter) -> Option<WindowCut>`, with `CutPolicy` (`new`, `from_spec`,
+`min_tail_turns`, `max_tail_tokens`, `ceiling`) and `WindowCut` (`index`,
+`summarized`, `kept`, `kept_tokens`, `split_turn`, `ceiling`, `over_ceiling`).
+
+- one prefix-sum pass, not a per-candidate walk;
+- snap forward to a user-message boundary, widen backwards for `min_tail_turns`
+  under the ceiling;
+- ceiling = `min(2 × tail, 50 % of the span)`, enforced as a post-condition:
+  if the snapped cut keeps more, cut forward to the next boundary under it;
+- `split_turn` when that boundary is not a user message; `over_ceiling` when no
+  boundary fits.
+
+**Adapted from Crush: `safeCuts`.** Theirs tracks pending tool-call ids because
+a call and its result are separate messages. In riglite they are separate too,
+so the pending-set walk is ported — but `starts_turn` had to be narrowed: this
+format answers a reply's calls in user messages of their own, so a bare
+`Message::User` test would make every tool exchange a turn boundary and the turn
+floor meaninglessly easy to meet.
+
+**Not applicable to shuvarie:** our request view expands each stored assistant
+row into its calls and results as one unit (`session.rs:718`), so any row
+boundary is already safe. If `select_plan` switches to this planner, pass
+row-atomic messages and the pairing invariant holds for free.
+
+Wired as `CompactionPolicy::cut_policy(spec)` and `windowed_cut(messages, from,
+spec)`, beside the existing `cut` — additive, so the 985-line suite that pins
+`cut_at` is untouched.
+
+Tests: turn-boundary preference; the floor cannot break the ceiling; the share
+invariant (`summarized >= kept`); an oversized turn splits rather than
+swallowing the budget; a single oversized message reports `over_ceiling`; a
+transcript that already fits is left alone; `from` folds the earlier summary in;
+a tool result is not a turn boundary; the pairing invariant as a property over
+three session shapes at four tail budgets.
+
+### P3 — Checkpoint artifact
+
+- `compaction::Info { replaced_messages, replaced_tokens, kept_messages,
+  kept_tokens, transcript_path, observed }` with `render`, `parse`, and `body`
+  (strip), mirroring `checkpoint.go:42-130`. Append after generation so it never
+  interleaves with streaming deltas; strip on merge so counts are not
+  re-summarized.
+- Spill the displaced head under `shuvarie_config::data_dir()`
+  (`crates/config/src/lib.rs:3393`, `$XDG_DATA_HOME/shuvarie/compaction/<session>/`),
+  one file per checkpoint, 4 MB cap dropping oldest, 5 kept, sanitized path
+  components so a session id cannot traverse. Best-effort: on failure the footer
+  simply carries no path.
+- Prompt: pass the previous checkpoint as its own `<previous_checkpoint>`
+  section (footer stripped) with "carry forward everything that still matters,
+  do not compress it into a shorter restatement", instead of today's
+  `### Assistant (prior summary)` transcript role. Add the Technical Context /
+  rejected-approaches / exact-identifiers rules from `templates/summary.md`.
+- Tell the model to `read_file` the spill path for exact quotes rather than
+  guessing.
+
+Tests: footer round-trips through parse; `body` strips; a merged summary does
+not contain the previous footer; spill respects the byte cap by dropping oldest;
+traversal is refused (`sanitize`); a failed write leaves the checkpoint valid.
+
+### P4 — Compaction becomes a projection
+
+The one structural change. Sequence it last of the mandatory phases, and only
+after P1–P3 have proven the smaller pieces.
+
+1. Migration `crates/db/toasty/migrations/<ts>_session_compaction_pointers.sql`:
+   `summary_id`, `summary_cut_id`, `prev_summary_id`, `prev_cut_id` — all
+   nullable, additive. Update `Session` (`model.rs:197`), `StoredSession`,
+   `session_file.rs` export/import.
+2. `compact_active_path` (`core_task.rs:2693`): append the summary row, write
+   the four pointers, **do not reparent and do not move the leaf**.
+3. `Session::from_stored` (`session.rs:295`) and `history_for_send_until`
+   (`session.rs:690`): build the view as `[checkpoint] + rows[cut..]`, injecting
+   the checkpoint even though it is not on the chain. Missing summary or cut row
+   → full transcript, never a fragment.
+4. `/uncompact` → `Command::RestoreCompaction`, restoring the prev pointers and
+   deleting the now-unused row.
+5. Fork (`Command::ForkSession`, `core_task.rs:1390`): a fork inherits the
+   pointers when the fork point is at or after the cut, and clears them
+   otherwise. A fork-with-summary keeps using the tree — it genuinely is a new
+   branch — and its prefix summary must not be mistaken for a checkpoint, so the
+   view rebuild keys on the session pointers only.
+
+Tests to update: `from_stored_walks_the_active_path_from_the_leaf`,
+`history_for_send_stops_at_the_newest_summary`,
+`from_stored_skips_summary_rows_and_pre_summary_usage_for_last_usage`. New:
+projection ordering (checkpoint leads, tail follows), dangling cut sends
+everything, undo restores exactly what was sent before, fork inheritance both
+ways.
+
+Risk: this is the only phase that can wrong-view a conversation. Gate it behind
+the pointer being present, keep the splice code path until P4 has shipped one
+release, and make the fallback the full transcript.
+
+### P5 — Prune pass
+
+Extend riglite's `ClearToolOutputs` (`compaction.rs:1333`) rather than writing a
+new pass: it already replaces stale tool output with a placeholder and leaves
+the call, storage untouched. What it lacks is Crush's policy, and each is a
+small addition:
+
+- skeleton = `[tool output pruned: <name>; ~<tokens> tokens, <lines> lines]`,
+  keeping the first line of an error and any spill pointer — today's
+  placeholder says neither what ran nor how much went;
+- `protect_turns`, `protected_tools`, `minimum_reclaim` and `start_ratio`: fire
+  only above ~60 % of the window, protect the last `min_tail_turns` and the
+  tools whose output cannot be re-derived (`question`, `skill`, `todo`);
+- advance in `minimum_reclaim`-sized batches so the sent prefix stays
+  byte-identical between turns and the prompt cache survives;
+- `select_plan` measures the pruned span, so the tail budget is spent on what
+  the next request actually carries.
+
+Config: `prune-tool-results` (default true).
+
+Tests: stale output replaced with the call kept; recent turns untouched; error
+line survives; idempotent; batching keeps the prefix identical
+(`view1 == view2[..len(view1)]`); disabled is a no-op.
+
+This phase should also settle item 10 above: either teach `TrimPlan` to report
+what it dropped (an event the pane can show) or confine it to the tail it is
+told to keep and let pruning do the reclaiming. A silent drop of the oldest
+messages has the same effect as a checkpoint with none of its provenance.
+
+### P6 — Deterministic appendix (optional)
+
+Render the parts of a checkpoint that need no model from `tool_records` and the
+todo state: files modified with change kind, commands run with exit status, open
+todos. Attach verbatim to every checkpoint, so it survives generations of
+summaries. This is Crush's ledger idea without the per-turn model call and
+without its opt-in flag. Only if P3's footer proves too thin in practice.
+
+## Config surface
+
+| Key | Today | After | Notes |
+| --- | --- | --- | --- |
+| `context.keep-recent-tokens` | 20 000, absolute | `0` = auto (15 % of the window, floor 4 096, cap 25 %); set = override | saved configs keep their explicit value |
+| `context.reserved` | 20 000, subtracted | `0` = auto (`reserve()`); set = replaces | |
+| `context.prune-tool-results` | — | `true` | new |
+| `context.tool-output-max-chars` | 16 000 | unchanged | becomes the hard per-result ceiling; pruning is the graduated layer |
+
+## What we deliberately do not copy
+
+- **`safeCuts`** — our tool activity is row-atomic (P2).
+- **Preview across a wire** — their `Preview` travels proto → server → backend →
+  coordinator → workspace → client only because the TUI is a separate process.
+  Ours is in-process: staging `/compact` for confirmation is an event and a
+  modal, not a protocol. Deferred; the pointer work in P4 makes it cheap later.
+- **A per-turn memory ledger** — one small-model call per turn is a real cost,
+  and P6 gets most of the benefit from data we already store.
+- **Their `chars/4` estimator** — inherited only because we have nothing better
+  today. If a provider exposes a token-count endpoint, prefer it.
+
+## Open questions
+
+1. **P4 now or after a release?** It is the phase that pays for itself across
+   undo, preview, and dangling-safety, but it is also the only one that can
+   wrong-view a conversation.
+2. **Spill location and retention** — per-session under the data dir, 5 files ×
+   4 MB. Confirm that is acceptable disk use, or drop to 3.
+3. **Checkpoint role** — Crush sends the checkpoint as a `user` turn. We
+   currently send it as an `assistant` row and have tests on that. Changing it is
+   a separate decision with its own provider-compatibility evidence.
+4. **Does `/compact` need a preview modal**, or is fire-and-forget with the new
+   footer enough?

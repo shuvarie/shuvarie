@@ -944,6 +944,7 @@ async fn worker_via(
         activity_tx,
         usage,
         req.max_turns,
+        req.max_tokens,
         file_hook,
     )
     .await
@@ -1034,9 +1035,10 @@ fn agent_with_tools(
             let cap = result_cap(&budget);
             let policy = match seed_usage {
                 Some(seed) => {
-                    crate::CompactionHook::new(budget.allowed(), cap).seeded(seed, budget.window())
+                    crate::CompactionHook::new(budget.window(), budget.reserved_tokens(), cap)
+                        .seeded(seed, budget.window())
                 }
-                None => crate::CompactionHook::new(budget.allowed(), cap),
+                None => crate::CompactionHook::new(budget.window(), budget.reserved_tokens(), cap),
             };
             builder.add_hook(seeded).add_hook(policy)
         }
@@ -1071,9 +1073,18 @@ async fn run_worker_agent(
     activity_tx: tokio::sync::mpsc::Sender<StreamItem>,
     usage: std::sync::Arc<std::sync::Mutex<crate::TokenUsage>>,
     max_turns: usize,
+    // The completion the request asks for, when the caller set one: a
+    // summarizer caps its own output so a nearly full session is not refused
+    // for being too long, which is the failure compaction exists to prevent.
+    max_tokens: Option<u64>,
     file_hook: FileChangeHook,
 ) -> std::result::Result<String, String> {
-    let mut stream = agent.prompt(prompt).max_turns(max_turns).stream();
+    let runner = agent.prompt(prompt).max_turns(max_turns);
+    let runner = match max_tokens {
+        Some(tokens) => runner.max_tokens(tokens),
+        None => runner,
+    };
+    let mut stream = runner.stream();
 
     let mut turn_text = TurnText::default();
     let mut usage_aggregate = crate::TokenUsage::default();
@@ -2055,6 +2066,7 @@ mod tests {
                 activity_tx,
                 usage,
                 2,
+                None,
                 file_hook,
             ));
 

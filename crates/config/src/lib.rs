@@ -774,9 +774,10 @@ fn default_max_turns() -> usize {
 /// Context-window management: bounds the input tokens sent to the LLM. The
 /// budget drives two layers — a per-call mechanical trim (forecast-driven,
 /// cheap and recoverable) and the LLM prompt compaction, which triggers only
-/// on measured usage: the last completed request's real input cost crossing
-/// `context_length - reserved`. A genuine overflow that slips past the
-/// trigger is still caught reactively when the provider rejects the request.
+/// on measured usage: the last completed request's real input cost leaving less
+/// than the reserve free, where the reserve follows the model's window unless
+/// `reserved` names one. A genuine overflow that slips past the trigger is
+/// still caught reactively when the provider rejects the request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextConfig {
     /// Stored inverted in the file as `disabled #true`; defaults to enabled.
@@ -784,7 +785,7 @@ pub struct ContextConfig {
 
     /// Tokens reserved for the model's reply and a safety buffer. The input
     /// budget is `context_length - reserved`; prompt compaction triggers once
-    /// the measured input cost crosses it.
+    /// the measured input cost leaves less than it free.
     pub reserved: u64,
 
     /// Tokens kept verbatim as the "tail" when trimming older messages (both
@@ -809,19 +810,12 @@ impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             disabled: false,
-            reserved: 20_000,
-            keep_recent_tokens: 20_000,
+            reserved: 0,
+            keep_recent_tokens: 0,
             tool_output_max_chars: 16_000,
             tool_output_max_bytes: 50_000,
             fallback_context_length: 128_000,
         }
-    }
-}
-
-impl ContextConfig {
-    /// Usable input-token budget for the given model context length.
-    pub fn usable(&self, context_length: u64) -> u64 {
-        context_length.saturating_sub(self.reserved)
     }
 }
 

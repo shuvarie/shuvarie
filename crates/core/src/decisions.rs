@@ -558,6 +558,7 @@ impl Decisions {
             usage: std::sync::Arc::new(std::sync::Mutex::new(TokenUsage::default())),
             max_turns: 1,
             context_budget: None,
+            max_tokens: None,
         };
         let reply = client.run_worker(&request).await?;
         // The answer is already in hand: close first so the drain is bounded by
