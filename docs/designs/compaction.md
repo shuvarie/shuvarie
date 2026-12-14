@@ -208,29 +208,38 @@ with a 1 000-token tail; an oversized turn is split rather than swallowed; a
 single oversized reply reports `over_ceiling`; a head of only the previous
 summary reports nothing to compact.
 
-### P3 — Checkpoint artifact
+### P3 — Checkpoint artifact — **done**
 
-- `compaction::Info { replaced_messages, replaced_tokens, kept_messages,
-  kept_tokens, transcript_path, observed }` with `render`, `parse`, and `body`
-  (strip), mirroring `checkpoint.go:42-130`. Append after generation so it never
-  interleaves with streaming deltas; strip on merge so counts are not
-  re-summarized.
-- Spill the displaced head under `shuvarie_config::data_dir()`
-  (`crates/config/src/lib.rs:3393`, `$XDG_DATA_HOME/shuvarie/compaction/<session>/`),
-  one file per checkpoint, 4 MB cap dropping oldest, 5 kept, sanitized path
-  components so a session id cannot traverse. Best-effort: on failure the footer
-  simply carries no path.
-- Prompt: pass the previous checkpoint as its own `<previous_checkpoint>`
-  section (footer stripped) with "carry forward everything that still matters,
-  do not compress it into a shorter restatement", instead of today's
-  `### Assistant (prior summary)` transcript role. Add the Technical Context /
-  rejected-approaches / exact-identifiers rules from `templates/summary.md`.
-- Tell the model to `read_file` the spill path for exact quotes rather than
-  guessing.
+- **Footer.** `compaction::Info { replaced_messages, replaced_tokens, kept_messages,
+  kept_tokens, transcript }` renders `<compaction_info …>` with the counts as
+  attributes, which a program reads, and again as sentences, which the model
+  reads. It is appended after generation so it can never interleave with
+  streaming deltas, and `body()` strips it before a later compaction folds the
+  summary in — otherwise the merge re-summarizes counts that describe the
+  previous generation.
+- **Spill.** `compaction::transcript` writes the displaced region under
+  `data_dir()/compaction/<session>/<ts>-<seq>.txt`: 4 MB cap keeping the newest
+  part, the newest 5 regions kept, one path component per session id so an id
+  cannot traverse, and best-effort throughout — a region that cannot be written
+  leaves the footer without a path rather than failing the compaction.
+- **Prompt.** The previous checkpoint is passed as its own `<previous_checkpoint>`
+  section with “carry forward everything in it that still matters … do not
+  compress it into a shorter restatement”, instead of appearing as just another
+  `### Assistant (prior summary)` transcript block. The format gained
+  `## Decisions and Rejections` (a decision with why, an approach with why it was
+  dropped), a quoted-constraints rule, and an exact-identifier rule; the spill
+  path is named so the model looks a quote up rather than guessing at it.
+- **`over_ceiling` surfaced.** A tail that could not be shrunk under its ceiling
+  emits `Event::CompactionNotice`, shown as the session status line and printed
+  by the headless runner. Without it a checkpoint that honored no budget looked
+  clean, and the next turn simply compacted again.
 
-Tests: footer round-trips through parse; `body` strips; a merged summary does
-not contain the previous footer; spill respects the byte cap by dropping oldest;
-traversal is refused (`sanitize`); a failed write leaves the checkpoint valid.
+Tests: the footer names the region and the file; it is stripped before a merge
+and an unterminated one is left alone; a region is written where the footer can
+name it; an oversized region keeps its newest part; a session keeps only its
+newest five; a session id cannot escape the data directory; a missing data
+directory yields no pointer; and the manual-compaction test now asserts the row
+carries prose *plus* a footer whose body is what a later merge reads.
 
 ### P4 — Compaction becomes a projection
 

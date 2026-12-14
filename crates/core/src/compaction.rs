@@ -25,7 +25,13 @@ use shuvarie_db::{MsgRole, StoredMessage};
 use shuvarie_llm::FileChange;
 use shuvarie_llm::ProviderClient;
 
+use std::path::Path;
+
 use crate::tool_record::ToolRecord;
+
+mod transcript;
+
+pub use transcript::write as write_transcript;
 
 const TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
 const TOOL_ARGS_MAX_CHARS: usize = 500;
@@ -80,28 +86,153 @@ assistant replies, and tool activity) that no longer fits in the model's \
 context window. Produce a concise structured summary so the assistant can \
 continue working without the full history. Use this format:\n\n\
 ## Objective\nWhat the user asked for and the current goal.\n\n\
-## Important Details\nKey facts, decisions, constraints, and context discovered.\n\n\
-## Work State\nWhat has been done so far, files changed, commands run, and their results.\n\n\
-## Next Move\nWhat remains to be done and the immediate next step.\n\n\
+## Important Details\nKey facts, constraints, and context discovered. Quote a constraint \
+the user stated rather than paraphrasing it.\n\n\
+## Work State\nWhat has been done so far, files changed, commands run, and their results. \
+Move finished work out of what remains.\n\n\
+## Decisions and Rejections\nEach decision that still governs the work, with why it was made, and each \
+approach that was tried and dropped, with why it was dropped. A successor that \
+reopens a rejected approach is the failure this summary exists to prevent.\n\n\
+## Next Move\nWhat remains to be done and the immediate next step, specifically enough to \
+act on.\n\n\
 ## Relevant Files\nPaths of files that were read or modified, with a one-line note each.\n\n\
 The transcript may include tool-activity lines ([tool (worker) status] followed \
 by truncated output) and may end with <read-files> and <modified-files> \
 sections listing the files actually read or modified in the span — ground \
 the Relevant Files section in those lists.\n\n\
+Keep exact identifiers: file paths, symbol and function names, commands, error \
+strings, and configuration keys, copied character for character. Never guess \
+that a step succeeded, and never soften an uncertainty to sound finished — \
+\"unclear whether that was verified\" beats a confident wrong answer.\n\n\
 Keep the summary concise and information-dense. Do not include full file \
 contents or tool outputs — reference them by path and line where relevant.";
 
+/// The machine-written footer a checkpoint carries: what it replaced, what it
+/// kept, and where the displaced text went.
+///
+/// Counts and the path are generated rather than model-written, so a reader —
+/// and the model itself — can trust them. [`body`] strips the footer before a
+/// later compaction folds the summary in, so bookkeeping is never re-summarized.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Info {
+    /// Messages the checkpoint stands in for.
+    pub replaced_messages: usize,
+    /// Their estimated size.
+    pub replaced_tokens: u64,
+    /// Messages still following verbatim.
+    pub kept_messages: usize,
+    /// Their estimated size.
+    pub kept_tokens: u64,
+    /// Where the replaced text was kept, when it could be.
+    pub transcript: Option<std::path::PathBuf>,
+}
+
+/// What a checkpoint's footer opens with.
+const INFO_OPEN: &str = "<compaction_info";
+/// What it closes with.
+const INFO_CLOSE: &str = "</compaction_info>";
+
+impl Info {
+    /// The footer, without any surrounding model output.
+    ///
+    /// The counts appear twice on purpose: as attributes, which a program
+    /// reads, and as sentences, which the model reads. Neither has to infer from
+    /// the other.
+    pub fn render(&self) -> String {
+        let mut open = format!(
+            "{INFO_OPEN} replaced_messages=\"{}\" replaced_tokens=\"{}\" kept_messages=\"{}\" \
+             kept_tokens=\"{}\"",
+            self.replaced_messages, self.replaced_tokens, self.kept_messages, self.kept_tokens
+        );
+        let mut lines = vec![format!(
+            "This checkpoint replaces {} earlier messages (~{} tokens).",
+            self.replaced_messages, self.replaced_tokens
+        )];
+        if let Some(path) = &self.transcript {
+            open.push_str(&format!(" transcript_path=\"{}\"", path.display()));
+        }
+        if self.kept_messages > 0 {
+            lines.push(format!(
+                "The {} most recent messages (~{} tokens) were not summarized and follow verbatim.",
+                self.kept_messages, self.kept_tokens
+            ));
+        }
+        if let Some(path) = &self.transcript {
+            lines.push(format!(
+                "Full text of the replaced region: {}",
+                path.display()
+            ));
+            lines.push(
+                "When you need an exact quote, error message, or file body from before this \
+                 checkpoint, read that file instead of guessing at it."
+                    .to_string(),
+            );
+        }
+        format!("{open}>\n{}\n{INFO_CLOSE}", lines.join("\n"))
+    }
+}
+
+/// `summary` without the footer [`Info::render`] wrote.
+///
+/// A later compaction merges the earlier summary as prior context; leaving the
+/// footer in would have it re-summarize counts and a path that describe the
+/// previous generation rather than the current one.
+pub fn body(summary: &str) -> &str {
+    let Some(start) = summary.find(INFO_OPEN) else {
+        return summary;
+    };
+    if summary
+        .get(start..)
+        .and_then(|rest| rest.find(INFO_CLOSE))
+        .is_none()
+    {
+        return summary;
+    }
+    // The footer is written last, so the body is everything before it.
+    summary.get(..start).unwrap_or_default().trim_end()
+}
+
+/// `text` with its footer stripped as an owned string, for a caller that needs
+/// to keep it past the summary it came from.
+pub fn body_owned(text: &str) -> String {
+    body(text).to_string()
+}
+
+/// Everything a checkpoint request is built from beyond the transcript itself.
+pub struct CheckpointContext<'a> {
+    /// Sizes the request is budgeted against.
+    pub limits: CompactionLimits,
+    /// What a manual `/compact <instruction>` asked to foreground.
+    pub instruction: Option<&'a str>,
+    /// The previous checkpoint's prose, its footer already stripped: folded in
+    /// as prior context so its coverage carries into this summary.
+    pub previous: Option<&'a str>,
+    /// Where the replaced text was kept, when it could be.
+    pub transcript: Option<&'a Path>,
+}
+
 /// The summarizer's system preamble: the built-in summary format, plus the
-/// user's focus instruction when one was given (`/compact <instruction>`).
-fn summary_preamble(instruction: Option<&str>) -> String {
+/// user's focus instruction when one was given (`/compact <instruction>`) and the
+/// previous checkpoint when there is one.
+fn summary_preamble(ctx: &CheckpointContext<'_>) -> String {
     let mut preamble = SUMMARY_PREAMBLE.to_string();
-    if let Some(instruction) = instruction {
+    if let Some(instruction) = ctx.instruction {
         preamble.push_str(
             "\n\nThe user asked for this compaction to focus on the following. \
-             Weight it in every section, and keep the detail it asks for even \
-             at the cost of brevity:\n\n",
+             Weight it in every section, keep the detail it asks for even at the \
+             cost of brevity, and keep every constraint and rejected approach \
+             the transcript recorded:\n\n",
         );
         preamble.push_str(instruction);
+    }
+    if ctx.previous.is_some() {
+        preamble.push_str(
+            "\n\nAn earlier model wrote the previous checkpoint of this session, \
+             whose messages are already gone. Carry forward everything in it that \
+             still matters, correct anything the transcript contradicts, and drop \
+             only what is clearly settled. Do not compress it into a shorter \
+             restatement.",
+        );
     }
     preamble
 }
@@ -399,7 +530,10 @@ pub fn serialize_head(
             MsgRole::System => "System",
         };
         if m.summary {
-            out.push_str(&format!("### {role} (prior summary)\n{}\n\n", m.content));
+            // The footer describes the previous generation of the session; a
+            // summary of it would restate counts that are no longer true.
+            let body = body(&m.content);
+            out.push_str(&format!("### {role} (prior summary)\n{body}\n\n"));
             continue;
         }
         out.push_str(&format!("### {role}\n"));
@@ -556,31 +690,47 @@ fn cap_region(head_text: &str, limits: CompactionLimits) -> std::borrow::Cow<'_,
 }
 
 /// Run the compaction summarizer via a single-shot worker call (no tools).
-/// Returns the summary text, or an error string. `instruction` optionally
-/// focuses the summary (a manual `/compact <instruction>` run).
+/// Returns the summary text, or an error string.
 ///
 /// The request is budgeted like any other: the region is cut to what the window
 /// can carry ([`cap_region`]), and the completion it asks for is capped to the
 /// room the prompt leaves, because a provider applies its own generous default
 /// otherwise and a request to summarize a nearly full session is rejected for
 /// being too long.
+///
+/// [`CheckpointContext`] carries the rest of what a checkpoint is written from:
+/// the focus a manual `/compact` asked for, the previous checkpoint to carry
+/// forward, and the spilled transcript the summary should point at rather than
+/// quote.
 pub async fn summarize(
     client: &ProviderClient,
     model: &str,
     head_text: &str,
-    instruction: Option<&str>,
-    limits: CompactionLimits,
+    ctx: &CheckpointContext<'_>,
 ) -> Result<String, String> {
-    let head_text = cap_region(head_text, limits);
-    let preamble = summary_preamble(instruction);
-    let task = format!(
+    let head_text = cap_region(head_text, ctx.limits);
+    let preamble = summary_preamble(ctx);
+    let mut task = format!(
         "Summarize the following conversation transcript. Keep it concise and \
          information-dense, following the format in your instructions.\n\n---\n\
          {head_text}\n---"
     );
+    if let Some(previous) = ctx.previous {
+        task.push_str(&format!(
+            "\n\n<previous_checkpoint>\n{previous}\n</previous_checkpoint>"
+        ));
+    }
+    if let Some(path) = ctx.transcript {
+        task.push_str(&format!(
+            "\n\nThe full text of the conversation being replaced is saved at:\n\n{}\n\n\
+             Do not copy that transcript into the summary. Record its path so the next model \
+             can look something up verbatim instead of guessing at it.",
+            path.display()
+        ));
+    }
     let prompt_tokens =
         shuvarie_llm::estimate_text_tokens(&preamble) + shuvarie_llm::estimate_text_tokens(&task);
-    let (max_tokens, _tight) = limits.checkpoint_tokens(prompt_tokens);
+    let (max_tokens, _tight) = ctx.limits.checkpoint_tokens(prompt_tokens);
     let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<shuvarie_llm::StreamItem>(16);
     let usage = std::sync::Arc::new(std::sync::Mutex::new(shuvarie_llm::TokenUsage::default()));
     let result = {
@@ -697,11 +847,92 @@ mod tests {
 
     #[test]
     fn summary_preamble_appends_the_focus_instruction() {
-        let base = summary_preamble(None);
+        let limits = CompactionLimits {
+            keep_recent_tokens: 20_000,
+            window: 200_000,
+        };
+        let base = summary_preamble(&CheckpointContext {
+            limits,
+            instruction: None,
+            previous: None,
+            transcript: None,
+        });
         assert!(!base.contains("focus on the migration"));
-        let focused = summary_preamble(Some("focus on the migration plan"));
+        assert!(!base.contains("previous checkpoint"));
+
+        let focused = summary_preamble(&CheckpointContext {
+            limits,
+            instruction: Some("focus on the migration plan"),
+            previous: None,
+            transcript: None,
+        });
         assert!(focused.starts_with(&base));
         assert!(focused.contains("focus on the migration plan"));
+
+        let merged = summary_preamble(&CheckpointContext {
+            limits,
+            instruction: None,
+            previous: Some("earlier work"),
+            transcript: None,
+        });
+        assert!(
+            merged.contains("previous checkpoint"),
+            "a merge says so: {merged}"
+        );
+    }
+
+    /// The footer states what the checkpoint replaced, what it kept, and where
+    /// the displaced text went, in a form a program reads and a form the model
+    /// reads.
+    #[test]
+    fn the_footer_names_the_region_and_the_file() {
+        let footer = Info {
+            replaced_messages: 12,
+            replaced_tokens: 3_400,
+            kept_messages: 4,
+            kept_tokens: 900,
+            transcript: Some(std::path::PathBuf::from("/tmp/region.txt")),
+        }
+        .render();
+        assert!(
+            footer.starts_with("<compaction_info replaced_messages=\"12\""),
+            "{footer}"
+        );
+        assert!(footer.contains("kept_tokens=\"900\""), "{footer}");
+        assert!(
+            footer.contains("transcript_path=\"/tmp/region.txt\""),
+            "{footer}"
+        );
+        assert!(footer.contains("replaces 12 earlier messages"), "{footer}");
+        assert!(
+            footer.contains("read that file instead of guessing"),
+            "{footer}"
+        );
+        assert!(footer.ends_with("</compaction_info>"), "{footer}");
+    }
+
+    /// The footer is generated, never model-written, and is stripped before a
+    /// later compaction merges the summary: counts from the previous generation
+    /// would otherwise be summarized again.
+    #[test]
+    fn the_footer_is_stripped_before_a_merge() {
+        let footer = Info {
+            replaced_messages: 2,
+            replaced_tokens: 10,
+            kept_messages: 1,
+            kept_tokens: 5,
+            transcript: None,
+        }
+        .render();
+        let summary = format!("## Objective\nship it\n\n{footer}");
+        assert_eq!(body(&summary), "## Objective\nship it");
+        // A summary written before footers existed is its own body.
+        assert_eq!(body("## Objective\nship it"), "## Objective\nship it");
+        // An unterminated footer is left alone rather than swallowing the text.
+        assert_eq!(
+            body("## Objective\n<compaction_info"),
+            "## Objective\n<compaction_info"
+        );
     }
 
     /// A transcript the window can carry is summarized whole.

@@ -2525,7 +2525,32 @@ async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
     let stored = store_handle.load_session(sid).await.unwrap();
     let summaries: Vec<_> = stored.messages.iter().filter(|m| m.summary).collect();
     assert_eq!(summaries.len(), 1, "exactly one summary was appended");
-    assert_eq!(summaries[0].content, "Compacted summary.");
+    // The row carries the model's prose and, after it, the footer the compaction
+    // generated: what the checkpoint replaced, what it kept, and where the
+    // displaced text went.
+    let content = &summaries[0].content;
+    assert!(
+        content.starts_with("Compacted summary."),
+        "the model's prose leads: {content}"
+    );
+    assert!(
+        content.contains("<compaction_info replaced_messages=\"2\""),
+        "the footer counts the replaced head: {content}"
+    );
+    assert!(
+        content.contains("kept_messages=\"4\""),
+        "the footer counts the kept tail: {content}"
+    );
+    assert!(
+        content.trim_end().ends_with("</compaction_info>"),
+        "the footer is written last: {content}"
+    );
+    // The merged body is what a later compaction reads again; the footer must not
+    // survive into it.
+    assert_eq!(
+        shuvarie_core::compaction::body(content),
+        "Compacted summary."
+    );
     let path = active_path_of(&stored);
     let summary_pos = path
         .iter()

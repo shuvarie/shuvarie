@@ -2622,7 +2622,18 @@ async fn fork_session(
             return Err("summarization requested without an active provider".into());
         };
         let _ = event_tx.send(Event::CompactionStarted).await;
-        let summary = crate::compaction::summarize(client, model, &head_text, None, limits).await;
+        let summary = crate::compaction::summarize(
+            client,
+            model,
+            &head_text,
+            &crate::compaction::CheckpointContext {
+                limits,
+                instruction: None,
+                previous: None,
+                transcript: None,
+            },
+        )
+        .await;
         let _ = event_tx.send(Event::CompactionFinished).await;
         let summary = summary.map_err(|e| format!("summarization failed: {e}"))?;
         // The summary takes the fork point's place in the chain: it hangs
@@ -2734,13 +2745,53 @@ async fn compact_active_path(
         .collect();
     let head_text = crate::compaction::serialize_head(head, &records, plan.start);
     if let Some(event_tx) = events {
+        if plan.over_ceiling() {
+            // The tail could not be shrunk under the policy's ceiling — the
+            // newest message alone is larger than it — so this checkpoint leaves
+            // the session over budget and the next turn compacts again. Say so
+            // rather than let a checkpoint that honored nothing look clean.
+            let _ = event_tx
+                .send(Event::CompactionNotice {
+                    text: format!(
+                        "compaction kept {} tokens over its {} ceiling: the newest message \
+                         alone is that large, so the next turn may compact again",
+                        plan.kept_tokens, plan.ceiling
+                    ),
+                })
+                .await;
+        }
         let _ = event_tx.send(Event::CompactionStarted).await;
     }
-    let summary =
-        crate::compaction::summarize(client, model, &head_text, instruction, limits).await?;
+    // The displaced text is kept outside the context window and the checkpoint
+    // points at it, so a quote, an error message or a file body from before this
+    // point can be read rather than guessed at. Best-effort: a region that could
+    // not be written leaves the footer without a path.
+    let transcript = crate::compaction::write_transcript(session_id, &head_text);
+    let previous = path
+        .get(plan.start)
+        .filter(|message| message.summary)
+        .map(|message| crate::compaction::body(&message.content));
+    let checkpoint = crate::compaction::CheckpointContext {
+        limits,
+        instruction,
+        previous,
+        transcript: transcript.as_deref(),
+    };
+    let summary = crate::compaction::summarize(client, model, &head_text, &checkpoint).await?;
     if let Some(event_tx) = events {
         let _ = event_tx.send(Event::CompactionFinished).await;
     }
+    let summary = format!(
+        "{summary}\n\n{}",
+        crate::compaction::Info {
+            replaced_messages: plan.summarized,
+            replaced_tokens: shuvarie_llm::estimate_text_tokens(&head_text),
+            kept_messages: plan.kept,
+            kept_tokens: plan.kept_tokens,
+            transcript,
+        }
+        .render()
+    );
     let parent = path[plan.cut - 1].id;
     let msg = store
         .append_summary(session_id, Some(parent), &summary)

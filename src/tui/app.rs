@@ -1819,6 +1819,11 @@ impl App {
             CoreEvent::CompactionFinished => {
                 Some(AppMessage::Session(SessionMessage::CompactionFinished))
             }
+            CoreEvent::CompactionNotice { text } => {
+                Some(AppMessage::Session(SessionMessage::CompactionNotice {
+                    text,
+                }))
+            }
             CoreEvent::RetryScheduled {
                 reason,
                 message,

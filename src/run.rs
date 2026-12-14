@@ -117,6 +117,7 @@ pub async fn run_cli(args: RunArgs, mut core: CoreHandle) -> color_eyre::Result<
                 eprintln!("retrying ({reason}): attempt {attempt}/{max_attempts} in {delay_ms}ms");
             }
             Event::CompactionStarted => eprintln!("compacting context…"),
+            Event::CompactionNotice { text } => eprintln!("{text}"),
             Event::ShellWarning { message } => eprintln!("warning: {message}"),
             Event::ConfigError { error } => eprintln!("config error: {error}"),
             Event::McpError { error } => eprintln!("MCP error: {error}"),
