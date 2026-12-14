@@ -77,13 +77,17 @@ async fn undoing_a_compaction_restores_the_previous_checkpoint() {
     );
 }
 
-/// `[context]` limits sized as a 128k-window model would have them: the value a
+/// `[context]` settings sized as a 128k-window model would have them: the value a
 /// test names is the tail it asked to keep, and the window is what a catalog
-/// entry for such a model reports.
-fn test_limits(keep_recent_tokens: u64) -> crate::compaction::CompactionLimits {
-    crate::compaction::CompactionLimits {
-        keep_recent_tokens,
-        window: 128_000,
+/// entry for such a model reports. The spill is off, because a unit test has
+/// nothing to keep.
+fn test_limits(keep_recent_tokens: u64) -> crate::compaction::CompactionSettings {
+    crate::compaction::CompactionSettings {
+        limits: crate::compaction::CompactionLimits {
+            keep_recent_tokens,
+            window: 128_000,
+        },
+        transcripts: None,
     }
 }
 

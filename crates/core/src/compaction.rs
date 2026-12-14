@@ -32,7 +32,7 @@ use crate::tool_record::ToolRecord;
 
 mod transcript;
 
-pub use transcript::write as write_transcript;
+pub use transcript::write_in as write_transcript_in;
 
 const TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
 const TOOL_ARGS_MAX_CHARS: usize = 500;
@@ -77,6 +77,38 @@ impl CompactionLimits {
     /// none.
     pub fn checkpoint_tokens(&self, prompt_tokens: u64) -> (u64, bool) {
         shuvarie_llm::checkpoint_output_budget(self.window, prompt_tokens, 0)
+    }
+}
+
+/// How one compaction pass is sized, and where it keeps the text it replaces.
+///
+/// The two travel together because every caller that compacts needs both, and a
+/// spill directory has to be choosable per run rather than read from the
+/// process environment: a test that compacts must not write into the user's data
+/// directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionSettings {
+    /// The `[context]` limits resolved for the active model.
+    pub limits: CompactionLimits,
+    /// Where a checkpoint's displaced transcript is kept; `None` disables the
+    /// spill, and the checkpoint then carries no pointer.
+    pub transcripts: Option<std::path::PathBuf>,
+}
+
+impl CompactionSettings {
+    /// Settings for `limits` that spill under the platform data directory.
+    pub fn data_dir(limits: CompactionLimits) -> Self {
+        Self {
+            limits,
+            transcripts: shuvarie_config::data_dir().ok(),
+        }
+    }
+
+    /// These settings spilling under `dir` instead, which is what a test drives.
+    #[must_use = "the setting applies to the returned value"]
+    pub fn with_transcripts(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.transcripts = dir;
+        self
     }
 }
 

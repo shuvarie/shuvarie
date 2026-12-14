@@ -1414,7 +1414,7 @@ pub async fn run(
                         } else {
                             None
                         };
-                        let limits = active_compaction_limits(&ctx);
+                        let limits = active_compaction_settings(&ctx);
                         match fork_session(
                             &mut ctx.store,
                             sid,
@@ -1562,7 +1562,7 @@ pub async fn run(
                             continue;
                         };
                         let _ = ctx.event_tx.send(Event::CompactionStarted).await;
-                        let limits = active_compaction_limits(&ctx);
+                        let limits = active_compaction_settings(&ctx);
                         let compacted = compact_active_path(
                             &mut ctx.store,
                             sid,
@@ -1666,7 +1666,7 @@ pub async fn run(
                         let Some(sid) = session_id else { continue; };
                         let last_user = s.lock().await.last_user_node()
                             .map(|n| (n.content.clone(), n.attachments.clone()));
-                        let replay_limits = active_compaction_limits(&ctx);
+                        let replay_limits = active_compaction_settings(&ctx);
                         match fork_session(
                             &mut ctx.store,
                             sid,
@@ -2591,7 +2591,7 @@ async fn fork_session(
     summarize: bool,
     after: bool,
     summarizer: Option<&(ProviderClient, String)>,
-    limits: crate::compaction::CompactionLimits,
+    limits: crate::compaction::CompactionSettings,
     event_tx: &Sender<Event>,
 ) -> Result<Option<String>, String> {
     let stored = store
@@ -2673,7 +2673,7 @@ async fn fork_session(
             model,
             &head_text,
             &crate::compaction::CheckpointContext {
-                limits,
+                limits: limits.limits,
                 instruction: None,
                 previous: None,
                 transcript: None,
@@ -2782,7 +2782,7 @@ async fn compact_active_path(
     session_id: uuid::Uuid,
     client: &ProviderClient,
     model: &str,
-    limits: crate::compaction::CompactionLimits,
+    limits: crate::compaction::CompactionSettings,
     instruction: Option<&str>,
     events: Option<&Sender<Event>>,
 ) -> Result<bool, String> {
@@ -2803,7 +2803,7 @@ async fn compact_active_path(
     // next request replays, tool calls and results included.
     let path_records = span_tool_records(&stored, &chain_index, 0..chain.len());
     let Some(plan) =
-        crate::compaction::select_plan(&path, &path_records, limits.keep_recent_tokens)
+        crate::compaction::select_plan(&path, &path_records, limits.limits.keep_recent_tokens)
     else {
         return Ok(false);
     };
@@ -2843,13 +2843,16 @@ async fn compact_active_path(
     // points at it, so a quote, an error message or a file body from before this
     // point can be read rather than guessed at. Best-effort: a region that could
     // not be written leaves the footer without a path.
-    let transcript = crate::compaction::write_transcript(session_id, &head_text);
+    let transcript = limits
+        .transcripts
+        .as_ref()
+        .and_then(|root| crate::compaction::write_transcript_in(root, session_id, &head_text));
     let previous = path
         .get(plan.start)
         .filter(|message| message.summary)
         .map(|message| crate::compaction::body(&message.content));
     let checkpoint = crate::compaction::CheckpointContext {
-        limits,
+        limits: limits.limits,
         instruction,
         previous,
         transcript: transcript.as_deref(),
@@ -3614,7 +3617,7 @@ impl CoreCtx {
         let store_shared = self.store.clone();
         let model_shared = model.clone();
         let worker_usage = worker_set.usage;
-        let limits = compaction_limits(&self.config, catalog_provider.as_ref(), &model);
+        let limits = compaction_settings(&self.config, catalog_provider.as_ref(), &model);
         let embedding_shared = self.embedding_setup.clone();
         let turn_state_shared = Arc::new(Mutex::new(TurnState {
             attribution: attribution.clone(),
@@ -4061,7 +4064,7 @@ async fn stream_stream_to_events(
     mut store: Store,
     model: String,
     attribution: shuvarie_db::Attribution,
-    limits: crate::compaction::CompactionLimits,
+    limits: crate::compaction::CompactionSettings,
     worker_usage: Arc<std::sync::Mutex<shuvarie_llm::TokenUsage>>,
     embedding_setup: Option<EmbeddingSetup>,
     event_tx: Sender<Event>,
@@ -5589,21 +5592,31 @@ fn request_window(config: &Config, provider: Option<&selune::Provider>, model: &
         .unwrap_or(config.context.fallback_context_length)
 }
 
-/// The `[context]` limits one compaction runs under for `model`.
-fn compaction_limits(
+/// The `[context]` limits one compaction runs under for `model`, and where it
+/// keeps what it replaces.
+///
+/// The spill directory comes from the config so a test that compacts does not
+/// write into a real user's data directory; unset means the platform data
+/// directory.
+fn compaction_settings(
     config: &Config,
     provider: Option<&selune::Provider>,
     model: &str,
-) -> crate::compaction::CompactionLimits {
+) -> crate::compaction::CompactionSettings {
     let window = request_window(config, provider, model);
-    crate::compaction::CompactionLimits {
+    let limits = crate::compaction::CompactionLimits {
         keep_recent_tokens: shuvarie_llm::tail_budget(window, config.context.keep_recent_tokens),
         window,
+    };
+    match &config.context.transcript_dir {
+        Some(dir) => crate::compaction::CompactionSettings::data_dir(limits)
+            .with_transcripts(Some(std::path::PathBuf::from(dir))),
+        None => crate::compaction::CompactionSettings::data_dir(limits),
     }
 }
 
-/// [`compaction_limits`] for the active connection, resolved through the catalog.
-fn active_compaction_limits(ctx: &CoreCtx) -> crate::compaction::CompactionLimits {
+/// [`compaction_settings`] for the active connection, resolved through the catalog.
+fn active_compaction_settings(ctx: &CoreCtx) -> crate::compaction::CompactionSettings {
     let providers = crate::catalog::providers();
     let provider = ctx
         .connections
@@ -5616,5 +5629,5 @@ fn active_compaction_limits(ctx: &CoreCtx) -> crate::compaction::CompactionLimit
         .as_ref()
         .and_then(|active| active.model.as_deref())
         .unwrap_or_default();
-    compaction_limits(&ctx.config, provider, model)
+    compaction_settings(&ctx.config, provider, model)
 }

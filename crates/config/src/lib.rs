@@ -797,6 +797,15 @@ pub struct ContextConfig {
     /// disables the cap.
     pub tool_output_max_chars: usize,
 
+    /// Where a compaction keeps the conversation a checkpoint replaces, before
+    /// pointing the checkpoint at it. Unset uses the platform data directory
+    /// (`$XDG_DATA_HOME/shuvarie/compaction`).
+    ///
+    /// It is a setting rather than a constant so the spill can live on another
+    /// volume, and so a test that compacts does not write into a real user's
+    /// data directory.
+    pub transcript_dir: Option<String>,
+
     /// Whether the output of tool calls that are no longer part of the recent
     /// working set is replaced, in the request only, by a one-line skeleton naming
     /// what ran. The call itself stays, so the model knows what it already tried
@@ -821,6 +830,7 @@ impl Default for ContextConfig {
             keep_recent_tokens: 0,
             tool_output_max_chars: 16_000,
             prune_tool_results: true,
+            transcript_dir: None,
             tool_output_max_bytes: 50_000,
             fallback_context_length: 128_000,
         }

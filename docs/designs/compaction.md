@@ -350,6 +350,7 @@ strips the appendix as well as the footer.
 | `context.keep-recent-tokens` | 20 000, absolute | `0` = auto (15 % of the window, floor 4 096, cap 25 %); set = override | saved configs keep their explicit value |
 | `context.reserved` | 20 000, subtracted | `0` = auto (`reserve()`); set = replaces | |
 | `context.prune-tool-results` | — | `true` | new |
+| `context.transcript-dir` | — | the platform data directory | new; where a checkpoint's displaced transcript is kept. Set so the spill can live on another volume, and so a test that compacts does not write into a real user's data directory |
 | `context.tool-output-max-chars` | 16 000 | unchanged | becomes the hard per-result ceiling; pruning is the graduated layer |
 
 ## What we deliberately do not copy
@@ -384,7 +385,11 @@ new branch and its prefix summary hangs from the fork point. The two mechanisms
 cannot be confused because a checkpoint is never on a chain.
 - Tests write real region files into the data directory, because
   `write_transcript` resolves `data_dir()` itself. Threading an optional root
-  through `CompactionLimits` would confine them.
+  through `CompactionLimits` would confine them. — **fixed**: the root comes from
+  `context.transcript-dir`, and every test config points it at its own scratch
+  directory (`empty_config` in `crates/core/tests/core_task.rs`), so a test run
+  leaves the real data directory untouched. The integration test now asserts the
+  spill landed there.
 
 1. **P4 now or after a release?** It is the phase that pays for itself across
    undo, preview, and dangling-safety, but it is also the only one that can

@@ -27,19 +27,13 @@ const KEPT_TRANSCRIPTS: usize = 5;
 /// Distinguishes two regions written within the same second.
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// Write `text` as `session`'s newest displaced region, returning the path the
-/// checkpoint can point at.
+/// Write `text` as `session`'s newest displaced region under `root`, returning
+/// the path the checkpoint can point at.
 ///
-/// `None` when there is nowhere to write it — no data directory, or a filesystem
-/// that refused — because a checkpoint must not fail for want of a pointer. The
-/// caller then writes its footer without a path.
-pub fn write(session: uuid::Uuid, text: &str) -> Option<PathBuf> {
-    let root = shuvarie_config::data_dir().ok()?;
-    write_in(&root, session, text)
-}
-
-/// [`write`] under an explicit data directory, which is what a test drives.
-fn write_in(root: &Path, session: uuid::Uuid, text: &str) -> Option<PathBuf> {
+/// `None` when the region could not be written — a filesystem that refused —
+/// because a checkpoint must not fail for want of a pointer: the caller writes
+/// its footer without a path.
+pub fn write_in(root: &Path, session: uuid::Uuid, text: &str) -> Option<PathBuf> {
     let dir = root.join(DIR_NAME).join(component(&session.to_string()));
     fs::create_dir_all(&dir).ok()?;
     let sequence = NEXT.fetch_add(1, Ordering::Relaxed);

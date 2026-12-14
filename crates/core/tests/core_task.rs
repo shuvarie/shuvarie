@@ -7,8 +7,25 @@ use shuvarie_core::{
 use shuvarie_db::Store;
 
 fn empty_config() -> Config {
-    Config::default()
+    let mut config = Config::default();
+    // A compaction spills the conversation it replaces, and a test must not write
+    // into the real data directory: each config gets its own scratch root.
+    config.context.transcript_dir = Some(
+        std::env::temp_dir()
+            .join(format!(
+                "shuvarie-transcripts-{}-{}",
+                std::process::id(),
+                NEXT_SCRATCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ))
+            .to_string_lossy()
+            .into_owned(),
+    );
+    config
 }
+
+/// Distinguishes one test's scratch transcript root from another's: a shared
+/// root would let two compactions in parallel see each other's spills.
+static NEXT_SCRATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn empty_connections() -> Connections {
     Connections::default()
@@ -2464,8 +2481,18 @@ async fn manual_compact_records_a_checkpoint_and_forwards_the_focus() {
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let config = empty_config();
+    // The scratch root this test's spill is asserted against, captured before the
+    // config moves into the core.
+    let transcripts = std::path::PathBuf::from(
+        config
+            .context
+            .transcript_dir
+            .clone()
+            .expect("a scratch root"),
+    );
     let handle = tokio::spawn(run(
-        empty_config(),
+        config,
         connections,
         store,
         StartupSession::None,
@@ -2573,7 +2600,7 @@ async fn manual_compact_records_a_checkpoint_and_forwards_the_focus() {
     );
     // The request view is the checkpoint followed by the kept tail; the head it
     // replaced is not sent, though it is still stored.
-    let view: Vec<String> = shuvarie_core::Session::from_stored(stored)
+    let view: Vec<String> = shuvarie_core::Session::from_stored(stored.clone())
         .history_for_send()
         .into_iter()
         .map(|m| m.content)
@@ -2589,6 +2616,15 @@ async fn manual_compact_records_a_checkpoint_and_forwards_the_focus() {
         view[1..],
         kept[..],
         "the checkpoint leads and the kept tail follows word for word"
+    );
+
+    // The spilled region lives where the config pointed, not in the data
+    // directory: a test that compacts must not touch a real one.
+    let dir = transcripts.join("compaction").join(sid.to_string());
+    assert!(
+        dir.is_dir(),
+        "the displaced region was kept under {}: {content}",
+        dir.display()
     );
 
     // The summarizer request carried the focus instruction and the summary
