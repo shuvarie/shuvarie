@@ -43,6 +43,12 @@ pub fn write_in(root: &Path, session: uuid::Uuid, text: &str) -> Option<PathBuf>
     Some(path)
 }
 
+/// Remove a spilled region. Best-effort: the file's whole purpose is to be read
+/// later, and a failed removal costs a few kilobytes until the rotation prunes it.
+pub fn remove(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
 /// The newest [`KEPT_TRANSCRIPTS`] files of `dir`.
 ///
 /// Names open with a zero-padded timestamp, so lexical order is chronological

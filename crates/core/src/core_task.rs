@@ -2677,6 +2677,7 @@ async fn fork_session(
                 instruction: None,
                 previous: None,
                 transcript: None,
+                notices: None,
             },
         )
         .await;
@@ -2802,9 +2803,17 @@ async fn compact_active_path(
     // The whole path's tool activity sizes the tail: the kept tail is what the
     // next request replays, tool calls and results included.
     let path_records = span_tool_records(&stored, &chain_index, 0..chain.len());
-    let Some(plan) =
-        crate::compaction::select_plan(&path, &path_records, limits.limits.keep_recent_tokens)
-    else {
+    // Where this pass resumes: the first row the session's current checkpoint did
+    // not replace. A checkpoint is off the message tree, so this cannot be
+    // inferred from the rows — inferring it was how a second compaction lost the
+    // first one's distilled memory and re-summarized the whole session.
+    let start = resume_start(&stored, &path);
+    let Some(plan) = crate::compaction::select_plan(
+        &path,
+        &path_records,
+        limits.limits.keep_recent_tokens,
+        start,
+    ) else {
         return Ok(false);
     };
     // What this checkpoint stands in for, across every generation: the record
@@ -2821,6 +2830,11 @@ async fn compact_active_path(
         .filter(|record| (plan.start..plan.cut).contains(&(record.message_seq as usize)))
         .collect();
     let head_text = crate::compaction::serialize_head(head, &records, plan.start);
+    // The spilled copy keeps every word. The checkpoint tells the next model to
+    // read an exact quote, error string or file body from that file, so a copy
+    // cut to the summarizer's per-message cap would make the pointer lie about
+    // the one thing it exists for.
+    let full_text = crate::compaction::serialize_head_full(head, &records, plan.start);
     if let Some(event_tx) = events {
         if plan.over_ceiling() {
             // The tail could not be shrunk under the policy's ceiling — the
@@ -2830,9 +2844,10 @@ async fn compact_active_path(
             let _ = event_tx
                 .send(Event::CompactionNotice {
                     text: format!(
-                        "compaction kept {} tokens over its {} ceiling: the newest message \
-                         alone is that large, so the next turn may compact again",
-                        plan.kept_tokens, plan.ceiling
+                        "compaction kept {kept} tokens, above its {ceiling}-token ceiling: the \
+                         newest message alone is that large, so the next turn may compact again",
+                        kept = plan.kept_tokens,
+                        ceiling = plan.ceiling,
                     ),
                 })
                 .await;
@@ -2846,18 +2861,31 @@ async fn compact_active_path(
     let transcript = limits
         .transcripts
         .as_ref()
-        .and_then(|root| crate::compaction::write_transcript_in(root, session_id, &head_text));
-    let previous = path
-        .get(plan.start)
-        .filter(|message| message.summary)
+        .and_then(|root| crate::compaction::write_transcript_in(root, session_id, &full_text));
+    // The previous checkpoint's prose, read from the row the session points at
+    // rather than from the path: the row is what carries it now.
+    let previous = stored
+        .summary_id
+        .and_then(|id| stored.messages.iter().find(|message| message.id == id))
         .map(|message| crate::compaction::body(&message.content));
     let checkpoint = crate::compaction::CheckpointContext {
         limits: limits.limits,
         instruction,
         previous,
         transcript: transcript.as_deref(),
+        notices: events,
     };
-    let summary = crate::compaction::summarize(client, model, &head_text, &checkpoint).await?;
+    let summary = match crate::compaction::summarize(client, model, &head_text, &checkpoint).await {
+        Ok(summary) => summary,
+        Err(error) => {
+            // A checkpoint that was never written names no region, so the copy
+            // written for it would be a file nothing points at.
+            if let Some(path) = &transcript {
+                crate::compaction::remove_transcript(path);
+            }
+            return Err(error);
+        }
+    };
     if let Some(event_tx) = events {
         let _ = event_tx.send(Event::CompactionFinished).await;
     }
@@ -2897,6 +2925,27 @@ async fn compact_active_path(
         .await
         .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+/// The index a compaction of `path` resumes from: the first row the session's
+/// current checkpoint did not replace.
+///
+/// A projected checkpoint is off the message tree, so its cut is the only record
+/// of where it stopped. A session compacted before the projection existed still
+/// carries its checkpoint on the path as a `summary` row, so that row is the
+/// resume point there. A cut that no longer resolves means the checkpoint is
+/// dropped from the view anyway ([`Session::from_stored`]), so resuming at 0
+/// matches what the session sends.
+fn resume_start(stored: &shuvarie_db::StoredSession, path: &[shuvarie_db::StoredMessage]) -> usize {
+    if stored.summary_id.is_some() {
+        return stored
+            .summary_cut_id
+            .and_then(|cut| path.iter().position(|message| message.id == cut))
+            .unwrap_or(0);
+    }
+    path.iter()
+        .rposition(|message| message.summary)
+        .unwrap_or(0)
 }
 
 /// Undo the session's newest compaction: restore the checkpoint it replaced, or

@@ -799,7 +799,9 @@ pub struct ContextConfig {
 
     /// Where a compaction keeps the conversation a checkpoint replaces, before
     /// pointing the checkpoint at it. Unset uses the platform data directory
-    /// (`$XDG_DATA_HOME/shuvarie/compaction`).
+    /// (`$XDG_DATA_HOME/shuvarie`), under which the spill's own `compaction/`
+    /// subdirectory is created: setting this to `/mnt/big` puts regions in
+    /// `/mnt/big/compaction/<session>/`.
     ///
     /// It is a setting rather than a constant so the spill can live on another
     /// volume, and so a test that compacts does not write into a real user's
@@ -4073,6 +4075,33 @@ mod tests {
         let text = config_kdl::to_kdl(&parsed).unwrap();
         let reparsed = config_kdl::from_kdl(&text).unwrap();
         assert_eq!(parsed, reparsed);
+    }
+
+    /// The two keys compaction added round-trip: a `#false` prune and an explicit
+    /// spill directory survive being written and read again.
+    #[test]
+    fn the_compaction_keys_round_trip() {
+        let text = r#"
+            context {
+                prune-tool-results #false
+                transcript-dir "/mnt/big"
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        assert!(!parsed.context.prune_tool_results);
+        assert_eq!(parsed.context.transcript_dir.as_deref(), Some("/mnt/big"));
+
+        let written = config_kdl::to_kdl(&parsed).unwrap();
+        let reparsed = config_kdl::from_kdl(&written).unwrap();
+        assert!(!reparsed.context.prune_tool_results);
+        assert_eq!(reparsed.context.transcript_dir.as_deref(), Some("/mnt/big"));
+        assert_eq!(parsed, reparsed);
+
+        // The defaults write nothing: an unset spill is the data directory, and
+        // a default prune is on.
+        let defaults = config_kdl::to_kdl(&Config::default()).unwrap();
+        assert!(!defaults.contains("transcript-dir"), "{defaults}");
+        assert!(!defaults.contains("prune-tool-results"), "{defaults}");
     }
 
     #[test]

@@ -109,33 +109,28 @@ impl CompactionHook {
         self.last_request.load(Ordering::Relaxed)
     }
 
-    /// The tokens the trigger keeps free: the configured reserve, else the one
-    /// the window affords.
+    /// The tokens the trigger keeps free: the configured reserve (else the one
+    /// the window affords), extended to cover the completion the next request
+    /// will ask for.
+    ///
+    /// A configured reserve is a floor, not a cap: an explicit number says how
+    /// much room the user wants left, and a pending `max_tokens` larger than that
+    /// still has to fit or the provider refuses the request.
     pub fn reserve_tokens(&self) -> u64 {
-        match self.reserved {
-            0 => crate::reserve(self.window, self.max_output_tokens),
+        let base = match self.reserved {
+            0 => crate::reserve(self.window, 0),
             reserved => reserved,
-        }
+        };
+        base.max(crate::output_reserve(self.window, self.max_output_tokens))
     }
 
     /// Whether the measured request leaves less than the reserve free, so the
-    /// next round trip is at risk.
-    ///
-    /// An unknown window never stops. An explicit reserve is measured the way
-    /// the configured one always was — `used` at or past `window - reserve` —
-    /// while a derived one also accounts for the pending completion.
+    /// next round trip is at risk. An unknown window never stops.
     pub fn should_compact(&self) -> bool {
         if self.window == 0 {
             return false;
         }
-        match self.reserved {
-            0 => crate::should_compact(
-                self.last_request_tokens(),
-                self.window,
-                self.max_output_tokens,
-            ),
-            _ => self.window.saturating_sub(self.last_request_tokens()) <= self.reserve_tokens(),
-        }
+        self.window.saturating_sub(self.last_request_tokens()) <= self.reserve_tokens()
     }
 }
 

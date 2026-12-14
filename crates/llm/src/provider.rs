@@ -945,6 +945,7 @@ async fn worker_via(
         None,
         file_hook.clone(),
         None,
+        req.max_tokens,
     );
     run_worker_agent(
         agent,
@@ -985,6 +986,7 @@ async fn stream_via(
         seed_usage,
         file_hook.clone(),
         Some(control.clone()),
+        spec.max_tokens,
     );
     // `tool_concurrency` caps how many tools run at once within an assistant
     // message — a batch of worker briefs in an orchestration scene spawns in
@@ -1021,6 +1023,10 @@ fn agent_with_tools(
     seed_usage: Option<crate::TokenUsage>,
     file_hook: FileChangeHook,
     control: Option<FlowControl>,
+    // The completion this run asks for, when the caller set one: the compaction
+    // trigger keeps room for it, because a provider refuses a request whose
+    // prompt plus `max_tokens` exceeds the window.
+    max_output_tokens: Option<u64>,
 ) -> riglite::agent::Agent {
     let builder = riglite::agent::AgentBuilder::new(model);
     let builder = match preamble {
@@ -1049,6 +1055,10 @@ fn agent_with_tools(
                         .seeded(seed, budget.window())
                 }
                 None => crate::CompactionHook::new(budget.window(), budget.reserved_tokens(), cap),
+            };
+            let policy = match max_output_tokens {
+                Some(tokens) => policy.with_max_output_tokens(tokens),
+                None => policy,
             };
             builder.add_hook(seeded).add_hook(policy)
         }

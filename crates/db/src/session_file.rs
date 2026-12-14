@@ -173,7 +173,16 @@ impl SessionFile {
                 created_at: Some(stored.created_at.as_millisecond()),
                 updated_at: Some(stored.updated_at.as_millisecond()),
             },
-            messages: stored.messages.iter().map(FileMessage::from).collect(),
+            // A checkpoint row is off the tree and is not part of the
+            // conversation an import rebuilds; exporting it would carry the full
+            // text of a region the session no longer sends, as an invisible
+            // parentless summary once imported.
+            messages: stored
+                .messages
+                .iter()
+                .filter(|message| Some(message.id) != stored.summary_id)
+                .map(FileMessage::from)
+                .collect(),
             tool_calls: stored.tool_calls.iter().map(FileToolCall::from).collect(),
             scroll: stored.scroll,
         }

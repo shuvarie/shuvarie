@@ -28,8 +28,8 @@ pub use riglite::context::Budget as ContextBudget;
 /// the trigger, the reserve, the tail, the summarizer's output cap and the
 /// region it may read all follow the model's window rather than a constant.
 pub use riglite::memory::{
-    checkpoint_output_budget, region_limit, reserve, should_compact, tail_budget, tail_ceiling,
-    usable_window,
+    checkpoint_output_budget, output_reserve, region_limit, reserve, should_compact, tail_budget,
+    tail_ceiling,
 };
 
 pub use error::{LlmError, Result};

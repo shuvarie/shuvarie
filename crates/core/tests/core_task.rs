@@ -2642,6 +2642,97 @@ async fn manual_compact_records_a_checkpoint_and_forwards_the_focus() {
     let _ = handle.await;
 }
 
+/// A second compaction has to fold the first checkpoint in, not re-summarize the
+/// whole session: the checkpoint is off the message tree, so the planner is told
+/// where to resume rather than looking for a summary row that is no longer there.
+#[tokio::test]
+async fn a_second_compaction_resumes_from_the_first_checkpoint() {
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let addr = spawn_mock_openai_recording("Compacted summary.", bodies.clone());
+    let mut connections = empty_connections();
+    connections.providers.insert(
+        "mock".into(),
+        ProviderConfig::new(
+            "mock",
+            "openai-compat",
+            Some("sk-test".into()),
+            Some(format!("http://{addr}/v1")),
+        ),
+    );
+    connections.active = Some(Active {
+        provider: "mock".into(),
+        model: Some("test-model".into()),
+        variant: None,
+    });
+    let store = Store::open_in_memory().await.unwrap();
+    let config = empty_config();
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let handle = tokio::spawn(run(
+        config,
+        connections,
+        store,
+        StartupSession::None,
+        None,
+        None,
+        permissions_for_tests(),
+        TrustGrants::all(),
+        shuvarie_core::SceneSet {
+            scenes: Default::default(),
+            warnings: Vec::new(),
+        },
+        cmd_rx,
+        event_tx,
+    ));
+    recv_skills_loaded(&mut event_rx).await;
+
+    // Three turns, then a compaction that summarizes the first two messages and
+    // keeps four.
+    for prompt in ["first task", "second task", "third task"] {
+        send_and_drain(&cmd_tx, &mut event_rx, prompt).await;
+    }
+    compact_and_wait(&cmd_tx, &mut event_rx).await;
+
+    // Three more turns put enough rows after the cut for a second pass to have
+    // something to summarize.
+    for prompt in ["fourth task", "fifth task", "sixth task"] {
+        send_and_drain(&cmd_tx, &mut event_rx, prompt).await;
+    }
+    compact_and_wait(&cmd_tx, &mut event_rx).await;
+
+    drop(cmd_tx);
+    let _ = handle.await;
+
+    let chats = recorded_chats(&bodies);
+    // Six turns, two summarizer calls: the model answers once per prompt.
+    assert_eq!(chats.len(), 8, "requests recorded: {}", chats.len());
+    let second = chats.last().expect("the second summarizer call");
+
+    // The first checkpoint's prose rides along as prior context: dropping it is
+    // what made a repeated compaction lose the session's distilled memory.
+    assert!(
+        second.contains("<previous_checkpoint>"),
+        "the second pass folds the first checkpoint in: {second}"
+    );
+    assert!(
+        second.contains("Compacted summary."),
+        "the first checkpoint's prose is carried forward: {second}"
+    );
+    // And it does not re-summarize the rows the first checkpoint already
+    // replaced, which are still stored but no longer part of the view.
+    for compacted in ["first task", "reply-1"] {
+        assert!(
+            !second.contains(compacted),
+            "the already-compacted {compacted:?} is not summarized twice: {second}"
+        );
+    }
+    assert!(
+        second.contains("second task"),
+        "the rows the first checkpoint kept verbatim are still read: {second}"
+    );
+}
+
 /// A mock registry server: serves `body` as JSON, recording each request's
 /// head (path, headers) for assertions. Returns the base URL and the recorded
 /// requests.

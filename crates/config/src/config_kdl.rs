@@ -192,6 +192,8 @@ fn toggle_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
     match node.name().value() {
         "disabled" => Ok(arg),
         "enabled" => Ok(arg.map(|value| !value)),
+        // A switch whose default is on: a bare node turns it off's sibling.
+        "prune-tool-results" => Ok(arg),
         _ => unreachable!("toggle_flag called on `{}`", node.name().value()),
     }
 }

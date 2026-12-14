@@ -375,29 +375,39 @@ rewrites, so undo is a pointer write (P4), prunes stale tool output from the
 request before compacting (P5), and attaches a deterministic record of what the
 span did (P6).
 
-What is still open:
+Settled along the way:
 
-- The checkpoint is sent to the model as an **assistant** message; Crush sends its
-the summary as a **user** turn. Changing that has its own provider-compatibility
-evidence to gather (question 3 above).
-- Fork-with-summary still splices the tree, deliberately: a fork genuinely is a
-new branch and its prefix summary hangs from the fork point. The two mechanisms
-cannot be confused because a checkpoint is never on a chain.
-- Tests write real region files into the data directory, because
-  `write_transcript` resolves `data_dir()` itself. Threading an optional root
-  through `CompactionLimits` would confine them. — **fixed**: the root comes from
+- **Tests no longer write into the data directory.** The spill root comes from
   `context.transcript-dir`, and every test config points it at its own scratch
-  directory (`empty_config` in `crates/core/tests/core_task.rs`), so a test run
-  leaves the real data directory untouched. The integration test now asserts the
-  spill landed there.
+  directory (`empty_config` in `crates/core/tests/core_task.rs`); the integration
+  test asserts the region landed there.
+- **A repeated compaction resumes from the previous checkpoint.** The resume point
+  is passed into `select_plan` rather than inferred from a `summary` row, because a
+  checkpoint is off the message tree and there is no row to find. Without this the
+  second compaction re-summarized the whole session and dropped the first one's
+  distilled memory.
+- **Usage anchoring keys on the checkpoint's `seq`**, not on a dense index: rows
+the checkpoint keeps verbatim were written before it, so their stored usage was
+  measured against the history it replaced and must not seed the trigger.
 
-1. **P4 now or after a release?** It is the phase that pays for itself across
-   undo, preview, and dangling-safety, but it is also the only one that can
-   wrong-view a conversation.
-2. **Spill location and retention** — per-session under the data dir, 5 files ×
-   4 MB. Confirm that is acceptable disk use, or drop to 3.
-3. **Checkpoint role** — Crush sends the checkpoint as a `user` turn. We
-   currently send it as an `assistant` row and have tests on that. Changing it is
-   a separate decision with its own provider-compatibility evidence.
-4. **Does `/compact` need a preview modal**, or is fire-and-forget with the new
-   footer enough?
+Still open:
+
+1. **Checkpoint role.** Crush sends its checkpoint as a **user** turn; we send an
+   **assistant** row. Changing it touches `history_for_send_until` and the
+   role-adjacency case a `split_turn` cut creates (an assistant checkpoint followed
+   by an assistant reply), and needs its own provider-compatibility evidence.
+2. **Spill retention** — per-session under the data directory, 5 regions × 4 MB.
+   Confirm that is acceptable disk use, or drop to 3.
+3. **Does `/compact` need a preview modal**, or is fire-and-forget with the footer
+   enough?
+4. **Fork-with-summary still splices the tree**, deliberately: a fork genuinely is
+   a new branch and its prefix summary hangs from the fork point. The two
+   mechanisms cannot be confused because a checkpoint is never on a chain.
+
+Deferred review nits, recorded so they are not rediscovered: `fork_session` carries
+`#[allow(clippy::too_many_arguments)]` where a `ForkOptions` struct would read
+better; `append_summary`/`append_checkpoint` are near-duplicates; the appendix's
+`Vec::iter_mut().find()` is O(n²) at trivial sizes; and `prune::tool_outputs`
+clones the history into `Arc`s per request because `ClearToolOutputs::clear` takes
+`&mut [Arc<Message>]`, where a `&mut [Message]` entry point in the fork would avoid
+two full copies per turn.

@@ -29,6 +29,13 @@ const PROTECTED_TOOLS: &[&str] = &["question", "todo"];
 /// and advances in batches so an intermediate turn sends a byte-identical prefix
 /// and the provider's prompt cache survives.
 pub fn tool_outputs(history: &mut [Message], window: u64) -> u64 {
+    // An unknown window says nothing about how much room there is, so nothing is
+    // reclaimed: `for_window(0)` returns the plain policy, which clears at any
+    // size and protects no turn — the one behaviour a model with no known limit
+    // must never get.
+    if window == 0 {
+        return 0;
+    }
     let mut policy = ClearToolOutputs::for_window(window);
     policy.protected_tools = PROTECTED_TOOLS
         .iter()

@@ -969,9 +969,6 @@ impl Store {
         Ok(())
     }
 
-    /// Point the session's active branch at a (possibly new) tip; `None`
-    /// clears it to an empty active path. A raw update bypasses the model's
-    /// auto-timestamp, so `updated_at` is untouched.
     /// Append a checkpoint row and return it.
     ///
     /// The row is a **root of its own**, not a link in the session's chain: a
@@ -1038,6 +1035,9 @@ impl Store {
         Ok(())
     }
 
+    /// Point the session's active branch at a (possibly new) tip; `None`
+    /// clears it to an empty active path. A raw update bypasses the model's
+    /// auto-timestamp, so `updated_at` is untouched.
     pub async fn set_active_leaf(&mut self, id: uuid::Uuid, leaf_id: Option<u64>) -> Result<()> {
         toasty::sql::statement("UPDATE sessions SET leaf_id = ?1 WHERE id = ?2")
             .bind_typed(leaf_id.unwrap_or(EMPTY_LEAF), db::Type::UnsignedInteger(8))

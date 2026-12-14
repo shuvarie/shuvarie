@@ -87,6 +87,17 @@ fn a_short_session_is_left_alone() {
     assert_eq!(tool_outputs(&mut history, 600_000), 0);
 }
 
+/// An unknown window says nothing about how much room there is. The plain policy
+/// it would otherwise fall back to clears at any size and protects no turn —
+/// exactly the behaviour a model with no known limit must never get.
+#[test]
+fn an_unknown_window_prunes_nothing() {
+    let mut history = session(160_000);
+    let before = format!("{history:?}");
+    assert_eq!(tool_outputs(&mut history, 0), 0);
+    assert_eq!(format!("{history:?}"), before, "the history is untouched");
+}
+
 /// What the user answered and the task list the turn is tracked by cannot be had
 /// again, so neither is pruned whatever it costs — even old enough to be outside
 /// the protected turns.

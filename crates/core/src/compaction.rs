@@ -34,7 +34,16 @@ mod transcript;
 
 pub use transcript::write_in as write_transcript_in;
 
-const TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
+/// Remove a spilled region: a checkpoint that could not be written names none, so
+/// its file would be garbage nothing points at.
+pub fn remove_transcript(path: &Path) {
+    transcript::remove(path);
+}
+
+/// The most characters of one message body a summary request carries. The spill
+/// keeps the whole text ([`serialize_head_full`]); this bounds only what the
+/// summarizer is shown, because that request has to fit a window.
+const BODY_MAX_CHARS: usize = 2_000;
 const TOOL_ARGS_MAX_CHARS: usize = 500;
 const MIN_TAIL_MESSAGES: usize = 4;
 /// Recent user turns kept when they fit under the ceiling. A preference, bounded
@@ -192,7 +201,7 @@ impl Info {
             self.replaced_messages, self.replaced_tokens
         )];
         if let Some(path) = &self.transcript {
-            open.push_str(&format!(" transcript_path=\"{}\"", path.display()));
+            open.push_str(&format!(" transcript_path=\"{}\"", shown(path)));
         }
         if self.kept_messages > 0 {
             lines.push(format!(
@@ -201,10 +210,7 @@ impl Info {
             ));
         }
         if let Some(path) = &self.transcript {
-            lines.push(format!(
-                "Full text of the replaced region: {}",
-                path.display()
-            ));
+            lines.push(format!("Full text of the replaced region: {}", shown(path)));
             lines.push(
                 "When you need an exact quote, error message, or file body from before this \
                  checkpoint, read that file instead of guessing at it."
@@ -213,6 +219,24 @@ impl Info {
         }
         format!("{open}>\n{}\n{INFO_CLOSE}", lines.join("\n"))
     }
+}
+
+/// `path` as the footer shows it.
+///
+/// The path comes from `context.transcript-dir`, which the user controls. A quote
+/// or an angle bracket in it would break the `<compaction_info>` block that
+/// [`body`] later searches, and a control character would break it invisibly, so
+/// both are replaced rather than emitted. The prose line shows the same text as
+/// the attribute, so a reader and a parser never disagree.
+fn shown(path: &std::path::Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| match c {
+            '"' | '<' | '>' => '_',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 /// `summary` without the footer [`Info::render`] wrote.
@@ -404,6 +428,11 @@ pub struct CheckpointContext<'a> {
     pub previous: Option<&'a str>,
     /// Where the replaced text was kept, when it could be.
     pub transcript: Option<&'a Path>,
+    /// Where to report that the window could not afford even the smallest
+    /// checkpoint. A summarizer request whose prompt already exceeds the window
+    /// is rejected however it is sent, so the caller is told rather than left to
+    /// read the provider's refusal as a compaction failure.
+    pub notices: Option<&'a tokio::sync::mpsc::Sender<crate::Event>>,
 }
 
 /// The summarizer's system preamble: the built-in summary format, plus the
@@ -473,9 +502,13 @@ impl CompactionPlan {
 /// Select the split point: keep the most recent messages verbatim within the
 /// `keep_recent_tokens` tail budget and summarize everything before it.
 ///
-/// The head resumes from the previous summary message when one exists (folding
-/// it in as prior context so its coverage carries into the new summary), else
-/// from the session start.
+/// The head a compaction resumes from, supplied by the caller.
+///
+/// It is a parameter rather than something this function infers from the rows:
+/// a checkpoint is not on the message tree, so a projected session has no
+/// `summary` row to find, and inferring one meant every compaction after the
+/// first re-summarized the whole session with no memory of what had already been
+/// distilled.
 ///
 /// Four rules decide the cut, and each exists to stop a specific way a
 /// compaction loses work it meant to keep:
@@ -518,12 +551,12 @@ pub fn select_plan(
     messages: &[StoredMessage],
     records: &[ToolRecord],
     keep_recent_tokens: u64,
+    start: usize,
 ) -> Option<CompactionPlan> {
     let len = messages.len();
-    if len <= MIN_TAIL_MESSAGES || keep_recent_tokens == 0 {
+    if len <= MIN_TAIL_MESSAGES || keep_recent_tokens == 0 || start >= len {
         return None;
     }
-    let start = messages.iter().rposition(|m| m.summary).unwrap_or(0);
     let boundaries = turn_boundaries(messages, start);
     if boundaries.is_empty() {
         return None;
@@ -705,17 +738,40 @@ fn tool_tokens(messages: &[StoredMessage], records: &[ToolRecord]) -> Vec<u64> {
 }
 
 /// Serialize the head of the conversation into a transcript for the
-/// summarizer. Each message becomes a role section with its content
-/// (truncated to `TOOL_OUTPUT_MAX_CHARS`); assistant sections are followed
-/// by the tool activity that belongs to them (name, worker, truncated args
-/// and output). The transcript ends with ground-truth file lists derived
-/// from `tool_records`. `base_seq` is the dense message index of
-/// `messages[0]` in the full session, used to match each record to its
-/// message.
+/// summarizer. Each message becomes a role section with its content (cut to
+/// [`BODY_MAX_CHARS`]); assistant sections are followed by the tool activity
+/// that belongs to them (name, worker, truncated args and output). The
+/// transcript ends with ground-truth file lists derived from `tool_records`.
+/// `base_seq` is the dense message index of `messages[0]` in the full session,
+/// used to match each record to its message.
 pub fn serialize_head(
     messages: &[StoredMessage],
     tool_records: &[ToolRecord],
     base_seq: usize,
+) -> String {
+    serialize_head_with(messages, tool_records, base_seq, BODY_MAX_CHARS)
+}
+
+/// [`serialize_head`] with every message body and tool output kept whole, for the
+/// copy spilled to disk.
+///
+/// The summarizer's copy is cut down because its request has to fit a window. The
+/// spilled copy is what a checkpoint points at when it tells the next model to
+/// read an exact quote rather than guess at it, so cutting it would make the
+/// pointer lie about the one thing it exists for.
+pub fn serialize_head_full(
+    messages: &[StoredMessage],
+    tool_records: &[ToolRecord],
+    base_seq: usize,
+) -> String {
+    serialize_head_with(messages, tool_records, base_seq, usize::MAX)
+}
+
+fn serialize_head_with(
+    messages: &[StoredMessage],
+    tool_records: &[ToolRecord],
+    base_seq: usize,
+    body_cap: usize,
 ) -> String {
     let mut out = String::new();
     for (idx, m) in messages.iter().enumerate() {
@@ -732,7 +788,7 @@ pub fn serialize_head(
             continue;
         }
         out.push_str(&format!("### {role}\n"));
-        let content = truncate(&m.content, TOOL_OUTPUT_MAX_CHARS);
+        let content = truncate(&m.content, body_cap);
         out.push_str(content);
         if !content.ends_with('\n') {
             out.push('\n');
@@ -746,7 +802,7 @@ pub fn serialize_head(
             for record in tool_records.iter().filter(|r| {
                 r.message_seq as usize == base_seq + idx || r.message_id == messages[idx].id
             }) {
-                push_tool_activity(&mut out, record);
+                push_tool_activity(&mut out, record, body_cap);
             }
         }
         out.push('\n');
@@ -758,7 +814,7 @@ pub fn serialize_head(
 /// Append one tool call's activity to the transcript: a header line with the
 /// tool name, worker tag, status, and truncated args, then the truncated
 /// output when present.
-fn push_tool_activity(out: &mut String, record: &ToolRecord) {
+fn push_tool_activity(out: &mut String, record: &ToolRecord, body_cap: usize) {
     let name = match &record.worker {
         Some(worker) => format!("{} ({worker})", record.name),
         None => record.name.clone(),
@@ -768,7 +824,7 @@ fn push_tool_activity(out: &mut String, record: &ToolRecord) {
     out.push_str(&format!("[{name} {status}] {args}\n"));
     let output = record.output.trim();
     if !output.is_empty() {
-        out.push_str(truncate(output, TOOL_OUTPUT_MAX_CHARS));
+        out.push_str(truncate(output, body_cap));
         out.push('\n');
     }
 }
@@ -864,6 +920,11 @@ fn truncate(s: &str, max: usize) -> &str {
 /// Some servers truncate an oversized request rather than reject it, which would
 /// write a checkpoint that never saw most of what it replaced. The end of the
 /// region is kept: the newest messages are the ones closest to the work in hand.
+///
+/// The budget is compared against the text's **character** count, because that is
+/// what [`shuvarie_llm::estimate_text_tokens`] counts. Comparing it against the
+/// byte length would cut a CJK or emoji transcript to about a third of the
+/// tokens an English one of the same size gets.
 fn cap_region(head_text: &str, limits: CompactionLimits) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
 
@@ -873,12 +934,18 @@ fn cap_region(head_text: &str, limits: CompactionLimits) -> std::borrow::Cow<'_,
     }
     let budget =
         usize::try_from(limit.saturating_mul(CHARS_PER_TOKEN as u64)).unwrap_or(usize::MAX);
-    if head_text.len() <= budget {
+    let chars = head_text.chars().count();
+    if chars <= budget {
         return Cow::Borrowed(head_text);
     }
-    let start = head_text.ceil_char_boundary(head_text.len() - budget);
+    let skip = chars - budget;
+    let start = head_text
+        .char_indices()
+        .nth(skip)
+        .map(|(at, _)| at)
+        .unwrap_or(head_text.len());
     Cow::Owned(format!(
-        "[… {start} earlier characters left out: this transcript is capped at about {limit} \
+        "[… {skip} earlier characters left out: this transcript is capped at about {limit} \
          tokens, and its newest part is kept …]\n{}",
         head_text.get(start..).unwrap_or_default()
     ))
@@ -925,7 +992,17 @@ pub async fn summarize(
     }
     let prompt_tokens =
         shuvarie_llm::estimate_text_tokens(&preamble) + shuvarie_llm::estimate_text_tokens(&task);
-    let (max_tokens, _tight) = ctx.limits.checkpoint_tokens(prompt_tokens);
+    let (max_tokens, tight) = ctx.limits.checkpoint_tokens(prompt_tokens);
+    if tight && let Some(events) = ctx.notices {
+        let _ = events
+            .send(crate::Event::CompactionNotice {
+                text: format!(
+                    "the window leaves room for only {max_tokens} tokens of checkpoint: this \
+                     summary may be refused as too long"
+                ),
+            })
+            .await;
+    }
     let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<shuvarie_llm::StreamItem>(16);
     let usage = std::sync::Arc::new(std::sync::Mutex::new(shuvarie_llm::TokenUsage::default()));
     let result = {
@@ -1176,6 +1253,7 @@ mod tests {
             instruction: None,
             previous: None,
             transcript: None,
+            notices: None,
         });
         assert!(!base.contains("focus on the migration"));
         assert!(!base.contains("previous checkpoint"));
@@ -1185,6 +1263,7 @@ mod tests {
             instruction: Some("focus on the migration plan"),
             previous: None,
             transcript: None,
+            notices: None,
         });
         assert!(focused.starts_with(&base));
         assert!(focused.contains("focus on the migration plan"));
@@ -1194,6 +1273,7 @@ mod tests {
             instruction: None,
             previous: Some("earlier work"),
             transcript: None,
+            notices: None,
         });
         assert!(
             merged.contains("previous checkpoint"),
@@ -1326,11 +1406,11 @@ mod tests {
         let msgs: Vec<StoredMessage> = (0..MIN_TAIL_MESSAGES)
             .map(|_| msg(MsgRole::User, "hi"))
             .collect();
-        assert!(select_plan(&msgs, &[], 20_000).is_none());
+        assert!(select_plan(&msgs, &[], 20_000, 0).is_none());
         let bigger: Vec<StoredMessage> = (0..MIN_TAIL_MESSAGES + 3)
             .map(|_| msg(MsgRole::User, "hi"))
             .collect();
-        let plan = select_plan(&bigger, &[], 20_000).unwrap();
+        let plan = select_plan(&bigger, &[], 20_000, 0).unwrap();
         assert_eq!(plan.start, 0);
         assert_eq!(
             plan.cut, 3,
@@ -1356,7 +1436,7 @@ mod tests {
                 }
             })
             .collect();
-        let plan = select_plan(&msgs, &[], 100_000).unwrap();
+        let plan = select_plan(&msgs, &[], 100_000, 0).unwrap();
         assert_eq!(plan.start, 0);
         assert_eq!(plan.cut, 4, "the cut snapped past the reply at 3");
         assert_eq!(plan.summarized, 4);
@@ -1379,7 +1459,7 @@ mod tests {
                 }
             })
             .collect();
-        let plan = select_plan(&msgs, &[], 100).expect("a transcript over its budget");
+        let plan = select_plan(&msgs, &[], 100, 0).expect("a transcript over its budget");
         assert_eq!(
             plan.cut, 8,
             "one turn fit the budget, so the floor pulled in a second"
@@ -1408,7 +1488,7 @@ mod tests {
             })
             .collect();
         // 4 000 tokens of span, a 1 000-token tail.
-        let plan = select_plan(&msgs, &[], 1_000).expect("a cut");
+        let plan = select_plan(&msgs, &[], 1_000, 0).expect("a cut");
         assert!(
             plan.summarized >= plan.kept,
             "{} summarized against {} kept",
@@ -1439,7 +1519,7 @@ mod tests {
         msgs[4] = msg(MsgRole::User, &"x".repeat(4_000));
         msgs.push(msg(MsgRole::Assistant, &"x".repeat(40)));
 
-        let plan = select_plan(&msgs, &[], 100).expect("a cut");
+        let plan = select_plan(&msgs, &[], 100, 0).expect("a cut");
         assert!(plan.split_turn, "no whole-turn tail fits the ceiling");
         assert_eq!(plan.cut, 5, "the cut moved past the oversized question");
         assert!(!plan.over_ceiling(), "splitting honored the ceiling");
@@ -1463,7 +1543,7 @@ mod tests {
             .collect();
         msgs.push(msg(MsgRole::Assistant, &"x".repeat(40_000)));
 
-        let plan = select_plan(&msgs, &[], 100).expect("a cut");
+        let plan = select_plan(&msgs, &[], 100, 0).expect("a cut");
         assert!(
             plan.over_ceiling(),
             "a single 10k-token reply cannot be cut"
@@ -1471,31 +1551,49 @@ mod tests {
         assert!(!plan.split_turn, "there is no interior boundary to move to");
     }
 
+    /// The resume point is the caller's, not inferred from the rows: a projected
+    /// checkpoint is off the message tree, so there is no `summary` row to find.
     #[test]
-    fn select_plan_resumes_from_previous_summary() {
-        let mut msgs: Vec<StoredMessage> = Vec::new();
-        for i in 0..10 {
-            if i == 2 {
-                msgs.push(summary_msg("prior summary"));
-            } else {
-                msgs.push(msg(MsgRole::User, &format!("m{i}")));
-            }
-        }
-        let plan = select_plan(&msgs, &[], 20_000).unwrap();
-        assert_eq!(plan.start, 2, "head resumes at the previous summary");
+    fn select_plan_starts_where_the_caller_says() {
+        let mut msgs: Vec<StoredMessage> = (0..10)
+            .map(|i| msg(MsgRole::User, &format!("m{i}")))
+            .collect();
+        msgs[2] = summary_msg("prior summary");
+        let plan = select_plan(&msgs, &[], 20_000, 2).unwrap();
+        assert_eq!(plan.start, 2, "the head resumes at the caller's point");
         assert_eq!(plan.cut, 6, "floor tail applies from the span");
+        assert_eq!(
+            plan.summarized, 4,
+            "only what the checkpoint does not cover"
+        );
+    }
+
+    /// Rows before the caller's resume point are the previous checkpoint's
+    /// business; a plan that starts there would summarize them a second time.
+    #[test]
+    fn select_plan_ignores_rows_before_the_resume_point() {
+        let msgs: Vec<StoredMessage> = (0..12)
+            .map(|i| msg(MsgRole::User, &format!("m{i}")))
+            .collect();
+        let first = select_plan(&msgs, &[], 20_000, 0).expect("a first cut");
+        let second = select_plan(&msgs, &[], 20_000, first.cut).expect("a second cut");
+        assert_eq!(
+            second.start, first.cut,
+            "the second pass resumes at the cut"
+        );
+        assert!(second.cut > second.start);
     }
 
     #[test]
-    fn select_plan_none_when_summary_is_in_the_tail() {
+    fn select_plan_none_when_nothing_is_left_after_the_resume_point() {
         let mut msgs: Vec<StoredMessage> = (0..8)
             .map(|i| msg(MsgRole::User, &format!("m{i}")))
             .collect();
         let len = msgs.len();
         msgs[len - 2] = summary_msg("recent summary");
         assert!(
-            select_plan(&msgs, &[], 20_000).is_none(),
-            "nothing new to summarize before the tail"
+            select_plan(&msgs, &[], 20_000, len - 2).is_none(),
+            "the floor tail reaches the resume point, so nothing is left to summarize"
         );
     }
 
@@ -1519,8 +1617,9 @@ mod tests {
         }
         msgs[len - MIN_TAIL_MESSAGES] = summary_msg("prior summary");
 
-        let plan = select_plan(&msgs, &[], 20_000).expect("a heavy tail still compacts");
-        assert_eq!(plan.start, len - MIN_TAIL_MESSAGES);
+        let plan = select_plan(&msgs, &[], 20_000, len - MIN_TAIL_MESSAGES)
+            .expect("a heavy tail still compacts");
+        assert_eq!(plan.start, len - MIN_TAIL_MESSAGES, "starting where told");
         assert_eq!(
             plan.cut,
             len - 1,
@@ -1544,13 +1643,13 @@ mod tests {
         rec.message_id = 70;
         rec.output = "x".repeat(400_000); // 100k tokens of tool output
 
-        let plan = select_plan(&msgs, &[rec.clone()], 100_000).unwrap();
+        let plan = select_plan(&msgs, &[rec.clone()], 100_000, 0).unwrap();
         assert_eq!(
             plan.cut, 7,
             "the tool-heavy reply's cut snaps to the next user message"
         );
         assert_eq!(plan.summarized, 7);
-        let plan = select_plan(&msgs, &[], 100_000).unwrap();
+        let plan = select_plan(&msgs, &[], 100_000, 0).unwrap();
         assert_eq!(
             plan.cut, 4,
             "without the tool activity the same tail fits and floors"
@@ -1628,9 +1727,72 @@ mod tests {
         );
     }
 
+    /// The summary request carries a cut-down copy so it fits the window; the
+    /// copy spilled to disk is what the checkpoint points at for an exact quote,
+    /// so it keeps every word or the pointer lies.
+    #[test]
+    fn the_spilled_copy_keeps_text_the_summary_drops() {
+        let long = "x".repeat(BODY_MAX_CHARS + 5_000);
+        let m = msg(MsgRole::User, &long);
+        let summary = serialize_head(std::slice::from_ref(&m), &[], 0);
+        let spill = serialize_head_full(&[m], &[], 0);
+        assert!(
+            summary.len() < long.len(),
+            "the summarizer's copy is cut to the cap"
+        );
+        assert!(
+            spill.len() >= long.len(),
+            "the spilled copy keeps every character"
+        );
+    }
+
+    /// A transcript is budgeted in the unit it is measured in. Comparing the
+    /// byte length against a character budget cut a CJK session to about a third
+    /// of the tokens an English one of the same size got.
+    #[test]
+    fn cap_region_budgets_in_characters_not_bytes() {
+        let limits = CompactionLimits {
+            keep_recent_tokens: 1_000,
+            window: 1_000, // a 60% region limit: 600 tokens, 2 400 characters
+        };
+        // 2 000 three-byte characters: 6 000 bytes, but only 2 000 of the
+        // characters the estimate counts.
+        let head = "字".repeat(2_000);
+        assert_eq!(
+            cap_region(&head, limits).as_ref(),
+            head.as_str(),
+            "a region inside the character budget is not cut"
+        );
+    }
+
+    /// The path comes from a user-set directory, so it must not be able to move
+    /// the cut a later merge makes.
+    #[test]
+    fn a_transcript_path_cannot_break_the_footer() {
+        let footer = Info {
+            replaced_messages: 2,
+            replaced_tokens: 10,
+            kept_messages: 1,
+            kept_tokens: 5,
+            transcript: Some(std::path::PathBuf::from("/tmp/a\"b</compaction_info>/c")),
+        }
+        .render();
+        assert_eq!(
+            footer.matches(INFO_CLOSE).count(),
+            1,
+            "one closing tag, whatever the path holds: {footer}"
+        );
+        assert!(
+            !footer.contains('"') || footer.starts_with(INFO_OPEN),
+            "{footer}"
+        );
+        let summary = format!("## Objective\nship it\n\n{footer}");
+        assert_eq!(body(&summary), "## Objective\nship it");
+    }
+
     #[test]
     fn serialize_head_truncates_long_content() {
-        let long = "x".repeat(TOOL_OUTPUT_MAX_CHARS + 100);
+        let long = "x".repeat(BODY_MAX_CHARS + 100);
         let m = msg(MsgRole::User, &long);
         let s = serialize_head(&[m], &[], 0);
         assert!(s.contains("### User"));
