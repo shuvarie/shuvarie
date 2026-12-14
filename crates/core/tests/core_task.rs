@@ -2441,7 +2441,7 @@ fn active_path_of(stored: &shuvarie_db::StoredSession) -> Vec<shuvarie_db::Store
 /// pre-compaction tip so the compacted history stays on the active path, and
 /// the summarizer request carries the instruction plus the summary format.
 #[tokio::test]
-async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
+async fn manual_compact_records_a_checkpoint_and_forwards_the_focus() {
     let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let addr = spawn_mock_openai_recording("Compacted summary.", bodies.clone());
     let mut connections = empty_connections();
@@ -2552,20 +2552,44 @@ async fn manual_compact_splices_the_summary_and_forwards_the_focus() {
         "Compacted summary."
     );
     let path = active_path_of(&stored);
-    let summary_pos = path
-        .iter()
-        .position(|m| m.id == summaries[0].id)
-        .expect("summary sits on the active path");
-    // Head [u1, a1], summary, kept tail [u2, a2, u3, a3]: the tail's first
-    // message hangs under the summary and the leaf is the old tip.
-    assert_eq!(summary_pos, 2);
-    assert_eq!(path.len(), 7, "summary + 6 original messages");
+    // The transcript is untouched: the checkpoint is a row of its own, off the
+    // tree, so the active path still holds every original message and the leaf
+    // never moved.
+    assert_eq!(path.len(), 6, "the six original messages, nothing inserted");
+    assert!(path.iter().all(|m| !m.summary), "no summary on the path");
+    assert_eq!(
+        summaries[0].parent_id, None,
+        "a checkpoint hangs from nothing"
+    );
+    assert_eq!(stored.leaf_id, Some(path[5].id), "the leaf never moved");
     assert_eq!(path[0].content, "first");
-    assert_eq!(summaries[0].parent_id, Some(path[1].id));
-    assert_eq!(path[3].content, "second");
-    assert_eq!(path[3].parent_id, Some(summaries[0].id));
-    assert_eq!(stored.leaf_id, Some(path[6].id), "leaf back at the old tip");
-    assert_eq!(path[6].role, shuvarie_db::MsgRole::Assistant);
+    assert_eq!(path[5].role, shuvarie_db::MsgRole::Assistant);
+    // The session points at the checkpoint and at the first message it keeps.
+    assert_eq!(stored.summary_id, Some(summaries[0].id));
+    assert_eq!(
+        stored.summary_cut_id,
+        Some(path[2].id),
+        "kept from \"second\""
+    );
+    // The request view is the checkpoint followed by the kept tail; the head it
+    // replaced is not sent, though it is still stored.
+    let view: Vec<String> = shuvarie_core::Session::from_stored(stored)
+        .history_for_send()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert!(view[0].starts_with("Compacted summary."), "{view:?}");
+    // `history_for_send` stops before the pending tip, so the tail is every kept
+    // row but the newest.
+    let kept: Vec<String> = path[2..path.len() - 1]
+        .iter()
+        .map(|m| m.content.clone())
+        .collect();
+    assert_eq!(
+        view[1..],
+        kept[..],
+        "the checkpoint leads and the kept tail follows word for word"
+    );
 
     // The summarizer request carried the focus instruction and the summary
     // format over a transcript of the summarized head.
@@ -4484,8 +4508,8 @@ async fn a_new_prompt_after_a_restart_on_a_compacted_session_keeps_the_tail() {
     recv_skills_loaded(&mut event_rx).await;
     let loaded = recv_session_loaded(&mut event_rx).await;
     assert!(
-        !loaded.summaries.is_empty(),
-        "the reload marks the summary node, or the compacted head would be sent again"
+        loaded.checkpoint.is_some(),
+        "the reload carries the checkpoint, or the compacted head would be sent again"
     );
     send_and_drain(&cmd_tx, &mut event_rx, "fourth task").await;
     drop(cmd_tx);

@@ -86,6 +86,17 @@ pub struct StoredSession {
     /// [`EMPTY_LEAF`] marks a cleared path; `None` is a legacy unset leaf
     /// (or a fresh session without messages).
     pub leaf_id: Option<u64>,
+    /// The checkpoint standing in for the messages before
+    /// [`summary_cut_id`](Self::summary_cut_id), if the session has been
+    /// compacted. Nothing is reparented: the transcript stays whole and the
+    /// request view is rebuilt from these pointers.
+    pub summary_id: Option<u64>,
+    /// The first message the checkpoint keeps verbatim.
+    pub summary_cut_id: Option<u64>,
+    /// The checkpoint the newest one replaced, which undo restores.
+    pub prev_summary_id: Option<u64>,
+    /// That checkpoint's cut.
+    pub prev_cut_id: Option<u64>,
     pub messages: Vec<StoredMessage>,
     pub tool_calls: Vec<StoredToolCall>,
     pub scroll: StoredScroll,
@@ -553,6 +564,10 @@ impl Store {
             model: session.model,
             scene: session.scene,
             leaf_id: session.leaf_id,
+            summary_id: session.summary_id,
+            summary_cut_id: session.summary_cut_id,
+            prev_summary_id: session.prev_summary_id,
+            prev_cut_id: session.prev_cut_id,
             messages,
             tool_calls,
             scroll,
@@ -585,6 +600,10 @@ impl Store {
             model: session.model,
             scene: session.scene,
             leaf_id: session.leaf_id,
+            summary_id: session.summary_id,
+            summary_cut_id: session.summary_cut_id,
+            prev_summary_id: session.prev_summary_id,
+            prev_cut_id: session.prev_cut_id,
             messages,
             tool_calls,
             scroll,
@@ -953,6 +972,72 @@ impl Store {
     /// Point the session's active branch at a (possibly new) tip; `None`
     /// clears it to an empty active path. A raw update bypasses the model's
     /// auto-timestamp, so `updated_at` is untouched.
+    /// Append a checkpoint row and return it.
+    ///
+    /// The row is a **root of its own**, not a link in the session's chain: a
+    /// compaction no longer rewrites the transcript, so nothing hangs from the
+    /// checkpoint and the active leaf is left where it was. The session's
+    /// `summary_id`/`summary_cut_id` are what make it the view's first message
+    /// ([`Self::set_checkpoint`]).
+    pub async fn append_checkpoint(
+        &mut self,
+        session_id: uuid::Uuid,
+        content: &str,
+    ) -> Result<StoredMessage> {
+        let seq = self.next_seq(session_id).await?;
+        let msg = toasty::create!(Message {
+            session_id,
+            parent_id: None,
+            seq,
+            role: MsgRole::Assistant,
+            content: content.to_string(),
+            reasoning: String::new(),
+            text_segments: String::new(),
+            interrupted: false,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            cached_input_tokens: 0,
+            reasoning_tokens: 0,
+            cost: 0.0,
+            summary: true,
+            request_json: String::new(),
+            model_code: None,
+            scene: None,
+            duration_ms: None,
+        })
+        .exec(&mut self.db)
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?;
+        self.touch_session(session_id).await?;
+        Ok(StoredMessage::from(msg))
+    }
+
+    /// Point `session` at a checkpoint, remembering the one it replaces.
+    ///
+    /// `summary` and `cut` of `None` mean the session sends its whole transcript
+    /// again, which is what undo falls back to on the first compaction.
+    pub async fn set_checkpoint(
+        &mut self,
+        session: uuid::Uuid,
+        summary: Option<u64>,
+        cut: Option<u64>,
+        prev_summary: Option<u64>,
+        prev_cut: Option<u64>,
+    ) -> Result<()> {
+        toasty::update!(Session::filter_by_id(session) {
+            summary_id: summary,
+            summary_cut_id: cut,
+            prev_summary_id: prev_summary,
+            prev_cut_id: prev_cut,
+        })
+        .exec(&mut self.db)
+        .await
+        .map_err(|e| DbError::Query(e.to_string()))?;
+        self.touch_session(session).await?;
+        Ok(())
+    }
+
     pub async fn set_active_leaf(&mut self, id: uuid::Uuid, leaf_id: Option<u64>) -> Result<()> {
         toasty::sql::statement("UPDATE sessions SET leaf_id = ?1 WHERE id = ?2")
             .bind_typed(leaf_id.unwrap_or(EMPTY_LEAF), db::Type::UnsignedInteger(8))

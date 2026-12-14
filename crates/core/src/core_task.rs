@@ -1608,6 +1608,52 @@ pub async fn run(
                             }
                         }
                     }
+                    Command::RestoreCompaction => {
+                        if is_busy(&ctx, pending_retry.as_ref()) {
+                            let _ = ctx
+                                .event_tx
+                                .send(Event::SessionError {
+                                    error: "a turn is in flight; wait for it to finish before \
+                                           undoing a compaction"
+                                        .into(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        let Some(s) = &ctx.session else { continue };
+                        let Some(sid) = s.lock().await.id else { continue };
+                        match restore_compaction(&mut ctx.store, sid).await {
+                            Ok(true) => match reload_session(&mut ctx, sid).await {
+                                Ok(session) => {
+                                    let _ = ctx.event_tx.send(Event::SessionCompacted { session }).await;
+                                }
+                                Err(e) => {
+                                    let _ = ctx
+                                        .event_tx
+                                        .send(Event::SessionError { error: e })
+                                        .await;
+                                }
+                            },
+                            Ok(false) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::SessionError {
+                                        error: "nothing to undo — this session has not been \
+                                               compacted"
+                                            .into(),
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::SessionError {
+                                        error: format!("undoing the compaction failed: {e}"),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
                     Command::Replay => {
                         if stream_busy(&ctx.active_stream, &ctx.event_tx).await {
                             continue;
@@ -2658,6 +2704,25 @@ async fn fork_session(
             .await
             .map_err(|e| e.to_string())?;
     }
+    // A fork rewinds the path, so a checkpoint whose cut is no longer on it
+    // describes a conversation that is not being sent: drop it and the session
+    // sends whatever its new path holds. A fork that keeps the cut keeps the
+    // checkpoint, which is what makes forking inside a compacted tail continue
+    // from the same view.
+    let reloaded = store
+        .load_session(session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if reloaded.summary_id.is_some()
+        && !reloaded
+            .summary_cut_id
+            .is_some_and(|cut| chain_of(&reloaded).contains(&cut))
+    {
+        store
+            .set_checkpoint(session_id, None, None, None, None)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     Ok(prompt)
 }
 
@@ -2699,12 +2764,16 @@ async fn summarizer_for(ctx: &mut CoreCtx) -> Option<(ProviderClient, String)> {
 
 /// Run one compaction pass over the active path: select the split (keep the
 /// recent tail within `keep_recent_tokens`), serialize the head, summarize it
-/// (with the optional focus `instruction`), splice the summary into the chain
-/// at the cut point, reparent the first tail message under it, and point the
-/// active leaf back at the pre-compaction tip so the compacted history —
-/// summary plus kept tail — stays on the active path (and, for the
-/// auto-resume flow, the tip is the interrupted turn's partial reply:
-/// `resume_last_turn` continues it, keeping the partial on the active path).
+/// (with the optional focus `instruction`), and record the result as a
+/// **checkpoint**.
+///
+/// Nothing in the transcript is rewritten. The summary is appended as a row of
+/// its own and the session is pointed at it and at the first message it keeps
+/// verbatim; the rows before that stay where they are, so the history remains
+/// whole and navigable, and undoing this is a pointer write
+/// ([`restore_compaction`]). The active leaf is not moved either: a compaction
+/// is a view of the conversation, not a fork of it.
+///
 /// `events` brackets the summarizer call with
 /// `CompactionStarted`/`CompactionFinished` when given. `Ok(false)` when
 /// there is no summarizable span.
@@ -2792,21 +2861,54 @@ async fn compact_active_path(
         }
         .render()
     );
-    let parent = path[plan.cut - 1].id;
+    // The checkpoint is a row off the message tree, so nothing hangs from it and
+    // the leaf stays at the tip: the transcript is untouched, and the request
+    // view puts this in front of the kept tail
+    // (`Session::history_for_send_until`).
     let msg = store
-        .append_summary(session_id, Some(parent), &summary)
+        .append_checkpoint(session_id, &summary)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(first_tail) = path.get(plan.cut) {
-        let _ = store.set_message_parent(first_tail.id, Some(msg.id)).await;
-    }
-    // `append_summary` points the leaf at the summary (the fork flow wants
-    // that); compaction keeps summarizing forward, so the leaf must return
-    // to the pre-compaction tip — the kept tail's last message — or the
-    // tail would fall off the active path.
-    if let Some(tip) = path.last() {
-        let _ = store.set_active_leaf(session_id, Some(tip.id)).await;
-    }
+    // What this checkpoint replaces becomes the session's previous one, so undo
+    // can step back a generation instead of only clearing.
+    store
+        .set_checkpoint(
+            session_id,
+            Some(msg.id),
+            path.get(plan.cut).map(|message| message.id),
+            stored.summary_id,
+            stored.summary_cut_id,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Undo the session's newest compaction: restore the checkpoint it replaced, or
+/// drop back to the whole transcript when it was the first one. The undone
+/// checkpoint row is deleted. `Ok(false)` when the session has no checkpoint.
+async fn restore_compaction(store: &mut Store, session_id: uuid::Uuid) -> Result<bool, String> {
+    let stored = store
+        .load_session(session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(current) = stored.summary_id else {
+        return Ok(false);
+    };
+    store
+        .set_checkpoint(
+            session_id,
+            stored.prev_summary_id,
+            stored.prev_cut_id,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    store
+        .delete_message(current)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(true)
 }
 

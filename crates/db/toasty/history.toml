@@ -19,3 +19,8 @@ snapshot_name = "20261002_084046_snapshot.toml"
 id = 6338662329438534151
 name = "20261008_113627_message_duration.sql"
 snapshot_name = "20261008_113627_snapshot.toml"
+
+[[migrations]]
+id = 1842747918937385038
+name = "20261215_090000_session_compaction_pointers.sql"
+snapshot_name = "20261215_090000_snapshot.toml"

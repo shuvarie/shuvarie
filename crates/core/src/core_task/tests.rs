@@ -12,6 +12,71 @@ fn provider(id: &str, kind: &str) -> ProviderConfig {
     ProviderConfig::new(id, kind, Some("tok".into()), None)
 }
 
+/// Undo is a pointer write: the checkpoint row the session pointed at is
+/// dropped, and the one it had replaced becomes the session's again. On the
+/// first compaction there is nothing to restore, so the session falls back to
+/// its whole transcript.
+#[tokio::test]
+async fn undoing_a_compaction_restores_the_previous_checkpoint() {
+    use shuvarie_llm::Role;
+
+    let mut store = Store::open_in_memory().await.unwrap();
+    let sid = store.create_session("t", None, None, None).await.unwrap();
+    let u1 = store
+        .append_message(sid, None, Role::User, "u1")
+        .await
+        .unwrap();
+    let first = store
+        .append_checkpoint(sid, "first checkpoint")
+        .await
+        .unwrap();
+    store
+        .set_checkpoint(sid, Some(first.id), Some(u1.id), None, None)
+        .await
+        .unwrap();
+
+    let u2 = store
+        .append_message(sid, Some(u1.id), Role::User, "u2")
+        .await
+        .unwrap();
+    let second = store
+        .append_checkpoint(sid, "second checkpoint")
+        .await
+        .unwrap();
+    store
+        .set_checkpoint(
+            sid,
+            Some(second.id),
+            Some(u2.id),
+            Some(first.id),
+            Some(u1.id),
+        )
+        .await
+        .unwrap();
+
+    assert!(restore_compaction(&mut store, sid).await.unwrap());
+    let stored = store.load_session(sid).await.unwrap();
+    assert_eq!(stored.summary_id, Some(first.id), "the earlier one is back");
+    assert_eq!(stored.summary_cut_id, Some(u1.id));
+    assert_eq!(stored.prev_summary_id, None, "nothing before the first");
+    assert!(
+        stored.messages.iter().all(|m| m.id != second.id),
+        "the undone row is gone rather than left behind"
+    );
+    assert!(
+        stored.messages.iter().any(|m| m.id == first.id),
+        "the restored checkpoint row survives"
+    );
+
+    assert!(restore_compaction(&mut store, sid).await.unwrap());
+    let stored = store.load_session(sid).await.unwrap();
+    assert_eq!(stored.summary_id, None, "the whole transcript comes back");
+    assert!(
+        !restore_compaction(&mut store, sid).await.unwrap(),
+        "nothing left"
+    );
+}
+
 /// `[context]` limits sized as a 128k-window model would have them: the value a
 /// test names is the tail it asked to keep, and the window is what a catalog
 /// entry for such a model reports.

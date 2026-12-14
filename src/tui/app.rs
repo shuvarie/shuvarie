@@ -3566,6 +3566,15 @@ impl App {
                         .send(shuvarie_core::Command::CompactSession { instruction });
                 }
             }
+            CommandAction::Uncompact => {
+                if self.session.session_id.is_none() {
+                    self.session.update(SessionMessage::ShowError {
+                        error: "no active session".into(),
+                    });
+                } else {
+                    self.ctx.send(shuvarie_core::Command::RestoreCompaction);
+                }
+            }
             CommandAction::Reload => {
                 self.send_all(shuvarie_core::Command::Reload);
             }

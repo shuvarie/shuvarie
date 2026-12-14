@@ -211,6 +211,18 @@ pub struct Session {
     /// The message id of the active branch's tip; the chain from it up to the
     /// root (via `messages.parent_id`) is the conversation's active path.
     pub leaf_id: Option<u64>,
+    /// The checkpoint row standing in for the messages before
+    /// [`summary_cut_id`](Self::summary_cut_id), if the session has been
+    /// compacted. The row is not on the message tree: the transcript stays whole
+    /// and the request view is rebuilt from these pointers instead.
+    pub summary_id: Option<u64>,
+    /// The first message the checkpoint keeps verbatim. Messages before it are
+    /// represented by [`summary_id`](Self::summary_id) and are not sent.
+    pub summary_cut_id: Option<u64>,
+    /// The checkpoint the newest one replaced, which undo restores.
+    pub prev_summary_id: Option<u64>,
+    /// That checkpoint's cut.
+    pub prev_cut_id: Option<u64>,
     #[auto]
     pub created_at: jiff::Timestamp,
     #[auto]

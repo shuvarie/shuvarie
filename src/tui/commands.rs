@@ -37,6 +37,9 @@ pub enum CommandAction {
     UndoLastTurn,
     Replay,
     Compact,
+    /// Undo the newest compaction: the transcript was never rewritten, so this
+    /// is a pointer write.
+    Uncompact,
     Reload,
     McpServers,
     McpReconnect,
@@ -48,7 +51,7 @@ pub enum CommandAction {
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 33] = [
+    pub const ALL: [CommandAction; 34] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -74,6 +77,7 @@ impl CommandAction {
         CommandAction::UndoLastTurn,
         CommandAction::Replay,
         CommandAction::Compact,
+        CommandAction::Uncompact,
         CommandAction::Reload,
         CommandAction::McpServers,
         CommandAction::McpReconnect,
@@ -111,6 +115,7 @@ impl CommandAction {
             CommandAction::UndoLastTurn => "undo",
             CommandAction::Replay => "replay",
             CommandAction::Compact => "compact",
+            CommandAction::Uncompact => "uncompact",
             CommandAction::Reload => "reload",
             CommandAction::McpServers => "mcp",
             CommandAction::McpReconnect => "mcp-reconnect",
@@ -321,6 +326,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "Compact context",
             "Summarize older history; optional focus instruction",
             CommandAction::Compact,
+        ),
+        CommandEntry::builtin(
+            "Uncompact context",
+            "Undo the newest compaction; the full history comes back",
+            CommandAction::Uncompact,
         ),
         CommandEntry::builtin(
             "Reload skills",

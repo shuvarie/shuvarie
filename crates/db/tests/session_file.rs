@@ -197,6 +197,8 @@ async fn import_of_a_file_without_a_leaf_falls_back_to_none() {
             model: None,
             scene: None,
             leaf_id: None,
+            summary_id: None,
+            summary_cut_id: None,
             created_at: None,
             updated_at: None,
         },

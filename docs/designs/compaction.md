@@ -241,39 +241,41 @@ newest five; a session id cannot escape the data directory; a missing data
 directory yields no pointer; and the manual-compaction test now asserts the row
 carries prose *plus* a footer whose body is what a later merge reads.
 
-### P4 — Compaction becomes a projection
+### P4 — Compaction becomes a projection — **done**
 
-The one structural change. Sequence it last of the mandatory phases, and only
-after P1–P3 have proven the smaller pieces.
+The structural change: a compaction no longer rewrites the transcript.
 
-1. Migration `crates/db/toasty/migrations/<ts>_session_compaction_pointers.sql`:
-   `summary_id`, `summary_cut_id`, `prev_summary_id`, `prev_cut_id` — all
-   nullable, additive. Update `Session` (`model.rs:197`), `StoredSession`,
-   `session_file.rs` export/import.
-2. `compact_active_path` (`core_task.rs:2693`): append the summary row, write
-   the four pointers, **do not reparent and do not move the leaf**.
-3. `Session::from_stored` (`session.rs:295`) and `history_for_send_until`
-   (`session.rs:690`): build the view as `[checkpoint] + rows[cut..]`, injecting
-   the checkpoint even though it is not on the chain. Missing summary or cut row
-   → full transcript, never a fragment.
-4. `/uncompact` → `Command::RestoreCompaction`, restoring the prev pointers and
-   deleting the now-unused row.
-5. Fork (`Command::ForkSession`, `core_task.rs:1390`): a fork inherits the
-   pointers when the fork point is at or after the cut, and clears them
-   otherwise. A fork-with-summary keeps using the tree — it genuinely is a new
-   branch — and its prefix summary must not be mistaken for a checkpoint, so the
-   view rebuild keys on the session pointers only.
+- **Schema.** Migration `20261215_090000_session_compaction_pointers.sql` adds
+  `summary_id`, `summary_cut_id`, `prev_summary_id`, `prev_cut_id` to `sessions`
+  — additive and nullable. The snapshot beside it was written by hand (no
+  `toasty` CLI in this environment); regenerate it with `toasty migration
+  generate` at the next schema change.
+- **Rows.** `Store::append_checkpoint` writes the summary as a **root of its
+  own** and leaves the leaf alone, where `append_summary` reparented the tail and
+  moved the tip. `Store::set_checkpoint` writes the pointers.
+- **View.** `Session::checkpoint` holds the row, and `history_for_send_until`
+  returns `[checkpoint] + rows[cut..]`. Nothing reparents, the leaf never moves,
+  and the active path keeps every message, so the whole history stays navigable
+  while it is compacted.
+- **Undo.** `/uncompact` (`Command::RestoreCompaction`) restores
+  `prev_summary_id`/`prev_cut_id` and deletes the row it discarded; on the first
+  compaction it drops back to the full transcript. That is the payoff for not
+  rewriting anything: undoing a lossy rewrite is a pointer write.
+- **Fork.** A fork keeps the checkpoint only while its cut is still on the new
+  path; a fork that rewinds past the cut drops it and sends what the path holds.
+- **Dangling safety.** A cut that is no longer on the path (a deleted row) drops
+  the checkpoint, so the session sends its whole transcript rather than a gap.
+- **Usage anchoring.** The cut counts as where the current conversation starts,
+  so pre-compaction requests no longer seed the measured trigger against a
+  history that just shrank.
+- **`/tree`.** A checkpoint is off the tree, so `from_stored` filters summary rows
+  that are not on the path out of the nodes list.
 
-Tests to update: `from_stored_walks_the_active_path_from_the_leaf`,
-`history_for_send_stops_at_the_newest_summary`,
-`from_stored_skips_summary_rows_and_pre_summary_usage_for_last_usage`. New:
-projection ordering (checkpoint leads, tail follows), dangling cut sends
-everything, undo restores exactly what was sent before, fork inheritance both
-ways.
-
-Risk: this is the only phase that can wrong-view a conversation. Gate it behind
-the pointer being present, keep the splice code path until P4 has shipped one
-release, and make the fallback the full transcript.
+Tests: the view is the checkpoint plus the kept tail while the transcript stays
+whole; a dangling cut sends everything; a checkpoint stays out of the tree; undo
+steps back a generation and then to the full transcript; the integration tests
+for manual compaction and for a restart on a compacted session now assert the
+pointers and the projected view instead of a splice.
 
 ### P5 — Prune pass — **done**
 

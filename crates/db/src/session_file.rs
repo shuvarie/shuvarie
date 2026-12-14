@@ -58,6 +58,16 @@ pub struct FileSession {
     /// Message id of the active branch's tip.
     #[serde(default)]
     pub leaf_id: Option<u64>,
+    /// The checkpoint standing in for the messages before
+    /// [`summary_cut_id`](Self::summary_cut_id). An import regenerates message
+    /// ids, so these are written as `None`: an imported session sends its whole
+    /// transcript and compacts again when it needs to, rather than pointing at
+    /// rows that no longer exist.
+    #[serde(default)]
+    pub summary_id: Option<u64>,
+    /// The first message the checkpoint keeps verbatim.
+    #[serde(default)]
+    pub summary_cut_id: Option<u64>,
     /// Session row timestamps, epoch milliseconds; `None` = import with the
     /// current time.
     #[serde(default)]
@@ -156,6 +166,10 @@ impl SessionFile {
                 model: stored.model.clone(),
                 scene: stored.scene.clone(),
                 leaf_id: stored.leaf_id,
+                // The ids are regenerated on import, so the pointers travel as
+                // `None` and the import sends its whole transcript.
+                summary_id: None,
+                summary_cut_id: None,
                 created_at: Some(stored.created_at.as_millisecond()),
                 updated_at: Some(stored.updated_at.as_millisecond()),
             },
