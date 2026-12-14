@@ -151,7 +151,7 @@ unknown window never triggers; a pending completion moves the trigger; the
 summarizer budget follows the window and is floored when tight; an oversized
 region keeps its newest part and an unknown window caps nothing.
 
-### P2 — The planner — **done in the fork**
+### P2 — The planner — **in the fork and wired**
 
 `vendor/riglite/src/memory/compaction/plan.rs`: `plan_cut(messages, from, policy,
 counter) -> Option<WindowCut>`, with `CutPolicy` (`new`, `from_spec`,
@@ -173,21 +173,40 @@ format answers a reply's calls in user messages of their own, so a bare
 `Message::User` test would make every tool exchange a turn boundary and the turn
 floor meaninglessly easy to meet.
 
-**Not applicable to shuvarie:** our request view expands each stored assistant
-row into its calls and results as one unit (`session.rs:718`), so any row
-boundary is already safe. If `select_plan` switches to this planner, pass
-row-atomic messages and the pairing invariant holds for free.
+**Wired into shuvarie.** `crates/core/src/compaction.rs::select_plan` now states
+the same four rules over our own span model, not by converting stored rows into
+`Arc<Message>`:
 
-Wired as `CompactionPolicy::cut_policy(spec)` and `windowed_cut(messages, from,
-spec)`, beside the existing `cut` — additive, so the 985-line suite that pins
-`cut_at` is untouched.
+| Rule | Why |
+| --- | --- |
+| The tail ends at a user row | so the model resumes on a request, not on a reply whose question was summarized away |
+| `MIN_TAIL_TURNS` widened back under the ceiling | one agentic turn can run to a hundred tool calls |
+| ceiling = `min(2 × budget, ½ the span)` | a compaction must replace at least what it keeps |
+| `tighten` forward, reporting `split_turn` / `over_ceiling` | an unaffordable tail shrinks or says so |
 
-Tests: turn-boundary preference; the floor cannot break the ceiling; the share
-invariant (`summarized >= kept`); an oversized turn splits rather than
-swallowing the budget; a single oversized message reports `over_ceiling`; a
-transcript that already fits is left alone; `from` folds the earlier summary in;
-a tool result is not a turn boundary; the pairing invariant as a property over
-three session shapes at four tail budgets.
+`CompactionPlan` grew `summarized`, `kept`, `kept_tokens`, `split_turn`,
+`ceiling` and `over_ceiling()`. Nothing needs a schema change.
+
+**Not ported: `safeCuts`.** In our schema tool calls and results are not rows —
+they live in `tool_records` and are replayed inside the assistant row that made
+them — so every row boundary is already a safe cut. The module documents this so
+nobody adds the pending-call set later.
+
+**Two findings while wiring it.**
+
+1. The share rule is degenerate on a span *smaller* than the budget: half of a
+   one-token transcript is zero, so the post-condition demanded a cut so late
+   that the tail kept a single message. The ceiling now skips the share below the
+   budget, where the small-history floor decides instead.
+2. A head holding nothing but the previous summary now returns `None` rather
+   than a plan: folding a summary into itself rewrites it once per overflow and
+   frees nothing.
+
+Tests: the cut snaps forward past a reply to the next turn; the floor widens to
+two turns when the ceiling affords it; `summarized >= kept` on a 4 000-token span
+with a 1 000-token tail; an oversized turn is split rather than swallowed; a
+single oversized reply reports `over_ceiling`; a head of only the previous
+summary reports nothing to compact.
 
 ### P3 — Checkpoint artifact
 

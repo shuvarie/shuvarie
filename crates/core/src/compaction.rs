@@ -30,6 +30,10 @@ use crate::tool_record::ToolRecord;
 const TOOL_OUTPUT_MAX_CHARS: usize = 2_000;
 const TOOL_ARGS_MAX_CHARS: usize = 500;
 const MIN_TAIL_MESSAGES: usize = 4;
+/// Recent user turns kept when they fit under the ceiling. A preference, bounded
+/// by [`ceiling_for`]: one agentic turn can run to a hundred tool calls, and an
+/// unconditional floor lets it swallow the whole tail budget.
+const MIN_TAIL_TURNS: usize = 2;
 /// The chars/4 heuristic both this crate and rig count tokens with.
 const CHARS_PER_TOKEN: usize = 4;
 
@@ -104,6 +108,7 @@ fn summary_preamble(instruction: Option<&str>) -> String {
 
 /// A compaction plan: the message span `[start, cut)` to summarize, with the
 /// verbatim tail `[cut, len)` kept for the next request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionPlan {
     /// Index where the summarized head begins: the previous summary message
     /// when one exists (folded in as prior context so its coverage carries
@@ -111,61 +116,246 @@ pub struct CompactionPlan {
     pub start: usize,
     /// Index where the verbatim tail begins.
     pub cut: usize,
+    /// How many messages are summarized (`cut - start`).
+    pub summarized: usize,
+    /// How many messages are kept verbatim.
+    pub kept: usize,
+    /// The estimated size of the retained tail: what the next request carries
+    /// word for word.
+    pub kept_tokens: u64,
+    /// Whether the tail begins inside a turn rather than at a user message,
+    /// which happens only when no whole-turn tail fits the ceiling. The
+    /// summarized region still ends on a message boundary and every tool call
+    /// keeps its results, so nothing is orphaned.
+    pub split_turn: bool,
+    /// The most the tail was allowed to claim.
+    pub ceiling: u64,
+}
+
+impl CompactionPlan {
+    /// Whether the retained tail is larger than the policy allows.
+    ///
+    /// It is possible only when the newest message alone is over the ceiling,
+    /// because there is no later boundary to move the cut to. Callers should
+    /// surface it rather than pretend the budget was honored: a compaction that
+    /// leaves the session over budget fires again on the next turn.
+    pub fn over_ceiling(&self) -> bool {
+        self.kept_tokens > self.ceiling
+    }
 }
 
 /// Select the split point: keep the most recent messages verbatim within the
-/// `keep_recent_tokens` tail budget and summarize everything before it. The
-/// head resumes from the previous summary message when one exists (folding it
-/// in as prior context so its coverage carries into the new summary), else
-/// from the session start. When the whole span fits the budget the tail is
-/// floored at `MIN_TAIL_MESSAGES` messages so a small-history overflow still
-/// has a head to summarize; a span that reaches the budget keeps whatever the
-/// budget affords, even fewer messages than the floor. `None` when there is
-/// no summarizable span (too few messages, or nothing new since the previous
-/// summary before the tail).
+/// `keep_recent_tokens` tail budget and summarize everything before it.
+///
+/// The head resumes from the previous summary message when one exists (folding
+/// it in as prior context so its coverage carries into the new summary), else
+/// from the session start.
+///
+/// Four rules decide the cut, and each exists to stop a specific way a
+/// compaction loses work it meant to keep:
+///
+/// - **The tail ends at a turn.** A cut lands on a user message whenever one
+///   fits, so the model resumes on a request rather than on a reply whose
+///   question was already summarized away.
+/// - **The turn floor is a preference, bounded.** `MIN_TAIL_TURNS` recent turns
+///   are widened back into the tail only while it stays under the ceiling. One
+///   agentic turn can run to a hundred tool calls, and an unconditional floor
+///   lets a single turn swallow the whole budget — which is how a compaction
+///   ends up keeping everything it meant to free.
+/// - **A compaction replaces at least what it keeps.** The ceiling is twice the
+///   budget and never more than half the span, so a tail sized from a large
+///   window cannot cover nearly a whole short transcript and leave a checkpoint
+///   that replaced a couple of messages.
+/// - **An unaffordable tail shrinks rather than promising.** When the snapped
+///   cut still keeps more than the ceiling, it moves forward to the first
+///   boundary that fits and the plan reports `split_turn`; when even that is
+///   impossible it reports `over_ceiling`.
+///
+/// When the whole span fits the budget the tail is floored at
+/// `MIN_TAIL_MESSAGES` messages so a small-history overflow still has a head to
+/// summarize; a span that reaches the budget keeps whatever the budget affords,
+/// even fewer messages than the floor. `None` when there is no summarizable
+/// span (too few messages, or nothing new since the previous summary before the
+/// tail).
 ///
 /// A message costs its text plus the tool activity it stands for (`records`):
 /// the kept tail is what the next request actually carries, and a turn's tool
-/// outputs can dwarf its text. Measuring text alone would keep a tail many
-/// times over the budget while reporting nothing left to compact.
+/// outputs can dwarf its text. Measuring text alone would keep a tail many times
+/// over the budget while reporting nothing left to compact.
+///
+/// Every message boundary is a safe cut here, which is why this carries none of
+/// the pending-call bookkeeping a transcript with one message per call needs:
+/// tool calls and their results live in `tool_records` and are replayed inside
+/// the assistant row that made them, so a cut between two rows cannot strand a
+/// result from its call.
 pub fn select_plan(
     messages: &[StoredMessage],
     records: &[ToolRecord],
     keep_recent_tokens: u64,
 ) -> Option<CompactionPlan> {
     let len = messages.len();
-    if len <= MIN_TAIL_MESSAGES {
+    if len <= MIN_TAIL_MESSAGES || keep_recent_tokens == 0 {
         return None;
     }
     let start = messages.iter().rposition(|m| m.summary).unwrap_or(0);
-    let tool_tokens = tool_tokens(messages, records);
-    // Walk backwards from the newest message, accumulating token estimates
-    // until the tail budget is reached. The `len` sentinel covers the case
-    // where the whole span fits the budget — the message-count floor then
-    // decides the cut so a small-history overflow still has a head to
-    // summarize.
-    let mut tail_tokens = 0u64;
-    let mut cut = len;
-    for i in (start..len).rev() {
-        tail_tokens += shuvarie_llm::estimate_text_tokens(&messages[i].content) + tool_tokens[i];
-        if tail_tokens >= keep_recent_tokens {
-            cut = i;
+    let boundaries = turn_boundaries(messages, start);
+    if boundaries.is_empty() {
+        return None;
+    }
+
+    // One pass of estimates, so every range below is a subtraction rather than a
+    // rescan: a long session holds thousands of messages and a compaction should
+    // not revisit each of them once per candidate cut.
+    let tool = tool_tokens(messages, records);
+    let mut prefix: Vec<u64> = Vec::with_capacity(len + 1);
+    prefix.push(0);
+    for (at, message) in messages.iter().enumerate() {
+        let cost = shuvarie_llm::estimate_text_tokens(&message.content)
+            + tool.get(at).copied().unwrap_or(0);
+        let total = prefix.last().copied().unwrap_or(0).saturating_add(cost);
+        prefix.push(total);
+    }
+    let total = prefix.last().copied().unwrap_or(0);
+    let kept = |at: usize| total.saturating_sub(prefix.get(at).copied().unwrap_or(0));
+
+    // Walk back from the newest message until the tail budget is met, then snap
+    // forward to the first turn boundary at or after it: a cut placed mid-turn
+    // leaves the model resuming on a reply whose request is already gone.
+    let mut cut = None;
+    for at in (start..len).rev() {
+        if kept(at) >= keep_recent_tokens {
+            cut = Some(snap_forward(&boundaries, at));
             break;
         }
     }
-    // The floor only governs the case where the budget kept nothing. When the
-    // walk reached the budget its cut stands even if it keeps fewer than
-    // `MIN_TAIL_MESSAGES` messages: flooring it back up would hold a tail the
-    // budget cannot afford, and once a compaction has left the previous
-    // summary exactly `MIN_TAIL_MESSAGES` messages back — what the floor does
-    // on a heavy tail — the floored cut lands on that summary and the head is
-    // empty. Every later overflow, and every `/compact`, would then report
-    // nothing to compact while the session sat over budget and unable to
-    // shrink.
-    if cut == len {
-        cut = len - MIN_TAIL_MESSAGES;
+    // The whole span fits the budget, so nothing here would free a meaningful
+    // amount; the floor keeps a small-history overflow compactable. Without it a
+    // session sitting over budget would report nothing to compact. When the walk
+    // did reach the budget its cut stands even if it keeps fewer than
+    // `MIN_TAIL_MESSAGES` messages: flooring back up would hold a tail the budget
+    // cannot afford, and once the previous summary sits exactly
+    // `MIN_TAIL_MESSAGES` back the floored cut lands on it and the head is empty.
+    // Every later overflow, and every `/compact`, would then report nothing to
+    // compact while the session sat over budget and unable to shrink.
+    let mut cut = cut.unwrap_or_else(|| snap_forward(&boundaries, len - MIN_TAIL_MESSAGES));
+
+    let ceiling = ceiling_for(keep_recent_tokens, kept(start));
+    while count_turns(messages.get(cut..).unwrap_or_default()) < MIN_TAIL_TURNS {
+        let Some(previous) = snap_backward(&boundaries, cut) else {
+            break;
+        };
+        if previous >= cut || kept(previous) > ceiling {
+            break;
+        }
+        cut = previous;
     }
-    (start < cut).then_some(CompactionPlan { start, cut })
+
+    // The ceiling is a post-condition, not only a limit on widening: without
+    // this the cut above can land before a turn far larger than the budget.
+    let mut split_turn = false;
+    if kept(cut) > ceiling {
+        let tightened = tighten(cut, len, &kept, ceiling);
+        if tightened > cut {
+            cut = tightened;
+            split_turn = messages
+                .get(cut)
+                .is_some_and(|message| message.role != MsgRole::User);
+        }
+    }
+
+    // A head holding nothing but the previous summary has nothing new to
+    // summarize: folding a summary into itself rewrites it once per overflow
+    // and frees nothing, so the caller is told there is no work rather than
+    // given a plan that churns the summary.
+    if !messages
+        .get(start..cut)
+        .unwrap_or_default()
+        .iter()
+        .any(|message| !message.summary)
+    {
+        return None;
+    }
+
+    (start < cut).then(|| CompactionPlan {
+        start,
+        cut,
+        summarized: cut - start,
+        kept: len - cut,
+        kept_tokens: kept(cut),
+        split_turn,
+        ceiling,
+    })
+}
+
+/// The most a compaction's tail may keep: twice the budget, and never more than
+/// half the span being compacted — a compaction that keeps more than it replaces
+/// frees nothing.
+///
+/// The share says nothing about a span that is *smaller* than the budget: half of
+/// it would be a fraction of a message, and the post-condition would then demand
+/// a cut so late that the tail kept a single message for no gain. That is the
+/// small-history overflow, where the floor decides the cut instead.
+fn ceiling_for(keep_recent_tokens: u64, span_tokens: u64) -> u64 {
+    let twice = shuvarie_llm::tail_ceiling(keep_recent_tokens);
+    if span_tokens < keep_recent_tokens {
+        return twice;
+    }
+    twice.min(span_tokens / 2)
+}
+
+/// The indices a compaction prefers to cut at: every user message after `start`,
+/// which keeps the summarized region a whole number of turns.
+///
+/// This format's tool results are not messages — they are `tool_records` replayed
+/// inside the assistant row that made the calls — so every user row is a genuine
+/// turn start and no further check is needed to know a cut there is safe.
+fn turn_boundaries(messages: &[StoredMessage], start: usize) -> Vec<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .skip(start.saturating_add(1))
+        .filter(|(_, message)| message.role == MsgRole::User)
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The first boundary at or after `at`, falling back to the last one when the
+/// budget runs out past every boundary.
+fn snap_forward(boundaries: &[usize], at: usize) -> usize {
+    for &boundary in boundaries {
+        if boundary >= at {
+            return boundary;
+        }
+    }
+    boundaries.last().copied().unwrap_or(at)
+}
+
+/// The last boundary strictly before `at`, or `None`.
+fn snap_backward(boundaries: &[usize], at: usize) -> Option<usize> {
+    boundaries.iter().copied().rfind(|&boundary| boundary < at)
+}
+
+/// How many turns `messages` opens.
+fn count_turns(messages: &[StoredMessage]) -> usize {
+    messages
+        .iter()
+        .filter(|message| message.role == MsgRole::User)
+        .count()
+}
+
+/// Move a cut forward to the first index that fits the ceiling.
+///
+/// A later cut always keeps less, so the first one that fits keeps the most
+/// context while still honoring the ceiling. The original cut stands when
+/// nothing later fits: a working set that is too large beats a working set that
+/// is gone.
+fn tighten(cut: usize, len: usize, kept: &impl Fn(usize) -> u64, ceiling: u64) -> usize {
+    for at in cut.saturating_add(1)..len {
+        if kept(at) <= ceiling {
+            return at;
+        }
+    }
+    cut
 }
 
 /// Estimated tokens of the tool activity each message stands for: the calls it
@@ -597,10 +787,14 @@ mod tests {
         );
     }
 
+    /// The budget point lands on a reply, and the cut snaps forward to the next
+    /// user message: a tail that begins on a reply leaves the model resuming an
+    /// answer whose question was summarized away.
     #[test]
-    fn select_plan_cut_honors_token_budget() {
-        // 100k-token messages (400k chars); a 100k tail budget must keep the
-        // last 100k-token message verbatim and cut before it.
+    fn select_plan_snaps_the_budget_cut_forward_to_a_turn() {
+        // 100k-token replies (400k chars) at 1 and 3; the walk from the end stops
+        // at index 3, which is a reply, so the tail must begin at the next user
+        // message instead.
         let big = "x".repeat(400_000);
         let msgs: Vec<StoredMessage> = (0..8)
             .map(|i| {
@@ -613,7 +807,117 @@ mod tests {
             .collect();
         let plan = select_plan(&msgs, &[], 100_000).unwrap();
         assert_eq!(plan.start, 0);
-        assert_eq!(plan.cut, 3, "the walk stops once the tail budget is met");
+        assert_eq!(plan.cut, 4, "the cut snapped past the reply at 3");
+        assert_eq!(plan.summarized, 4);
+        assert_eq!(plan.kept, 4);
+        assert!(!plan.split_turn, "a user message was available");
+    }
+
+    /// The turn floor widens the tail only while the ceiling affords it, because
+    /// one agentic turn can otherwise stand in for the whole budget.
+    #[test]
+    fn select_plan_widens_to_the_turn_floor() {
+        // Six turns of a free question and an expensive reply, so the budget
+        // point is always a reply and snapping forward lands on the last turn.
+        let msgs: Vec<StoredMessage> = (0..12)
+            .map(|i| {
+                if i % 2 == 0 {
+                    msg(MsgRole::User, "q")
+                } else {
+                    msg(MsgRole::Assistant, &"x".repeat(400))
+                }
+            })
+            .collect();
+        let plan = select_plan(&msgs, &[], 100).expect("a transcript over its budget");
+        assert_eq!(
+            plan.cut, 8,
+            "one turn fit the budget, so the floor pulled in a second"
+        );
+        assert_eq!(plan.kept_tokens, 200, "two replies of 100 tokens each");
+        assert!(
+            !plan.over_ceiling(),
+            "the widening stayed under the ceiling"
+        );
+    }
+
+    /// A compaction replaces at least what it keeps: the ceiling is twice the
+    /// budget and never more than half the span.
+    #[test]
+    fn select_plan_never_keeps_more_than_it_replaces() {
+        let msgs: Vec<StoredMessage> = (0..40)
+            .map(|i| {
+                msg(
+                    if i % 2 == 0 {
+                        MsgRole::User
+                    } else {
+                        MsgRole::Assistant
+                    },
+                    &"x".repeat(400),
+                )
+            })
+            .collect();
+        // 4 000 tokens of span, a 1 000-token tail.
+        let plan = select_plan(&msgs, &[], 1_000).expect("a cut");
+        assert!(
+            plan.summarized >= plan.kept,
+            "{} summarized against {} kept",
+            plan.summarized,
+            plan.kept
+        );
+        assert!(!plan.over_ceiling());
+    }
+
+    /// A turn too large to keep whole is cut inside rather than swallowing the
+    /// budget, and the plan says so.
+    #[test]
+    fn select_plan_splits_a_turn_it_cannot_keep_whole() {
+        // The last question alone is 250 tokens against a 25-token ceiling, and
+        // the reply after it fits: the cut moves into the turn.
+        let mut msgs: Vec<StoredMessage> = (0..5)
+            .map(|i| {
+                msg(
+                    if i % 2 == 0 {
+                        MsgRole::User
+                    } else {
+                        MsgRole::Assistant
+                    },
+                    "q",
+                )
+            })
+            .collect();
+        msgs[4] = msg(MsgRole::User, &"x".repeat(4_000));
+        msgs.push(msg(MsgRole::Assistant, &"x".repeat(40)));
+
+        let plan = select_plan(&msgs, &[], 100).expect("a cut");
+        assert!(plan.split_turn, "no whole-turn tail fits the ceiling");
+        assert_eq!(plan.cut, 5, "the cut moved past the oversized question");
+        assert!(!plan.over_ceiling(), "splitting honored the ceiling");
+    }
+
+    /// One message larger than the ceiling cannot be cut at all, and claiming
+    /// otherwise would hide the case a caller needs told.
+    #[test]
+    fn select_plan_reports_a_tail_it_cannot_shrink() {
+        let mut msgs: Vec<StoredMessage> = (0..4)
+            .map(|i| {
+                msg(
+                    if i % 2 == 0 {
+                        MsgRole::User
+                    } else {
+                        MsgRole::Assistant
+                    },
+                    "q",
+                )
+            })
+            .collect();
+        msgs.push(msg(MsgRole::Assistant, &"x".repeat(40_000)));
+
+        let plan = select_plan(&msgs, &[], 100).expect("a cut");
+        assert!(
+            plan.over_ceiling(),
+            "a single 10k-token reply cannot be cut"
+        );
+        assert!(!plan.split_turn, "there is no interior boundary to move to");
     }
 
     #[test]
@@ -691,9 +995,10 @@ mod tests {
 
         let plan = select_plan(&msgs, &[rec.clone()], 100_000).unwrap();
         assert_eq!(
-            plan.cut, 6,
-            "the tool-heavy message is over budget, so the walk stops after it"
+            plan.cut, 7,
+            "the tool-heavy reply's cut snaps to the next user message"
         );
+        assert_eq!(plan.summarized, 7);
         let plan = select_plan(&msgs, &[], 100_000).unwrap();
         assert_eq!(
             plan.cut, 4,
