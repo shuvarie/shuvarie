@@ -8,6 +8,7 @@ pub mod flow;
 pub mod message;
 pub mod model;
 pub mod provider;
+pub mod prune;
 pub mod retry;
 pub mod stream;
 pub mod tool;
@@ -41,6 +42,7 @@ pub use flow::{
 pub use message::{ChatMsg, ChatToolCall, ChatToolResult, Role, to_rig_message};
 pub use model::Model;
 pub use provider::{ControlledStream, ProviderClient, ProviderKind};
+pub use prune::tool_outputs as prune_tool_outputs;
 pub use retry::{ConnectionFailure, classify_connection_error};
 /// rig's run spec: every request setting and run policy one turn applies,
 /// re-exported for the same reason.

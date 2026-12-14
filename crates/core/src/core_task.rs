@@ -5457,7 +5457,12 @@ fn context_budget(
                 window,
                 config.context.keep_recent_tokens,
             ))
-            .per_result(tool_result_tokens(config.context.tool_output_max_chars)),
+            .per_result(tool_result_tokens(config.context.tool_output_max_chars))
+            // Pruning is this crate's reclaiming layer, so a request trimmed below
+            // the window never silently becomes a fragment of the conversation the
+            // store holds: the run stops and the caller compacts instead.
+            .allow_drop(false)
+            .prune(config.context.prune_tool_results),
     )
 }
 

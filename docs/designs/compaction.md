@@ -24,7 +24,7 @@ own and can be reverted on its own.
 | 7 | Summary carries no machine-readable provenance | `append_summary` (`crates/db/src/store.rs:768`) | Counts and "what was replaced" exist only as prose the next summarizer re-summarizes |
 | 8 | Stale tool output is only capped, never pruned | `crates/llm/src/context_policy.rs:126`, `tool_output_max_chars: 16_000` | Every result is truncated to 16 k chars forever; nothing reclaims the ones that stopped mattering |
 | 9 | Token measure is `chars/4` over text plus tool records | `crates/llm/src/context_policy.rs:36`, `compaction.rs:106` | No framing cost per call/result, no image cost, no measured system-prompt/tool overhead |
-| 10 | `riglite`'s `TrimPlan` silently drops the oldest messages when stubbing is not enough | `vendor/riglite/src/context/trim.rs:65` | A second, unreported rewrite path that the tree does not record and no event surfaces |
+| 10 | `riglite`'s `TrimPlan` silently drops the oldest messages when stubbing is not enough | `vendor/riglite/src/context/trim.rs:65` | A second, unreported rewrite path that the tree does not record and no event surfaces — **fixed in P5**: `Budget::allow_drop(false)` stops the run instead |
 
 What already works and should not be touched: measured trigger from
 `last_usage` (`core_task.rs:3171`), the reactive overflow path with
@@ -275,34 +275,41 @@ Risk: this is the only phase that can wrong-view a conversation. Gate it behind
 the pointer being present, keep the splice code path until P4 has shipped one
 release, and make the fallback the full transcript.
 
-### P5 — Prune pass
+### P5 — Prune pass — **done**
 
-Extend riglite's `ClearToolOutputs` (`compaction.rs:1333`) rather than writing a
-new pass: it already replaces stale tool output with a placeholder and leaves
-the call, storage untouched. What it lacks is Crush's policy, and each is a
-small addition:
+Extends riglite's `ClearToolOutputs` rather than adding a second pass, and is
+called from shuvarie's request path (`crates/llm/src/prune.rs`):
 
-- skeleton = `[tool output pruned: <name>; ~<tokens> tokens, <lines> lines]`,
-  keeping the first line of an error and any spill pointer — today's
-  placeholder says neither what ran nor how much went;
-- `protect_turns`, `protected_tools`, `minimum_reclaim` and `start_ratio`: fire
-  only above ~60 % of the window, protect the last `min_tail_turns` and the
-  tools whose output cannot be re-derived (`question`, `skill`, `todo`);
-- advance in `minimum_reclaim`-sized batches so the sent prefix stays
-  byte-identical between turns and the prompt cache survives;
-- `select_plan` measures the pruned span, so the tail budget is spent on what
-  the next request actually carries.
+- **A skeleton, not a placeholder.** `[output cleared: `read_file` returned about
+  12000 tokens, 340 lines; run it again if you need the output.]` names what ran
+  and how much went, so the next model can tell a cleared read from a cleared
+  test run. The call stays. `is_cleared` matches the marker as a prefix, so
+  clearing stays idempotent.
+- **Policy.** `ClearToolOutputs::for_window(window)` sizes every share from the
+  window: nothing is cleared until the transcript is 60 % of what a request may
+  read, the last two turns stay whole, `question` and `todo` are never cleared (an
+  answer the user gave and the task list cannot be re-derived), and the newest
+  quarter of the window is kept regardless. An error result is never cleared —
+  its one line is what tells the next model not to repeat the attempt.
+- **Batching.** The reclaim advances in `minimum_reclaim`-sized batches, so an
+  intermediate turn sends a byte-identical prefix and the provider's prompt cache
+  survives; a test pins that the prefix does not move until a whole batch is
+  crossed.
+- **A view decision.** Storage, the pane and a later compaction keep the full
+  text; only the request is smaller. Config: `context prune-tool-results`
+  (default `true`).
 
-Config: `prune-tool-results` (default true).
+**Item 10, settled.** Shuvarie's budget now sets `Budget::allow_drop(false)`, so
+`TrimPlan` stubs old tool results and nothing else: when that is not enough,
+`ContextHook` stops the run instead of silently sending less than the
+conversation holds. A fragment the host never chose was the one rewrite an
+in-process caller could not see; now the caller is told and compacts.
 
-Tests: stale output replaced with the call kept; recent turns untouched; error
-line survives; idempotent; batching keeps the prefix identical
-(`view1 == view2[..len(view1)]`); disabled is a no-op.
-
-This phase should also settle item 10 above: either teach `TrimPlan` to report
-what it dropped (an event the pane can show) or confine it to the tail it is
-told to keep and let pruning do the reclaiming. A silent drop of the oldest
-messages has the same effect as a checkpoint with none of its provenance.
+Tests: stale output becomes a skeleton naming the call while the newest turn is
+untouched; a short session is left alone; an old `read_file` is cleared beside a
+`question` answer of the same size and age that is not. In the fork: the
+protection window, protected tools, the start threshold, batching, the skeleton
+form, and `Budget::allow_drop(false)` leaving the history standing.
 
 ### P6 — Deterministic appendix (optional)
 

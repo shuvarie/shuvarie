@@ -790,10 +790,20 @@ impl ProviderClient {
             };
         };
         let prompt_msg = crate::message::to_rig_message(prompt, blobs);
-        let rig_history: Vec<riglite::message::Message> = history
+        let mut rig_history: Vec<riglite::message::Message> = history
             .iter()
             .map(|msg| crate::message::to_rig_message(msg, blobs))
             .collect();
+        // Stale tool output is dropped from the request rather than from storage:
+        // it is the largest thing a long session carries, the least likely to still
+        // matter, and trivially re-derivable by re-running the call. A view
+        // decision, so storage, the pane and a later compaction all keep the full
+        // text.
+        if let Some(budget) = context_budget
+            && budget.allows_prune()
+        {
+            crate::prune::tool_outputs(&mut rig_history, budget.window());
+        }
         let mut dynamic = tools;
         for worker in workers.iter() {
             dynamic.push(crate::tool::into_dynamic(worker.name(), worker.clone()));

@@ -797,6 +797,13 @@ pub struct ContextConfig {
     /// disables the cap.
     pub tool_output_max_chars: usize,
 
+    /// Whether the output of tool calls that are no longer part of the recent
+    /// working set is replaced, in the request only, by a one-line skeleton naming
+    /// what ran. The call itself stays, so the model knows what it already tried
+    /// and can run it again; stored history, the pane and a later compaction all
+    /// keep the full text.
+    pub prune_tool_results: bool,
+
     /// Maximum bytes of a tool result's text sent to the model. Applies on
     /// top of `tool_output_max_chars` (whichever caps first). `0` disables.
     pub tool_output_max_bytes: usize,
@@ -813,6 +820,7 @@ impl Default for ContextConfig {
             reserved: 0,
             keep_recent_tokens: 0,
             tool_output_max_chars: 16_000,
+            prune_tool_results: true,
             tool_output_max_bytes: 50_000,
             fallback_context_length: 128_000,
         }
