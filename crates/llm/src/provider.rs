@@ -967,7 +967,7 @@ async fn stream_via(
     model: DynModel<Completion>,
     preamble: Option<&str>,
     dynamic: Vec<DynamicTool>,
-    context_budget: Option<riglite::context::Budget>,
+    context_budget: Option<crate::ContextBudget>,
     seed_usage: Option<crate::TokenUsage>,
     file_hook: FileChangeHook,
     user_msg: riglite::message::Message,
@@ -1019,7 +1019,7 @@ fn agent_with_tools(
     model: DynModel<Completion>,
     preamble: Option<&str>,
     dynamic: Vec<DynamicTool>,
-    context_budget: Option<riglite::context::Budget>,
+    context_budget: Option<crate::ContextBudget>,
     seed_usage: Option<crate::TokenUsage>,
     file_hook: FileChangeHook,
     control: Option<FlowControl>,
@@ -1043,18 +1043,24 @@ fn agent_with_tools(
             // A seeded conversation is judged by what its last request really
             // read rather than a chars/4 guess; a fresh one starts unanchored.
             let seeded = match seed_usage {
-                Some(seed) => riglite::context::ContextHook::new(budget).anchored_from(seed),
-                None => riglite::context::ContextHook::new(budget),
+                Some(seed) => {
+                    riglite::context::ContextHook::new(budget.inner()).anchored_from(seed)
+                }
+                None => riglite::context::ContextHook::new(budget.inner()),
             };
             // The per-result cap is this crate's own: rig stubs an old result
             // past the tail, and a fresh oversized one lands whole.
-            let cap = result_cap(&budget);
+            let cap = result_cap(&budget.inner());
+            // The trigger trusts only a window the catalog actually knows; a
+            // fallback guess sizes the request budget but must not stop a
+            // custom model for compaction.
+            let trigger_window = budget.trigger_window();
             let policy = match seed_usage {
                 Some(seed) => {
-                    crate::CompactionHook::new(budget.window(), budget.reserved_tokens(), cap)
-                        .seeded(seed, budget.window())
+                    crate::CompactionHook::new(trigger_window, budget.reserved_tokens(), cap)
+                        .seeded(seed, trigger_window)
                 }
-                None => crate::CompactionHook::new(budget.window(), budget.reserved_tokens(), cap),
+                None => crate::CompactionHook::new(trigger_window, budget.reserved_tokens(), cap),
             };
             let policy = match max_output_tokens {
                 Some(tokens) => policy.with_max_output_tokens(tokens),
@@ -2148,5 +2154,112 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// A custom model the catalog does not list runs on a fallback request
+    /// budget, but that guess must not drive the measured compaction stop:
+    /// otherwise a turn that outgrows the guessed window on its first prompt is
+    /// cut for compaction after only a few tool rounds, before the model's real
+    /// limit is anywhere in sight. With the trigger off, rig stubs the oldest
+    /// tool results to fit the budget and the turn finishes.
+    #[tokio::test]
+    async fn an_unknown_window_does_not_cut_a_tool_turn_for_compaction() {
+        use crate::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput, into_dynamic};
+        use riglite::completion::Usage;
+        use riglite::message::Message;
+        use riglite::test_utils::{MockCompletionModel, MockStreamEvent, mock_final};
+
+        struct BulkTool;
+
+        impl Tool for BulkTool {
+            const NAME: &'static str = "bulk";
+            type Args = serde_json::Value;
+            type Output = ToolOutput;
+            type Error = ToolExecutionError;
+
+            fn description(&self) -> String {
+                "returns a large result".to_string()
+            }
+
+            fn parameters(&self) -> serde_json::Value {
+                json!({"type": "object", "properties": {}})
+            }
+
+            async fn call(
+                &self,
+                _ctx: &mut ToolContext,
+                _args: Self::Args,
+            ) -> std::result::Result<Self::Output, Self::Error> {
+                // Over the per-result cap, so the stored result still leaves
+                // room for the stub rewrite older rounds get trimmed to.
+                Ok::<ToolOutput, ToolExecutionError>(ToolOutput::text("x".repeat(30_000)))
+            }
+        }
+
+        fn usage(input: u64) -> Usage {
+            Usage::new()
+                .input_tokens(input)
+                .output_tokens(1)
+                .total_tokens(input + 1)
+        }
+
+        fn tool_turn(input: u64) -> Vec<MockStreamEvent> {
+            vec![
+                MockStreamEvent::tool_call("call", "bulk", json!({})),
+                MockStreamEvent::FinalResponse(mock_final(usage(input))),
+            ]
+        }
+
+        let mut turns: Vec<Vec<MockStreamEvent>> = Vec::new();
+        for input in [5_000, 10_000, 20_000, 35_000, 60_000, 90_000, 120_000] {
+            turns.push(tool_turn(input));
+        }
+        turns.push(vec![
+            MockStreamEvent::text("done"),
+            MockStreamEvent::FinalResponse(mock_final(usage(50_000))),
+        ]);
+        let model = MockCompletionModel::from_stream_turns(turns).erase();
+
+        // The fallback request window, with the compaction trigger disabled
+        // the way an unlisted model's budget carries it.
+        let window = 128_000;
+        let budget = crate::ContextBudget::new(window)
+            .with_trigger_window(0)
+            .reserved(crate::reserve(window, 0))
+            .tail(crate::tail_budget(window, 0))
+            .per_result(4_000)
+            .allow_drop(false)
+            .prune(true);
+        let agent = agent_with_tools(
+            model,
+            None,
+            vec![into_dynamic("bulk", BulkTool)],
+            Some(budget),
+            None,
+            FileChangeHook::new(),
+            None,
+            None,
+        );
+        let spec = crate::TurnSpec {
+            max_turns: Some(usize::MAX),
+            ..crate::TurnSpec::new()
+        };
+        let mut stream = agent.prompt(Message::user("go")).spec(spec).stream();
+        let mut output = None;
+        let mut tool_results = 0;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(riglite::agent::RunEvent::ToolResult { .. }) => tool_results += 1,
+                Ok(riglite::agent::RunEvent::Done(response)) => output = Some(response.output()),
+                Ok(_) => {}
+                Err(error) => panic!("the turn was stopped early: {error}"),
+            }
+        }
+        assert_eq!(tool_results, 7, "every scripted tool call ran");
+        assert_eq!(
+            output.as_deref(),
+            Some("done"),
+            "the turn reached its final answer instead of stopping for compaction"
+        );
     }
 }

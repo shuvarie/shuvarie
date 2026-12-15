@@ -47,7 +47,7 @@ pub struct WorkerAgent {
     activity_rx: Option<mpsc::Receiver<StreamItem>>,
     usage: Arc<std::sync::Mutex<TokenUsage>>,
     max_turns: usize,
-    context_budget: Option<riglite::context::Budget>,
+    context_budget: Option<crate::ContextBudget>,
 }
 
 /// One turn's run settings: rig's request spec plus the run policies a turn
@@ -60,7 +60,7 @@ pub struct WorkerAgent {
 #[derive(Debug, Clone)]
 pub struct TurnSettings {
     pub spec: riglite::agent::run::RunSpec,
-    pub context_budget: Option<riglite::context::Budget>,
+    pub context_budget: Option<crate::ContextBudget>,
     pub seed_usage: Option<crate::TokenUsage>,
     /// How many tool calls of one assistant batch may run at once: the scene's
     /// `tool_concurrency`. Rig runs a batch sequentially when this is `1`.
@@ -81,7 +81,7 @@ pub struct WorkerRequest {
     pub activity_tx: mpsc::Sender<StreamItem>,
     pub usage: Arc<std::sync::Mutex<TokenUsage>>,
     pub max_turns: usize,
-    pub context_budget: Option<riglite::context::Budget>,
+    pub context_budget: Option<crate::ContextBudget>,
     /// The completion this run asks for, when the caller knows it. A summarizer
     /// sets it so its request fits the window it is summarizing into; left
     /// unset, the provider's own default holds.
@@ -99,7 +99,7 @@ impl WorkerAgent {
         tools: Vec<crate::DynamicTool>,
         usage: Arc<std::sync::Mutex<TokenUsage>>,
         max_turns: usize,
-        context_budget: Option<riglite::context::Budget>,
+        context_budget: Option<crate::ContextBudget>,
     ) -> Self {
         let (activity_tx, activity_rx) = mpsc::channel(64);
         Self {

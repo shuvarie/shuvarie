@@ -30,6 +30,7 @@ use riglite::agent::{
     OutcomeAction, StepEventKind,
 };
 use riglite::completion::Usage;
+use riglite::context::Budget;
 use riglite::error::ErrorKind;
 use riglite::tool::ToolOutput;
 
@@ -38,6 +39,109 @@ use riglite::tool::ToolOutput;
 pub const OVERFLOW_REASON: &str = "context overflow";
 
 const CHARS_PER_TOKEN: usize = 4;
+
+/// One turn's request budget plus the window its proactive compaction trigger
+/// may trust.
+///
+/// The request budget always needs a number: a model the catalog does not know
+/// is bounded by `[context] fallback-context-length`, so rig's trimming keeps a
+/// request from growing past what a provider might accept. That number is a
+/// guess, though, and is not the model's window. Feeding the guess to
+/// [`CompactionHook`] would stop a custom or local model for compaction after a
+/// few rounds against a window it may not have. `trigger_window` therefore
+/// carries the catalog's window when the catalog knows the model, and `0` —
+/// disabled — when it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextBudget {
+    inner: Budget,
+    trigger_window: u64,
+}
+
+impl ContextBudget {
+    /// A budget for a model whose window is `window` tokens. The trigger trusts
+    /// the same window until [`Self::with_trigger_window`] says otherwise.
+    pub fn new(window: u64) -> Self {
+        Self {
+            inner: Budget::new(window),
+            trigger_window: window,
+        }
+    }
+
+    /// The window the measured compaction trigger may trust: the catalog's
+    /// window for the model, or `0` when the catalog does not know it.
+    #[must_use = "the setting applies to the returned value"]
+    pub fn with_trigger_window(mut self, window: u64) -> Self {
+        self.trigger_window = window;
+        self
+    }
+
+    /// See [`Budget::reserved`].
+    #[must_use = "the setting applies to the returned value"]
+    pub fn reserved(mut self, tokens: u64) -> Self {
+        self.inner = self.inner.reserved(tokens);
+        self
+    }
+
+    /// See [`Budget::tail`].
+    #[must_use = "the setting applies to the returned value"]
+    pub fn tail(mut self, tokens: u64) -> Self {
+        self.inner = self.inner.tail(tokens);
+        self
+    }
+
+    /// See [`Budget::per_result`].
+    #[must_use = "the setting applies to the returned value"]
+    pub fn per_result(mut self, tokens: u64) -> Self {
+        self.inner = self.inner.per_result(tokens);
+        self
+    }
+
+    /// See [`Budget::allow_drop`].
+    #[must_use = "the setting applies to the returned value"]
+    pub fn allow_drop(mut self, allow: bool) -> Self {
+        self.inner = self.inner.allow_drop(allow);
+        self
+    }
+
+    /// See [`Budget::prune`].
+    #[must_use = "the setting applies to the returned value"]
+    pub fn prune(mut self, prune: bool) -> Self {
+        self.inner = self.inner.prune(prune);
+        self
+    }
+
+    /// See [`Budget::preamble`].
+    #[must_use = "the setting applies to the returned value"]
+    pub fn preamble(mut self, tokens: u64) -> Self {
+        self.inner = self.inner.preamble(tokens);
+        self
+    }
+
+    /// The window the request budget is sized against.
+    pub fn window(&self) -> u64 {
+        self.inner.window()
+    }
+
+    /// The window the proactive compaction trigger may trust; `0` disables it.
+    pub fn trigger_window(&self) -> u64 {
+        self.trigger_window
+    }
+
+    /// Whether stale tool output may be pruned from the request.
+    pub fn allows_prune(&self) -> bool {
+        self.inner.allows_prune()
+    }
+
+    /// The tokens kept free for the answer.
+    pub fn reserved_tokens(&self) -> u64 {
+        self.inner.reserved_tokens()
+    }
+
+    /// The rig budget this wraps, for rig's own hooks.
+    pub fn inner(&self) -> Budget {
+        self.inner
+    }
+}
 
 /// Estimate a text's token count with the chars/4 heuristic.
 pub fn estimate_text_tokens(text: &str) -> u64 {

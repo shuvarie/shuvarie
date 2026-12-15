@@ -101,6 +101,102 @@ fn connections_with(providers: &[(&str, &str)]) -> Connections {
     connections
 }
 
+/// A synthetic catalog provider listing one model with a known context window.
+fn catalog_provider_with_model(
+    provider_id: &str,
+    model_id: &str,
+    context: u64,
+) -> selune::Provider {
+    serde_json::from_value(serde_json::json!({
+        "name": "Test",
+        "id": provider_id,
+        "models": [{
+            "id": model_id,
+            "modelCode": format!("acme/{model_id}"),
+            "name": "Test Model",
+            "reasoning": false,
+            "attachment": false,
+            "limit": { "context": context },
+            "cost": {}
+        }]
+    }))
+    .expect("synthetic provider")
+}
+
+/// A model the catalog does not list is bounded by the configured fallback for
+/// trimming, but its compaction trigger and compaction sizing stay off: a
+/// guessed window smaller than the real model would stop a custom model for
+/// compaction after only a few rounds.
+#[test]
+fn an_unknown_model_keeps_compaction_off_its_fallback_window() {
+    let config = Config::default();
+    let fallback = config.context.fallback_context_length;
+    let provider = catalog_provider_with_model("acme", "known-model", 200_000);
+
+    let budget = context_budget(&config, Some(&provider), "custom-model").expect("budget");
+    assert_eq!(budget.window(), fallback, "trimming still has a bound");
+    assert_eq!(
+        budget.trigger_window(),
+        0,
+        "no guessed window triggers compaction"
+    );
+
+    let limits = compaction_settings(&config, Some(&provider), "custom-model");
+    assert_eq!(
+        limits.limits.window, 0,
+        "compaction is not sized by a guess"
+    );
+    assert_eq!(
+        limits.limits.keep_recent_tokens,
+        shuvarie_llm::tail_budget(0, 0),
+        "the unknown-window tail default applies"
+    );
+}
+
+/// A catalog model's window drives the request budget, the measured trigger,
+/// and the compaction sizing alike.
+#[test]
+fn a_catalog_model_sizes_its_budget_and_trigger_from_the_catalog() {
+    let config = Config::default();
+    let provider = catalog_provider_with_model("acme", "known-model", 200_000);
+
+    let budget = context_budget(&config, Some(&provider), "known-model").expect("budget");
+    assert_eq!(budget.window(), 200_000);
+    assert_eq!(budget.trigger_window(), 200_000);
+
+    let limits = compaction_settings(&config, Some(&provider), "known-model");
+    assert_eq!(limits.limits.window, 200_000);
+    assert_eq!(
+        limits.limits.keep_recent_tokens,
+        shuvarie_llm::tail_budget(200_000, 0)
+    );
+}
+
+/// The active connection is keyed by its own id, so resolving its catalog
+/// provider must go through the connection's catalog id instead of matching
+/// the key directly.
+#[test]
+fn the_active_connection_resolves_its_catalog_provider() {
+    let mut connections = Connections::default();
+    let connection = ProviderConfig::new("Ollama Cloud", "ollama", Some("k".into()), None)
+        .with_catalog(Some("ollama-cloud"));
+    connections
+        .providers
+        .insert("connection-uuid".into(), connection);
+    connections.active = Some(shuvarie_config::Active {
+        provider: "connection-uuid".into(),
+        model: Some("deepseek-v4.1-flash:cloud".into()),
+        variant: None,
+    });
+    let providers = vec![
+        catalog_provider_with_model("another", "m", 1_000),
+        catalog_provider_with_model("ollama-cloud", "m", 2_000),
+    ];
+    let resolved =
+        active_catalog_provider(&connections, &providers).expect("catalog provider resolved");
+    assert_eq!(resolved.id.0, "ollama-cloud");
+}
+
 #[test]
 fn model_override_resolves_the_matching_default_provider() {
     let connections = connections_with(&[

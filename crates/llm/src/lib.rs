@@ -19,10 +19,7 @@ pub use agent::WorkerRequest;
 pub use agent::{TurnSettings, WorkerAgent};
 pub use attachment::{Attachment, AttachmentKind, Blobs, format_size};
 pub use auth::{DeviceCodeHandler, DeviceCodePrompt};
-pub use context_policy::{CompactionHook, OVERFLOW_REASON, estimate_text_tokens};
-
-/// rig's request budget, re-exported so callers of this crate need not name rig.
-pub use riglite::context::Budget as ContextBudget;
+pub use context_policy::{CompactionHook, ContextBudget, OVERFLOW_REASON, estimate_text_tokens};
 
 /// The budget arithmetic compaction is sized by, re-exported for the same reason:
 /// the trigger, the reserve, the tail, the summarizer's output cap and the
