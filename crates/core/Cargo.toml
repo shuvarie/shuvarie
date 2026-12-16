@@ -3,7 +3,6 @@ name = "shuvarie-core"
 description = "Blazingly fast AI coding TUI for chivalrous people (core module)"
 version.workspace = true
 edition.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

@@ -3,7 +3,6 @@ name = "shuvarie-llm"
 description = "Blazingly fast AI coding TUI for chivalrous people (LLM module)"
 version.workspace = true
 edition.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true

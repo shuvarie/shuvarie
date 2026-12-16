@@ -4,7 +4,6 @@ description = "Blazingly fast AI coding TUI for chivalrous people"
 
 version.workspace = true
 edition.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
@@ -124,7 +123,6 @@ exclude = [
 [workspace.package]
 version = "0.6.7"
 edition = "2024"
-authors = ["Charles Dong <chardon_cs@proton.me>"]
 license = "MIT"
 repository = "https://github.com/shuvarie/shuvarie.git"
 # crates.io allows at most 5 keywords of <= 20 bytes each.

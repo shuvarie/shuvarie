@@ -3,7 +3,6 @@ name = "shuvarie-highlight"
 description = "Blazingly fast AI coding TUI for chivalrous people (highlight module)"
 version.workspace = true
 edition.workspace = true
-authors.workspace = true
 license.workspace = true
 repository.workspace = true
 keywords.workspace = true
