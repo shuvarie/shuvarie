@@ -107,6 +107,18 @@ pub async fn run_cli(args: RunArgs, mut core: CoreHandle) -> color_eyre::Result<
                     .send(Command::AnswerQuestion { id, answers: None })
                     .await;
             }
+            Event::PassphraseRequested { id, .. } => {
+                // Headless shells get no passphrase gate, so this should not
+                // happen; cancel defensively so a stray prompt cannot hang.
+                eprintln!("warning: a GPG passphrase was requested in run mode; cancelling it");
+                let _ = core
+                    .cmd_tx
+                    .send(Command::PassphraseAnswer {
+                        id,
+                        passphrase: None,
+                    })
+                    .await;
+            }
             Event::RetryScheduled {
                 reason,
                 attempt,

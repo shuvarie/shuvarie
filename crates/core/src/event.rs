@@ -359,6 +359,16 @@ pub enum Event {
         allow_session: bool,
         allow_dir: bool,
     },
+    /// A command running in a shell tool wrote a GPG passphrase prompt to its
+    /// controlling terminal (pinentry loopback mode) and is paused until the
+    /// user answers. `prompt` is the text GPG printed, `command` the shell
+    /// command that triggered it; the TUI replies with
+    /// [`Command::PassphraseAnswer`].
+    PassphraseRequested {
+        id: u64,
+        prompt: String,
+        command: String,
+    },
     LspStatus {
         servers: Vec<shuvarie_lsp::LspStatus>,
     },

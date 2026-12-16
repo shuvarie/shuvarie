@@ -6,6 +6,7 @@ use shuvarie_llm::TokenUsage;
 use crate::Skills;
 use crate::WebSearchConfig;
 use crate::lsp_manager::SharedManager;
+use crate::passphrase::PassphraseGate;
 use crate::scenes::{Scene, ToolScene};
 use crate::shell::Shell;
 use crate::tools::{self, FileLocks, ShellOutputTx};
@@ -78,6 +79,7 @@ pub fn build_workers(
     shell_tx: ShellOutputTx,
     shell: Shell,
     access: crate::permissions::Access,
+    passphrase_gate: Option<PassphraseGate>,
     scene: &Scene,
     web_search: Option<&WebSearchConfig>,
     settings: &crate::attachments::AttachmentSettings,
@@ -117,6 +119,7 @@ pub fn build_workers(
                 skills,
                 shell_tx.tagged(spec.name),
                 shell.clone(),
+                passphrase_gate.clone(),
             );
             workers.push(shuvarie_llm::WorkerAgent::new(
                 spec.name,
@@ -166,6 +169,7 @@ pub fn build_workers(
                     skills,
                     shell_tx.tagged(name),
                     shell.clone(),
+                    passphrase_gate.clone(),
                 );
                 workers.push(shuvarie_llm::WorkerAgent::new(
                     name,
@@ -204,6 +208,7 @@ fn worker_tools(
     skills: &Skills,
     shell_tx: ShellOutputTx,
     shell: Shell,
+    passphrase_gate: Option<PassphraseGate>,
 ) -> Vec<shuvarie_llm::DynamicTool> {
     match tool_set {
         SubagentToolset::Read => tools::read_tools(
@@ -218,7 +223,9 @@ fn worker_tools(
             accepts_tool_images,
             skills,
         ),
-        SubagentToolset::Command => tools::command_tools(shell_tx, shell, access, tool_scene),
+        SubagentToolset::Command => {
+            tools::command_tools(shell_tx, shell, access, tool_scene, passphrase_gate)
+        }
         SubagentToolset::Edit => tools::edit_tools(
             lsp,
             locks,
@@ -296,6 +303,7 @@ mod tests {
             ShellOutputTx::new(tx),
             crate::shell::resolve(None).shell,
             crate::test_util::access(),
+            None,
             scene,
             None,
             &crate::attachments::AttachmentSettings::default(),
@@ -488,6 +496,7 @@ mod tests {
                 &Skills::default(),
                 shell_tx.clone(),
                 crate::shell::resolve(None).shell,
+                None,
             ))
         };
         let read = gate(SubagentToolset::Read);

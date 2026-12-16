@@ -60,6 +60,7 @@ mod list;
 mod manage_attachments;
 mod model_picker;
 mod notify;
+mod passphrase;
 /// Classify a paste payload as ordinary text or a dropped file path.
 mod paste_path;
 /// The `/peak-table` popup: the active model's peak/off-peak windows, in the

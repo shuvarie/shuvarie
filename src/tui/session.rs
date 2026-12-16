@@ -16,6 +16,7 @@ use super::commands::{self, CommandAction, CommandRef};
 use super::components::{TextArea, TextAreaEffect, TextAreaMessage};
 use super::git_status;
 use super::guard::{SlashGuard, SlashGuardMessage};
+use super::passphrase::{PassphraseEffect, PassphraseMessage, PassphraseUI};
 use super::permission::{PermissionEffect, PermissionMessage, PermissionUI};
 use super::question::{QuestionEffect, QuestionMessage, QuestionUI};
 use super::sidebar::{Sidebar, SidebarMessage};
@@ -68,6 +69,14 @@ pub enum SessionMessage {
         allow_dir: bool,
     },
     Permission(PermissionMessage),
+    /// A shell command paused on a GPG loopback passphrase prompt; `id` routes
+    /// the answer back through [`SessionEffect::PassphraseAnswer`].
+    PassphraseRequested {
+        id: u64,
+        prompt: String,
+        command: String,
+    },
+    Passphrase(PassphraseMessage),
     /// Left-button mouse activity at a terminal cell. Routed by zone: the
     /// input area, the bash popup (swallowed), then the chat history pane.
     Mouse {
@@ -360,6 +369,7 @@ pub struct SessionScreen {
     pub input: TextArea,
     pub question: QuestionUI,
     pub permission: PermissionUI,
+    pub passphrase: PassphraseUI,
     slash: SlashMenu,
     /// The slash-command guardrail: a literal send held back for confirmation
     /// (see [`SlashGuard`]).
@@ -416,6 +426,7 @@ impl SessionScreen {
             input: TextArea::with_max_height("Type a message", 8),
             question: QuestionUI::new(),
             permission: PermissionUI::new(),
+            passphrase: PassphraseUI::new(),
             slash: SlashMenu::new(),
             slash_guard: SlashGuard::new(),
             unstaged: UnstagedGuard::new(),
@@ -645,6 +656,12 @@ impl SessionScreen {
         if self.question.open {
             return self.question.map_event(key).map(SessionMessage::Question);
         }
+        if self.passphrase.open {
+            return self
+                .passphrase
+                .map_event(key)
+                .map(SessionMessage::Passphrase);
+        }
         // The unstaged-files prompt is modal over the composer: it answers
         // stage/send/abort and nothing else.
         if self.unstaged.active() {
@@ -782,6 +799,11 @@ impl SessionScreen {
         }
         if self.question.open {
             return Some(SessionMessage::Question(QuestionMessage::CustomPaste(
+                text.to_string(),
+            )));
+        }
+        if self.passphrase.open {
+            return Some(SessionMessage::Passphrase(PassphraseMessage::Paste(
                 text.to_string(),
             )));
         }
@@ -1342,6 +1364,41 @@ impl SessionScreen {
                 }
                 None
             }
+            SessionMessage::PassphraseRequested {
+                id,
+                prompt,
+                command,
+            } => {
+                self.passphrase.open(id, prompt, command);
+                // A tool call inside a turn leaves the turn busy; a bash-mode
+                // command runs while the screen is idle, and must not leave a
+                // spinner behind once the prompt is answered.
+                if self.chat.is_streaming() || self.is_busy() {
+                    self.busy_kind = BusyKind::Waiting;
+                    self.status = Some("Waiting for GPG passphrase...".to_string());
+                }
+                None
+            }
+            SessionMessage::Passphrase(m) => {
+                if let Some(effect) = self.passphrase.update(m) {
+                    match effect {
+                        PassphraseEffect::Answer { id, passphrase } => {
+                            if self.passphrase.open {
+                                self.busy_kind = BusyKind::Waiting;
+                                self.status = Some("Waiting for GPG passphrase...".to_string());
+                            } else if self.chat.is_streaming() {
+                                self.busy_kind = BusyKind::Tool;
+                                self.status = Some("Calling tool".to_string());
+                            } else {
+                                self.busy_kind = BusyKind::Idle;
+                                self.status = None;
+                            }
+                            return Some(SessionEffect::PassphraseAnswer { id, passphrase });
+                        }
+                    }
+                }
+                None
+            }
             SessionMessage::Question(m) => {
                 if let Some(effect) = self.question.update(m) {
                     match effect {
@@ -1454,6 +1511,7 @@ impl SessionScreen {
                 self.session_title = None;
                 self.models_used.clear();
                 self.permission.close();
+                self.passphrase.close();
                 self.sidebar.update(SidebarMessage::SetUsage {
                     usage: TokenUsage::default(),
                     cost: 0.0,
@@ -1474,6 +1532,7 @@ impl SessionScreen {
                 self.reset_search();
                 self.models_used = session.models_used.clone();
                 self.permission.close();
+                self.passphrase.close();
                 self.sidebar
                     .update(SidebarMessage::SetUsage { usage, cost });
                 self.sidebar.update(SidebarMessage::SetContextRequest {
@@ -1624,12 +1683,14 @@ impl SessionScreen {
                 self.status = None;
                 self.retry = None;
                 self.last_escape = None;
+                self.passphrase.close();
             }
             ChatMessage::StreamError { error } => {
                 self.busy_kind = BusyKind::Idle;
                 self.status = Some(format!("error: {error}"));
                 self.retry = None;
                 self.last_escape = None;
+                self.passphrase.close();
             }
             ChatMessage::StreamCancelled => {
                 self.busy_kind = BusyKind::Idle;
@@ -1638,6 +1699,7 @@ impl SessionScreen {
                 self.last_escape = None;
                 self.permission.close();
                 self.question.close();
+                self.passphrase.close();
             }
             _ => {}
         }
@@ -1689,7 +1751,7 @@ impl SessionScreen {
     fn handle_mouse(&mut self, kind: MouseKind, column: u16, row: u16) -> Option<SessionEffect> {
         let input_area = self.input_area.get();
         if input_area.contains(ratatui::layout::Position::new(column, row)) {
-            if !self.question.open && !self.permission.open {
+            if !self.question.open && !self.permission.open && !self.passphrase.open {
                 let msg = match kind {
                     MouseKind::Down => TextAreaMessage::MouseDown { column, row },
                     MouseKind::Drag => TextAreaMessage::MouseDrag { column, row },
@@ -1739,13 +1801,18 @@ impl SessionScreen {
             self.permission.desired_height(content_area.width as usize)
         } else if self.question.open {
             self.question.desired_height(content_area.width as usize)
+        } else if self.passphrase.open {
+            self.passphrase.desired_height(content_area.width as usize)
         } else if self.slash_guard.active() {
             self.slash_guard.desired_height(content_area.width as usize)
         } else {
             self.input.desired_height(content_area.width as usize)
         };
         let working_rows = working_rows(&self.working_todos);
-        let strip_rows = if self.permission.open || self.question.open || self.slash_guard.active()
+        let strip_rows = if self.permission.open
+            || self.question.open
+            || self.passphrase.open
+            || self.slash_guard.active()
         {
             0
         } else {
@@ -1812,6 +1879,8 @@ impl SessionScreen {
             self.permission.view(frame, input_area);
         } else if self.question.open {
             self.question.view(frame, input_area);
+        } else if self.passphrase.open {
+            self.passphrase.view(frame, input_area);
         } else if self.slash_guard.active() {
             self.slash_guard.view(frame, input_area);
         } else {
@@ -1823,14 +1892,14 @@ impl SessionScreen {
             self.input.view(frame, input_area, text_color);
         }
 
-        if !self.question.open && self.slash.active() {
+        if !self.question.open && !self.passphrase.open && self.slash.active() {
             let rect = self.slash.popup_rect(history_area, input_area);
             self.slash.view(frame, rect);
         }
         // The bash popup floats over the chat content, directly above the
         // input area; painted last so it sits on top of everything else in
         // the content column.
-        if !self.question.open {
+        if !self.question.open && !self.passphrase.open {
             self.bash.view(frame, history_area, input_area);
         }
 
@@ -1946,7 +2015,7 @@ impl SessionScreen {
                 ])
             } else if self.slash_guard.active() {
                 theme::help_line(&[("Enter", "send anyway"), ("Esc", "keep editing")])
-            } else if !self.question.open && self.slash.active() {
+            } else if !self.question.open && !self.passphrase.open && self.slash.active() {
                 theme::help_line(&[("Tab", "complete"), ("↑↓", "select"), ("Esc", "dismiss")])
             } else if self.chat.is_streaming() {
                 let mut bindings = vec![
@@ -2027,6 +2096,12 @@ pub enum SessionEffect {
     PermissionDecide {
         id: u64,
         decision: shuvarie_core::PermissionAnswer,
+    },
+    /// Resolve a pending GPG passphrase prompt (`id` from
+    /// `PassphraseRequested`). `None` cancels the prompt.
+    PassphraseAnswer {
+        id: u64,
+        passphrase: Option<String>,
     },
     RunCommand {
         action: CommandRef,
@@ -3640,6 +3715,9 @@ mod tests {
         git(&["init", "-q"]);
         git(&["config", "user.name", "shuvarie"]);
         git(&["config", "user.email", "shuvarie@example.invalid"]);
+        // A global `commit.gpgsign #true` must not make these throwaway commits
+        // ask gpg for a passphrase.
+        git(&["config", "commit.gpgsign", "false"]);
         std::fs::write(path.join("tracked.txt"), "one\n").expect("write");
         git(&["add", "--all"]);
         git(&["commit", "-qm", "init"]);
@@ -4349,6 +4427,77 @@ mod tests {
             })
         ));
         assert!(!screen.question.open);
+    }
+
+    #[test]
+    fn passphrase_prompt_typed_answer_is_routed_back_to_the_core() {
+        let mut screen = SessionScreen::new();
+        screen.update(SessionMessage::PassphraseRequested {
+            id: 9,
+            prompt: "Enter passphrase:".into(),
+            command: "git commit -m test".into(),
+        });
+        assert!(screen.passphrase.open);
+        assert_eq!(screen.busy_kind, BusyKind::Idle, "bash mode stays idle");
+        for c in "secret".chars() {
+            assert!(matches!(
+                screen.map_event(&KeyCode::Char(c).into()),
+                Some(SessionMessage::Passphrase(PassphraseMessage::Input(got))) if got == c
+            ));
+            screen.update(SessionMessage::Passphrase(PassphraseMessage::Input(c)));
+        }
+        let effect = screen.update(SessionMessage::Passphrase(PassphraseMessage::Submit));
+        assert!(matches!(
+            effect,
+            Some(SessionEffect::PassphraseAnswer { id: 9, passphrase: Some(ref p) }) if p == "secret"
+        ));
+        assert!(!screen.passphrase.open);
+        assert_eq!(screen.busy_kind, BusyKind::Idle);
+    }
+
+    #[test]
+    fn passphrase_prompt_parks_a_streaming_turn_on_waiting() {
+        let mut screen = streaming_screen();
+        screen.update(SessionMessage::PassphraseRequested {
+            id: 11,
+            prompt: "Enter passphrase:".into(),
+            command: "git commit -m test".into(),
+        });
+        assert_eq!(screen.busy_kind, BusyKind::Waiting);
+        assert_eq!(
+            screen.status.as_deref(),
+            Some("Waiting for GPG passphrase...")
+        );
+        let effect = screen.update(SessionMessage::Passphrase(PassphraseMessage::Submit));
+        assert!(matches!(
+            effect,
+            Some(SessionEffect::PassphraseAnswer { .. })
+        ));
+        assert_eq!(screen.busy_kind, BusyKind::Tool);
+        assert_eq!(screen.status.as_deref(), Some("Calling tool"));
+    }
+
+    #[test]
+    fn escaping_the_passphrase_prompt_cancels_it() {
+        let mut screen = SessionScreen::new();
+        screen.update(SessionMessage::PassphraseRequested {
+            id: 10,
+            prompt: "Enter passphrase:".into(),
+            command: "gpg --detach-sign".into(),
+        });
+        assert!(matches!(
+            screen.map_event(&KeyCode::Escape.into()),
+            Some(SessionMessage::Passphrase(PassphraseMessage::Cancel))
+        ));
+        let effect = screen.update(SessionMessage::Passphrase(PassphraseMessage::Cancel));
+        assert!(matches!(
+            effect,
+            Some(SessionEffect::PassphraseAnswer {
+                id: 10,
+                passphrase: None
+            })
+        ));
+        assert!(!screen.passphrase.open);
     }
 
     #[test]

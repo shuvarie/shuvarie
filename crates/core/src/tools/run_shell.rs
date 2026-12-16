@@ -4,6 +4,7 @@ use shuvarie_llm::{ShellStreams, Tool, ToolContext, ToolExecutionError, ToolOutp
 use std::path::Path;
 
 use super::{DEFAULT_TIMEOUT_SECS, arg_value};
+use crate::passphrase::PassphraseGate;
 use crate::permissions::{Access, OutputInterrupt};
 use crate::shell::Shell;
 
@@ -143,6 +144,7 @@ pub(crate) async fn run_shell_command(
     timeout_secs: Option<u64>,
     shell_tx: &ShellOutputTx,
     interrupt: Option<&OutputInterrupt>,
+    passphrase: Option<&PassphraseGate>,
 ) -> Result<ShellRun, String> {
     let mut builder = tokio::process::Command::new(&shell.path);
     shell.apply(&mut builder, command);
@@ -151,9 +153,9 @@ pub(crate) async fn run_shell_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .stdin(std::process::Stdio::null());
-    #[cfg(unix)]
-    builder.process_group(0);
-    let mut child = builder.spawn().map_err(|e| format!("spawn shell: {e}"))?;
+    let (mut child, loopback_task) =
+        spawn_child(&mut builder, passphrase, command).map_err(|e| format!("spawn shell: {e}"))?;
+    let _loopback_guard = loopback_task.map(TaskGuard);
     let pgid = child.id();
     let mut guard = KillGuard(pgid);
 
@@ -287,6 +289,171 @@ pub(crate) async fn run_shell_command(
     })
 }
 
+/// Aborts a side task when the shell run ends (or is cancelled), so the
+/// controlling-terminal driver cannot outlive its command.
+struct TaskGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Spawns the shell process. When a passphrase gate is present, the child gets
+/// its own pseudo-terminal as controlling terminal (`/dev/tty`) and the driver
+/// task watches it for a GPG loopback passphrase prompt. Without a gate (or on
+/// platforms without a Unix pseudo-terminal) the child is spawned as before.
+fn spawn_child(
+    builder: &mut tokio::process::Command,
+    passphrase: Option<&PassphraseGate>,
+    command: &str,
+) -> std::io::Result<(tokio::process::Child, Option<tokio::task::JoinHandle<()>>)> {
+    #[cfg(unix)]
+    if let Some(gate) = passphrase
+        && let Some(spawned) = spawn_with_loopback_tty(builder, gate.clone(), command)?
+    {
+        return Ok(spawned);
+    }
+    #[cfg(not(unix))]
+    let _ = (passphrase, command);
+    #[cfg(unix)]
+    builder.process_group(0);
+    Ok((builder.spawn()?, None))
+}
+
+/// Allocates a pseudo-terminal and makes its slave the child's controlling
+/// terminal, so a GPG loopback prompt lands in `run_loopback_tty` instead of
+/// the TUI's own terminal. `Ok(None)` when the pseudo-terminal could not be
+/// allocated; the caller then falls back to a plain spawn.
+#[cfg(unix)]
+fn spawn_with_loopback_tty(
+    builder: &mut tokio::process::Command,
+    gate: PassphraseGate,
+    command: &str,
+) -> std::io::Result<Option<(tokio::process::Child, Option<tokio::task::JoinHandle<()>>)>> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut master_fd = 0;
+    let mut slave_fd = 0;
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Ok(None);
+    }
+    // Own the descriptors so every error path closes them.
+    let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+    // The master must not leak into the child. The slave stays open in the
+    // child (as an extra descriptor) so the tty does not hang up when the
+    // shell is between programs; the parent's copy is dropped after spawn.
+    unsafe {
+        libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    // Never echo what is typed into the terminal: the passphrase travels over
+    // the pty and must not come back on the master side.
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut termios) } == 0 {
+        termios.c_lflag &= !(libc::ECHO | libc::ECHOE | libc::ECHOK | libc::ECHONL);
+        unsafe {
+            libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios);
+        }
+    }
+    let slave_raw = slave.as_raw_fd();
+    unsafe {
+        builder.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(slave_raw, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = builder.spawn()?;
+    drop(slave);
+    let tty = tokio::fs::File::from_std(std::fs::File::from(master));
+    let task = tokio::spawn(run_loopback_tty(tty, gate, command.to_string()));
+    Ok(Some((child, Some(task))))
+}
+
+/// Reads the child's controlling terminal and answers GPG's loopback
+/// passphrase prompt through the gate. Everything else written to the
+/// terminal is discarded: the command's own output travels on the piped
+/// stdout/stderr.
+#[cfg(unix)]
+async fn run_loopback_tty(mut tty: tokio::fs::File, gate: PassphraseGate, command: String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = match tty.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        pending.extend_from_slice(&buf[..n]);
+        if pending.len() > 4096 {
+            let drop_to = pending.len() - 4096;
+            pending.drain(..drop_to);
+        }
+        let Some(prompt) = take_passphrase_prompt(&mut pending) else {
+            continue;
+        };
+        match gate.ask(prompt, command.clone()).await {
+            Ok(Some(passphrase)) => {
+                let mut bytes = passphrase.into_bytes();
+                bytes.push(b'\n');
+                let _ = tty.write_all(&bytes).await;
+                let _ = tty.flush().await;
+                bytes.fill(0);
+                pending.clear();
+            }
+            Ok(None) => {
+                // Ctrl-C through the line discipline signals the foreground
+                // process group, so gpg aborts the prompt.
+                let _ = tty.write_all(&[0x03]).await;
+                let _ = tty.flush().await;
+                pending.clear();
+            }
+            // The gate closed (turn torn down): interrupt and stop watching.
+            Err(_) => {
+                let _ = tty.write_all(&[0x03]).await;
+                let _ = tty.flush().await;
+                break;
+            }
+        }
+    }
+}
+
+/// Extracts a complete GPG passphrase prompt from the tail of the terminal
+/// output and consumes it. GPG prints e.g. `Enter passphrase: ` without a
+/// trailing newline and then waits for a line on the terminal.
+#[cfg(unix)]
+fn take_passphrase_prompt(pending: &mut Vec<u8>) -> Option<String> {
+    let prompt = {
+        let text = String::from_utf8_lossy(pending);
+        let line = text
+            .split(['\n', '\r'])
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?;
+        if !line.ends_with(':') || !line.to_lowercase().contains("passphrase") {
+            return None;
+        }
+        line.to_string()
+    };
+    pending.clear();
+    Some(prompt)
+}
+
 #[cfg(unix)]
 pub(crate) fn kill_process_group(pid: u32) {
     unsafe {
@@ -324,14 +491,21 @@ pub(crate) struct RunShell {
     shell_tx: ShellOutputTx,
     shell: Shell,
     access: Access,
+    passphrase: Option<PassphraseGate>,
 }
 
 impl RunShell {
-    pub(crate) fn new(shell_tx: ShellOutputTx, shell: Shell, access: Access) -> Self {
+    pub(crate) fn new(
+        shell_tx: ShellOutputTx,
+        shell: Shell,
+        access: Access,
+        passphrase: Option<PassphraseGate>,
+    ) -> Self {
         Self {
             shell_tx,
             shell,
             access,
+            passphrase,
         }
     }
 }
@@ -398,6 +572,7 @@ impl Tool for RunShell {
                 Some(timeout_secs),
                 &self.shell_tx,
                 interrupt.as_ref(),
+                self.passphrase.as_ref(),
             )
             .await?;
 
@@ -503,6 +678,7 @@ mod tests {
             ShellOutputTx::new(tokio::sync::mpsc::channel(64).0),
             crate::shell::resolve(None).shell,
             crate::test_util::access(),
+            None,
         )
     }
 
@@ -597,6 +773,7 @@ mod tests {
             ShellOutputTx::new(tx),
             crate::shell::resolve(None).shell,
             crate::test_util::access(),
+            None,
         );
         let out = tool
             .call(
@@ -625,6 +802,7 @@ mod tests {
             ShellOutputTx::new(tx).tagged("run_tests"),
             crate::shell::resolve(None).shell,
             crate::test_util::access(),
+            None,
         );
         tool.call(&mut new_ctx(), json!({ "command": "echo tagged" }))
             .await
@@ -650,6 +828,7 @@ mod tests {
             dir.path(),
             None,
             &ShellOutputTx::new(tx),
+            None,
             None,
         )
         .await
@@ -679,6 +858,7 @@ mod tests {
             None,
             &ShellOutputTx::full(tokio::sync::mpsc::channel(64).0),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -696,6 +876,7 @@ mod tests {
             dir.path(),
             None,
             &ShellOutputTx::new(tokio::sync::mpsc::channel(64).0),
+            None,
             None,
         )
         .await
@@ -715,6 +896,7 @@ mod tests {
             dir.path(),
             None,
             &ShellOutputTx::full(tx),
+            None,
             None,
         )
         .await;
@@ -738,6 +920,7 @@ mod tests {
             dir.path(),
             None,
             &ShellOutputTx::new(tokio::sync::mpsc::channel(64).0),
+            None,
             None,
         )
         .await
@@ -832,6 +1015,7 @@ mod tests {
             ShellOutputTx::new(tokio::sync::mpsc::channel(64).0),
             crate::shell::resolve(None).shell,
             access,
+            None,
         );
         let err = tool
             .call(&mut new_ctx(), json!({ "command": "echo hi" }))
@@ -859,6 +1043,7 @@ mod tests {
             ShellOutputTx::new(tokio::sync::mpsc::channel(64).0),
             crate::shell::resolve(None).shell,
             access,
+            None,
         );
         let ask = tokio::spawn(async move {
             tool.call(&mut new_ctx(), json!({ "command": "echo asked" }))
@@ -890,6 +1075,7 @@ mod tests {
             ShellOutputTx::new(tokio::sync::mpsc::channel(64).0),
             crate::shell::resolve(None).shell,
             access,
+            None,
         );
         let ask = tokio::spawn(async move {
             tool.call(&mut new_ctx(), json!({ "command": "echo asked" }))
@@ -930,6 +1116,7 @@ mod tests {
             ShellOutputTx::new(tokio::sync::mpsc::channel(64).0),
             crate::shell::resolve(None).shell,
             access,
+            None,
         );
         let started = std::time::Instant::now();
         let err = tool
@@ -949,6 +1136,219 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(10),
             "interrupt must kill promptly"
         );
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_answers_a_loopback_passphrase_prompt() {
+        use tokio::sync::mpsc;
+
+        let (dir, _guard) = tempdir();
+        let shell = crate::shell::resolve(None).shell;
+        let (tx, mut rx) = mpsc::channel::<crate::passphrase::PassphraseRequest>(4);
+        let gate = PassphraseGate::new(tx);
+        let command = "printf 'Enter passphrase: ' > /dev/tty; IFS= read -r p < /dev/tty; printf 'got:%s\\n' \"$p\"";
+        let run = tokio::spawn({
+            let shell = shell.clone();
+            let gate = gate.clone();
+            let dir = dir.path().to_path_buf();
+            async move {
+                run_shell_command(
+                    &shell,
+                    command,
+                    &dir,
+                    Some(5),
+                    &ShellOutputTx::new(mpsc::channel(64).0),
+                    None,
+                    Some(&gate),
+                )
+                .await
+            }
+        });
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the prompt should arrive")
+            .expect("gate channel open");
+        assert_eq!(request.prompt, "Enter passphrase:");
+        assert_eq!(request.command, command);
+        request.respond.send(Some("s3cret".into())).unwrap();
+        let run = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("command should finish")
+            .unwrap()
+            .unwrap();
+        assert!(run.status.success(), "{:?}", run.status);
+        assert!(run.out.contains("got:s3cret"), "{}", run.out);
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_cancelling_a_passphrase_prompt_interrupts_the_command() {
+        use tokio::sync::mpsc;
+
+        let (dir, _guard) = tempdir();
+        let shell = crate::shell::resolve(None).shell;
+        let (tx, mut rx) = mpsc::channel::<crate::passphrase::PassphraseRequest>(4);
+        let gate = PassphraseGate::new(tx);
+        let command = "printf 'Enter passphrase: ' > /dev/tty; IFS= read -r p < /dev/tty; printf 'got:%s\\n' \"$p\"";
+        let run = tokio::spawn({
+            let shell = shell.clone();
+            let gate = gate.clone();
+            let dir = dir.path().to_path_buf();
+            async move {
+                run_shell_command(
+                    &shell,
+                    command,
+                    &dir,
+                    Some(5),
+                    &ShellOutputTx::new(mpsc::channel(64).0),
+                    None,
+                    Some(&gate),
+                )
+                .await
+            }
+        });
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the prompt should arrive")
+            .expect("gate channel open");
+        request.respond.send(None).unwrap();
+        let run = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("cancelling the prompt should end the command")
+            .unwrap()
+            .unwrap();
+        assert!(!run.status.success(), "cancelled prompt interrupts gpg");
+        assert!(!run.out.contains("got:"), "{}", run.out);
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extracts_a_loopback_passphrase_prompt_and_ignores_other_tty_text() {
+        let mut pending = b"Enter pass".to_vec();
+        assert_eq!(take_passphrase_prompt(&mut pending), None);
+        pending.extend_from_slice(b"phrase: ");
+        assert_eq!(
+            take_passphrase_prompt(&mut pending).as_deref(),
+            Some("Enter passphrase:")
+        );
+        assert!(pending.is_empty());
+
+        let mut other = b"gpg: no passphrase needed\n".to_vec();
+        assert_eq!(take_passphrase_prompt(&mut other), None);
+
+        let mut redrawn = b"gpg: info\r\nEnter passphrase: \r".to_vec();
+        assert_eq!(
+            take_passphrase_prompt(&mut redrawn).as_deref(),
+            Some("Enter passphrase:")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore]
+    async fn manual_gpg_loopback_signed_commit_end_to_end() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command as StdCommand;
+        use tokio::sync::mpsc;
+
+        let (dir, _guard) = tempdir();
+        let home = dir.path().join("gnupg");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(home.join("gpg.conf"), "pinentry-mode loopback\n").unwrap();
+        std::fs::write(home.join("gpg-agent.conf"), "allow-loopback-pinentry\n").unwrap();
+        let status = StdCommand::new("gpg")
+            .args([
+                "--homedir",
+                home.to_str().unwrap(),
+                "--batch",
+                "--pinentry-mode",
+                "loopback",
+                "--passphrase",
+                "testpass",
+                "--quick-generate-key",
+                "Shuvarie Test <test@example.com>",
+                "ed25519",
+                "sign",
+                "never",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.signingkey", "test@example.com"]);
+        git(&["config", "commit.gpgsign", "true"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "a.txt"]);
+
+        let shell = crate::shell::resolve(None).shell;
+        let (tx, mut rx) = mpsc::channel::<crate::passphrase::PassphraseRequest>(4);
+        let gate = PassphraseGate::new(tx);
+        let command = format!("GNUPGHOME={} git commit -m signed", home.display());
+        let run = tokio::spawn({
+            let shell = shell.clone();
+            let gate = gate.clone();
+            let repo = repo.clone();
+            async move {
+                run_shell_command(
+                    &shell,
+                    &command,
+                    &repo,
+                    Some(15),
+                    &ShellOutputTx::new(mpsc::channel(64).0),
+                    None,
+                    Some(&gate),
+                )
+                .await
+            }
+        });
+        let request = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("gpg prompt")
+            .expect("gate open");
+        assert!(
+            request.prompt.to_lowercase().contains("passphrase"),
+            "{}",
+            request.prompt
+        );
+        request.respond.send(Some("testpass".into())).unwrap();
+        let run = tokio::time::timeout(std::time::Duration::from_secs(15), run)
+            .await
+            .expect("commit finish")
+            .unwrap()
+            .unwrap();
+        let _ = StdCommand::new("gpgconf")
+            .args(["--homedir", home.to_str().unwrap(), "--kill", "gpg-agent"])
+            .status();
+        assert!(run.status.success(), "out={} err={}", run.out, run.err);
+        let log = StdCommand::new("git")
+            .args(["log", "--show-signature", "-1"])
+            .current_dir(&repo)
+            .env("GNUPGHOME", &home)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&log.stdout);
+        assert!(text.contains("Good signature"), "{text}");
         drop(dir);
     }
 }

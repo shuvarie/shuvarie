@@ -1127,6 +1127,11 @@ impl App {
                 self.notify.sound_file.as_deref(),
                 DEFAULT_NOTIFY_SOUNDS,
             ),
+            SessionMessage::PassphraseRequested { command, .. } => (
+                waiting_body("a GPG passphrase", Some(command)),
+                self.notify.sound_file.as_deref(),
+                DEFAULT_NOTIFY_SOUNDS,
+            ),
             _ => return None,
         };
         Some(AppEffect::Notify {
@@ -1930,6 +1935,15 @@ impl App {
                 description,
                 allow_session,
                 allow_dir,
+            })),
+            CoreEvent::PassphraseRequested {
+                id,
+                prompt,
+                command,
+            } => Some(AppMessage::Session(SessionMessage::PassphraseRequested {
+                id,
+                prompt,
+                command,
             })),
             CoreEvent::LspStatus { servers } => Some(AppMessage::LspStatus { servers }),
             CoreEvent::LspDiagnostics { path, diagnostics } => {
@@ -3910,6 +3924,11 @@ impl App {
                     .send(shuvarie_core::Command::PermissionDecide { id, decision });
                 None
             }
+            SessionEffect::PassphraseAnswer { id, passphrase } => {
+                self.ctx
+                    .send(shuvarie_core::Command::PassphraseAnswer { id, passphrase });
+                None
+            }
             SessionEffect::RunCommand { action, args } => {
                 // Custom refs never reach the app (the session expands
                 // them); a defensive no-op otherwise.
@@ -5317,6 +5336,26 @@ mod tests {
             sole_notice(&mut app).0.as_deref(),
             Some("Shuvarie — waiting for an answer")
         );
+    }
+
+    /// A GPG loopback passphrase prompt parks the shell command until the user
+    /// answers, so it notifies like the other blocking prompts — naming the
+    /// command that asked.
+    #[test]
+    fn a_gpg_passphrase_prompt_notifies_with_the_command() {
+        let mut app = app_with(connected());
+        active_session(&mut app);
+        app.update(AppMessage::Session(SessionMessage::PassphraseRequested {
+            id: 8,
+            prompt: "Enter passphrase:".into(),
+            command: "git commit -m \"sign the release\"".into(),
+        }));
+        let (body, sounds) = sole_notice(&mut app);
+        assert_eq!(
+            body.as_deref(),
+            Some("Shuvarie — waiting for a GPG passphrase: git commit -m \"sign the release\"")
+        );
+        assert_eq!(sounds, notify::candidates(None, DEFAULT_NOTIFY_SOUNDS));
     }
 
     #[test]

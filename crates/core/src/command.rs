@@ -194,6 +194,12 @@ pub enum Command {
         id: u64,
         decision: crate::permissions::PermissionAnswer,
     },
+    /// The user's answer to a pending GPG passphrase prompt (`id` from
+    /// [`crate::Event::PassphraseRequested`]). `None` cancels the prompt.
+    PassphraseAnswer {
+        id: u64,
+        passphrase: Option<String>,
+    },
     /// Fork the session: with `node: None`, walk to the active path's last
     /// user prompt (`/undo`); otherwise the fork targets `node`. Turn nodes
     /// fork *before* themselves — their parent becomes the tip and their

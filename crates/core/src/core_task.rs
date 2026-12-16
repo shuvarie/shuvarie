@@ -14,6 +14,7 @@ use crate::command::Command;
 use crate::core_task::steer::SteerSignal;
 use crate::embeddings::{self, EmbeddingSetup};
 use crate::event::Event;
+use crate::passphrase::{PassphraseGate, PassphraseRequest};
 use crate::permissions::{
     Access, AskScope, DenyCut, PermissionAnswer, PermissionGate, PermissionRequest,
 };
@@ -261,6 +262,7 @@ struct CoreCtx {
     event_tx: Sender<Event>,
     stream_done_tx: Sender<StreamOutcome>,
     question_tx: Sender<QuestionRequest>,
+    passphrase_tx: Sender<PassphraseRequest>,
     access: Access,
     /// The decision service: the configured decisions and shell checks, plus
     /// the System One connection that answers them. Held here as well as on
@@ -347,6 +349,13 @@ pub async fn run(
     let (permission_tx, mut permission_rx) = tokio::sync::mpsc::channel::<PermissionRequest>(8);
     let mut pending_permissions: HashMap<u64, oneshot::Sender<PermissionAnswer>> = HashMap::new();
     let mut next_permission_id: u64 = 0;
+
+    // GPG loopback passphrase prompts from `run_shell` children: forwarded to
+    // the TUI as `Event::PassphraseRequested`, resolved by
+    // `Command::PassphraseAnswer`.
+    let (passphrase_tx, mut passphrase_rx) = tokio::sync::mpsc::channel::<PassphraseRequest>(8);
+    let mut pending_passphrases: HashMap<u64, oneshot::Sender<Option<String>>> = HashMap::new();
+    let mut next_passphrase_id: u64 = 0;
     // Decision models sit beside the completion path, not on it: compile the
     // configured decisions, the shell checks that consult them, and their own
     // System One connection once. Anything that would stop a check from
@@ -531,6 +540,7 @@ pub async fn run(
         event_tx,
         stream_done_tx,
         question_tx,
+        passphrase_tx,
         access,
         decisions,
         config,
@@ -574,6 +584,7 @@ pub async fn run(
                         &mut ctx,
                         &mut pending_questions,
                         &mut pending_permissions,
+                        &mut pending_passphrases,
                     )
                     .await;
                     if !aborted && ctx.active_stream.is_some() {
@@ -902,6 +913,7 @@ pub async fn run(
                         clear_steered(&mut steered, &ctx.steer, &ctx.event_tx).await;
                         dismiss_pending_questions(&mut pending_questions);
                         dismiss_pending_permissions(&mut pending_permissions);
+                        dismiss_pending_passphrases(&mut pending_passphrases);
                         ctx.session = Some(Arc::new(Mutex::new(Session::new())));
                         let _ = ctx.event_tx.send(Event::SessionStarted).await;
                     }
@@ -954,6 +966,8 @@ pub async fn run(
                         let shell = ctx.shell.clone();
                         let event_tx = ctx.event_tx.clone();
                         let cwd = ctx.workspace_root.clone();
+                        let passphrase_gate = (!ctx.headless)
+                            .then(|| PassphraseGate::new(ctx.passphrase_tx.clone()));
                         tokio::spawn(async move {
                             let started = std::time::Instant::now();
                             let (chunk_tx, mut chunk_rx) =
@@ -979,6 +993,7 @@ pub async fn run(
                                 None,
                                 &crate::tools::ShellOutputTx::full(chunk_tx),
                                 None,
+                                passphrase_gate.as_ref(),
                             )
                             .await;
                             let _ = pump.await;
@@ -1016,6 +1031,7 @@ pub async fn run(
                             // lets a tool blocked on one return to a boundary.
                             dismiss_pending_questions(&mut pending_questions);
                             dismiss_pending_permissions(&mut pending_permissions);
+                            dismiss_pending_passphrases(&mut pending_passphrases);
                             flow.cancel();
                             cancel_deadline =
                                 Some(tokio::time::Instant::now() + CANCEL_GRACE);
@@ -1025,6 +1041,7 @@ pub async fn run(
                             &mut ctx,
                             &mut pending_questions,
                             &mut pending_permissions,
+                            &mut pending_passphrases,
                         )
                         .await;
                         if !aborted
@@ -1192,6 +1209,7 @@ pub async fn run(
                         clear_steered(&mut steered, &ctx.steer, &ctx.event_tx).await;
                         dismiss_pending_questions(&mut pending_questions);
                         dismiss_pending_permissions(&mut pending_permissions);
+                        dismiss_pending_passphrases(&mut pending_passphrases);
                         match ctx.store.load_session(id).await {
                             Ok(stored) => {
                                 let loaded = Session::from_stored(stored);
@@ -1403,6 +1421,11 @@ pub async fn run(
                             let _ = respond.send(decision);
                         }
                     }
+                    Command::PassphraseAnswer { id, passphrase } => {
+                        if let Some(respond) = pending_passphrases.remove(&id) {
+                            let _ = respond.send(passphrase);
+                        }
+                    }
                     Command::ForkSession { node, summarize, after } => {
                         // A fork rewinds the active path, so a running turn is
                         // cut first (persisted interrupted) and the queued
@@ -1412,6 +1435,7 @@ pub async fn run(
                             &mut ctx,
                             &mut pending_questions,
                             &mut pending_permissions,
+                            &mut pending_passphrases,
                         )
                         .await
                         {
@@ -1923,6 +1947,19 @@ pub async fn run(
                     })
                     .await;
             }
+            passphrase = passphrase_rx.recv() => {
+                let Some(req) = passphrase else { break };
+                let id = next_passphrase_id;
+                next_passphrase_id = next_passphrase_id.wrapping_add(1);
+                pending_passphrases.insert(id, req.respond);
+                let _ = ctx.event_tx
+                    .send(Event::PassphraseRequested {
+                        id,
+                        prompt: req.prompt,
+                        command: req.command,
+                    })
+                    .await;
+            }
             outcome = stream_done_rx.recv() => {
                 let Some(outcome) = outcome else { continue };
                 // Any terminal outcome ends the run: a pending cancel grace no
@@ -1942,6 +1979,7 @@ pub async fn run(
                         // running, unlike a steer cut).
                         dismiss_pending_questions(&mut pending_questions);
                         dismiss_pending_permissions(&mut pending_permissions);
+                        dismiss_pending_passphrases(&mut pending_passphrases);
                         // Steer in the next queued prompt, if any. The queue
                         // keeps preempting: the fresh turn is armed again so
                         // the next queued prompt cuts in at its next action
@@ -2044,6 +2082,7 @@ pub async fn run(
                     &mut ctx,
                     &mut pending_questions,
                     &mut pending_permissions,
+                    &mut pending_passphrases,
                 )
                 .await;
                 if aborted {
@@ -3485,6 +3524,8 @@ impl CoreCtx {
             },
         };
         let question_gate = (!self.headless).then(|| QuestionGate::new(self.question_tx.clone()));
+        let passphrase_gate =
+            (!self.headless).then(|| PassphraseGate::new(self.passphrase_tx.clone()));
         let (shell_tx, shell_rx) = tokio::sync::mpsc::channel::<crate::tools::ShellChunk>(64);
         let file_locks = crate::tools::FileLocks::new();
         let tool_scene = scene.tools();
@@ -3553,6 +3594,7 @@ impl CoreCtx {
             self.max_output_chars,
             self.max_output_bytes,
             question_gate,
+            passphrase_gate.clone(),
             self.access.clone(),
             crate::tools::ShellOutputTx::new(shell_tx.clone()),
             self.shell.clone(),
@@ -3625,6 +3667,7 @@ impl CoreCtx {
             crate::tools::ShellOutputTx::new(shell_tx),
             self.shell.clone(),
             self.access.clone(),
+            passphrase_gate,
             &scene,
             web_search,
             &crate::attachments::AttachmentSettings::from(&self.config.attachments),
@@ -3924,6 +3967,7 @@ async fn cut_running_stream(
     ctx: &mut CoreCtx,
     pending_questions: &mut HashMap<u64, oneshot::Sender<AnswerResponse>>,
     pending_permissions: &mut HashMap<u64, oneshot::Sender<PermissionAnswer>>,
+    pending_passphrases: &mut HashMap<u64, oneshot::Sender<Option<String>>>,
 ) -> bool {
     let Some(handle) = ctx.active_stream.take() else {
         return false;
@@ -3954,6 +3998,7 @@ async fn cut_running_stream(
     ctx.flow = None;
     dismiss_pending_questions(pending_questions);
     dismiss_pending_permissions(pending_permissions);
+    dismiss_pending_passphrases(pending_passphrases);
     persist_interrupted_turn(
         ctx.turn_state.take(),
         &mut ctx.store,
@@ -3999,6 +4044,14 @@ fn dismiss_pending_permissions(
     pending_permissions: &mut HashMap<u64, oneshot::Sender<PermissionAnswer>>,
 ) {
     pending_permissions.clear();
+}
+
+/// Settle all pending GPG passphrase prompts as cancelled (dropping the
+/// responder makes the terminal driver interrupt its command).
+fn dismiss_pending_passphrases(
+    pending_passphrases: &mut HashMap<u64, oneshot::Sender<Option<String>>>,
+) {
+    pending_passphrases.clear();
 }
 
 fn client_for<'a>(

@@ -29,6 +29,7 @@ use shuvarie_llm::{DiffLine, DiffLineKind, DynamicTool, Tool, ToolExecutionError
 use crate::Skills;
 use crate::WebSearchConfig;
 use crate::lsp_manager::SharedManager;
+use crate::passphrase::PassphraseGate;
 use crate::permissions::Access;
 use crate::question::QuestionGate;
 use crate::scenes::ToolScene;
@@ -266,6 +267,9 @@ pub fn all_tools(
     // The `question` tool's gate; `None` in headless (`run`) mode, where the
     // tool is dropped from the roster so the model never sees it.
     question_gate: Option<QuestionGate>,
+    // The GPG loopback passphrase gate for `run_shell`; `None` in headless mode
+    // (or when the caller has no TUI to show the prompt).
+    passphrase_gate: Option<PassphraseGate>,
     access: Access,
     shell_tx: ShellOutputTx,
     shell: Shell,
@@ -306,7 +310,12 @@ pub fn all_tools(
         DeleteFile::new(locks.clone(), access)
     }));
     tools.extend(scene_tool("run_shell", scene, &access, true, |access| {
-        RunShell::new(shell_tx.clone(), shell.clone(), access)
+        RunShell::new(
+            shell_tx.clone(),
+            shell.clone(),
+            access,
+            passphrase_gate.clone(),
+        )
     }));
     tools.extend(scene_tool("list_dir", scene, &access, true, |access| {
         ListDir::new(access)
@@ -472,9 +481,10 @@ pub fn command_tools(
     shell: Shell,
     access: Access,
     scene: &ToolScene,
+    passphrase_gate: Option<PassphraseGate>,
 ) -> Vec<DynamicTool> {
     scene_tool("run_shell", scene, &access, true, |access| {
-        RunShell::new(shell_tx, shell, access)
+        RunShell::new(shell_tx, shell, access, passphrase_gate)
     })
     .into_iter()
     .collect()
@@ -561,6 +571,7 @@ mod tests {
             100,
             100,
             (!headless).then(|| QuestionGate::new(question_tx)),
+            None,
             access,
             ShellOutputTx::new(shell_tx),
             crate::shell::resolve(None).shell,

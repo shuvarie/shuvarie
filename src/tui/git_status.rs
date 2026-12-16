@@ -326,6 +326,9 @@ mod tests {
         git(&dir, &["init", "-q"]).unwrap();
         git(&dir, &["config", "user.name", "shuvarie"]).unwrap();
         git(&dir, &["config", "user.email", "shuvarie@example.invalid"]).unwrap();
+        // A global `commit.gpgsign #true` must not make these throwaway commits
+        // ask gpg for a passphrase.
+        git(&dir, &["config", "commit.gpgsign", "false"]).unwrap();
         dir
     }
 

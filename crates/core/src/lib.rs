@@ -14,6 +14,7 @@ pub mod event;
 pub mod lsp_manager;
 pub mod mcp_manager;
 pub(crate) mod office_convert;
+pub mod passphrase;
 pub mod peaks;
 pub mod permissions;
 pub mod provider_env;
@@ -35,6 +36,7 @@ pub use core_task::{StartupSession, run};
 pub use custom_commands::{CustomCommand, CustomCommandWarning, CustomCommands};
 pub use decisions::Decisions;
 pub use event::Event;
+pub use passphrase::{PassphraseGate, PassphraseRequest};
 pub use permissions::{
     Access, AskScope, Decision, PathKind, PermissionAnswer, PermissionGate, PermissionRequest,
     Permissions,

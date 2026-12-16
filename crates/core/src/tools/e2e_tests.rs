@@ -57,6 +57,7 @@ fn roster(
         100,
         100,
         Some(QuestionGate::new(question_tx)),
+        None,
         access,
         ShellOutputTx::new(shell_tx),
         crate::shell::resolve(None).shell,

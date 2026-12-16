@@ -3294,6 +3294,7 @@ async fn resume_ctx(store: Store, session: Session) -> (CoreCtx, Receiver<Event>
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Event>(16);
     let (stream_done_tx, _stream_done_rx) = tokio::sync::mpsc::channel(4);
     let (question_tx, _question_rx) = tokio::sync::mpsc::channel(8);
+    let (passphrase_tx, _passphrase_rx) = tokio::sync::mpsc::channel(8);
     let config = shuvarie_config::Config::default();
     let manager_turns = config.agent.effective_max_turns();
     let worker_turns = config.agent.effective_worker_max_turns();
@@ -3320,6 +3321,7 @@ async fn resume_ctx(store: Store, session: Session) -> (CoreCtx, Receiver<Event>
         event_tx,
         stream_done_tx,
         question_tx,
+        passphrase_tx,
         access: crate::test_util::access(),
         decisions: std::sync::Arc::new(crate::decisions::Decisions::build(
             &config,
@@ -3628,8 +3630,10 @@ async fn cut_running_stream_leaves_a_finishing_turn_alone() {
     ctx.turn_state = Some(turn_state);
     let mut questions = std::collections::HashMap::new();
     let mut permissions = std::collections::HashMap::new();
+    let mut passphrases = std::collections::HashMap::new();
 
-    let cut = cut_running_stream(&mut ctx, &mut questions, &mut permissions).await;
+    let cut =
+        cut_running_stream(&mut ctx, &mut questions, &mut permissions, &mut passphrases).await;
 
     assert!(!cut, "a finishing turn is not cut");
     assert!(
