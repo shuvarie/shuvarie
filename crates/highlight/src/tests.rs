@@ -100,6 +100,21 @@ fn inline_code_has_bg() {
 }
 
 #[test]
+fn heading_gets_blank_row_above() {
+    let lines = render("intro\n\n# Title");
+    assert_eq!(rows(&lines), vec!["intro", "", "Title"]);
+    // A heading opening the document stays flush at the top.
+    let lines = render("# Title");
+    assert_eq!(rows(&lines), vec!["Title"]);
+    // The preceding block's trailing blank doubles as the heading's top gap.
+    let lines = render("# One\n\n# Two");
+    assert_eq!(rows(&lines), vec!["One", "", "Two"]);
+    // A heading inside a quote keeps the quote's flow.
+    let lines = render("> intro\n>\n> ## Inside");
+    assert_eq!(rows(&lines), vec!["│ intro", "", "│ Inside"]);
+}
+
+#[test]
 fn heading_styles() {
     let lines = render("# Big\n\n### Small");
     assert_eq!(texts(&lines[0]), ["Big"]);

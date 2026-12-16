@@ -272,7 +272,10 @@ impl Ctx {
             return;
         }
         match tag {
-            Tag::Heading { level, .. } => self.heading = Some(level),
+            Tag::Heading { level, .. } => {
+                self.heading = Some(level);
+                self.heading_top_gap();
+            }
             Tag::BlockQuote(_) => self.in_quote = true,
             Tag::CodeBlock(kind) => {
                 let fenced = matches!(kind, CodeBlockKind::Fenced(_));
@@ -579,6 +582,20 @@ impl Ctx {
         if !url.is_empty() {
             self.spans
                 .push(Span::raw(url.to_string()).fg(theme::text_muted()));
+        }
+    }
+
+    /// A heading gets one blank row above it, mirroring the blank row
+    /// [`Self::flush_line`] leaves below: a heading opening the document (or
+    /// the freshly parsed tail after a commit) sits flush, and one following
+    /// a block that already ended in a blank row keeps that single gap.
+    /// Headings inside a quote or list keep their container's flow.
+    fn heading_top_gap(&mut self) {
+        if self.in_quote || !self.lists.is_empty() {
+            return;
+        }
+        if self.lines.last().is_some_and(|line| !is_blank_line(line)) {
+            self.lines.push(Line::from(""));
         }
     }
 
