@@ -666,7 +666,7 @@ pub async fn run(
                         ctx.connections.providers.insert(id.clone(), pc);
                         ctx.clients.remove(&id);
                         persist(
-                            &ctx.config,
+                            ConfigEdit::Unchanged,
                             &ctx.connections,
                             config_path.as_deref(),
                             connections_path.as_deref(),
@@ -705,7 +705,7 @@ pub async fn run(
                                 .await;
                         }
                         persist(
-                            &ctx.config,
+                            ConfigEdit::Unchanged,
                             &ctx.connections,
                             config_path.as_deref(),
                             connections_path.as_deref(),
@@ -731,7 +731,7 @@ pub async fn run(
                             ctx.connections.active = None;
                         }
                         persist(
-                            &ctx.config,
+                            ConfigEdit::Unchanged,
                             &ctx.connections,
                             config_path.as_deref(),
                             connections_path.as_deref(),
@@ -756,7 +756,7 @@ pub async fn run(
                                 ctx.clients.insert(name.clone(), client);
                             }
                             persist(
-                                &ctx.config,
+                                ConfigEdit::Unchanged,
                                 &ctx.connections,
                                 config_path.as_deref(),
                                 connections_path.as_deref(),
@@ -771,7 +771,7 @@ pub async fn run(
                             active.variant = None;
                         }
                         persist(
-                            &ctx.config,
+                            ConfigEdit::Unchanged,
                             &ctx.connections,
                             config_path.as_deref(),
                             connections_path.as_deref(),
@@ -805,7 +805,7 @@ pub async fn run(
                                 };
                             }
                             persist(
-                                &ctx.config,
+                                ConfigEdit::Unchanged,
                                 &ctx.connections,
                                 config_path.as_deref(),
                                 connections_path.as_deref(),
@@ -820,7 +820,7 @@ pub async fn run(
                         };
                         active.variant = variant;
                         persist(
-                            &ctx.config,
+                            ConfigEdit::Unchanged,
                             &ctx.connections,
                             config_path.as_deref(),
                             connections_path.as_deref(),
@@ -830,9 +830,9 @@ pub async fn run(
                     }
                     Command::SetUiTheme { pref } => {
                         if ctx.config.ui.theme != pref {
-                            ctx.config.ui.theme = pref;
+                            ctx.config.ui.theme = pref.clone();
                             persist(
-                                &ctx.config,
+                                ConfigEdit::UiTheme(&pref),
                                 &ctx.connections,
                                 config_path.as_deref(),
                                 connections_path.as_deref(),
@@ -855,7 +855,11 @@ pub async fn run(
                             codemode.mode = mode;
                             codemode.store = store;
                             persist(
-                                &ctx.config,
+                                ConfigEdit::Codemode {
+                                    enabled,
+                                    mode,
+                                    store,
+                                },
                                 &ctx.connections,
                                 config_path.as_deref(),
                                 connections_path.as_deref(),
@@ -866,7 +870,7 @@ pub async fn run(
                     }
                     Command::SaveConfig => {
                         persist(
-                            &ctx.config,
+                            ConfigEdit::Unchanged,
                             &ctx.connections,
                             config_path.as_deref(),
                             connections_path.as_deref(),
@@ -5554,16 +5558,73 @@ async fn persist_stream_error(
     record_and_broadcast_model_use(session, attribution, event_tx).await;
 }
 
+/// The one config field a command changed, replayed onto the target file's own
+/// layer by [`persist`].
+///
+/// The core's `Config` is the whole chain merged: the workspace layers over the
+/// global file, plus the built-in permission baseline (`stack_permissions`).
+/// Writing that merge to a file would copy a workspace's `permissions` section
+/// into the user's global config and re-stack the built-in path rules on every
+/// save, so a save loads the target file by itself and applies only the change
+/// the command actually made.
+#[derive(Clone, Copy)]
+enum ConfigEdit<'a> {
+    /// No config field changed (a connections-only save).
+    Unchanged,
+    /// `ui.theme` was set; `None` returns to the terminal-mode default.
+    UiTheme(&'a Option<String>),
+    /// The `/codemode` switches were set. The numeric budgets and tool
+    /// overrides are not reachable from the overlays and stay as the file has
+    /// them.
+    Codemode {
+        enabled: shuvarie_config::CodemodeEnabled,
+        mode: shuvarie_config::CodemodeMode,
+        store: bool,
+    },
+}
+
+impl ConfigEdit<'_> {
+    fn apply(self, config: &mut Config) {
+        match self {
+            Self::Unchanged => {}
+            Self::UiTheme(theme) => config.ui.theme = theme.clone(),
+            Self::Codemode {
+                enabled,
+                mode,
+                store,
+            } => {
+                config.codemode.enabled = enabled;
+                config.codemode.mode = mode;
+                config.codemode.store = store;
+            }
+        }
+    }
+}
+
+/// Writes `edit` into the config file at `path`. The file is loaded on its own
+/// (`Config::load_from`), never as the chain merge: the running config is a
+/// merge of every layer over the built-in baseline, and a file only ever owns
+/// the sections it defines. A `--config` file and the global config are the
+/// same case.
+fn save_config_layer(path: &Path, edit: ConfigEdit<'_>) -> shuvarie_config::Result<()> {
+    let mut layer = Config::load_from(path)?;
+    edit.apply(&mut layer);
+    layer.save_to(path)
+}
+
 async fn persist(
-    config: &Config,
+    config_edit: ConfigEdit<'_>,
     connections: &Connections,
     config_path: Option<&Path>,
     connections_path: Option<&Path>,
     event_tx: &Sender<Event>,
 ) {
     let config_result = match config_path {
-        Some(path) => config.save_to(path),
-        None => config.save(),
+        Some(path) => save_config_layer(path, config_edit),
+        None => match Config::config_path() {
+            Ok(path) => save_config_layer(&path, config_edit),
+            Err(e) => Err(e),
+        },
     };
     let connections_result = match connections_path {
         Some(path) => connections.save_to(path),

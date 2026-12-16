@@ -4163,3 +4163,83 @@ fn codemode_preamble_note_is_appended() {
     );
     assert!(!only.contains(CODEMODE_NOTE), "{only}");
 }
+
+/// A config save writes the target file's own layer, never the chain merge the
+/// core runs on: a file's `permissions` section keeps exactly its own rules
+/// across saves (no built-in baseline materialized, no rules duplicated) and
+/// only the edited field changes.
+#[test]
+fn saving_a_config_edit_keeps_the_files_own_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.kdl");
+    std::fs::write(
+        &path,
+        "permissions {\n    paths {\n        deny \"secrets/\"\n    }\n}\ncodemode {\n    timeout-ms 9000\n}\n",
+    )
+    .unwrap();
+
+    // Saving a theme edit leaves the file's permissions and the codemode
+    // budgets it does not own alone.
+    let theme = Some("Kanagawa:wave".to_string());
+    for _ in 0..3 {
+        save_config_layer(&path, ConfigEdit::UiTheme(&theme)).unwrap();
+    }
+    let loaded = Config::load_from(&path).unwrap();
+    let rules: Vec<&str> = loaded
+        .permissions
+        .paths
+        .rules
+        .iter()
+        .map(|rule| rule.path.as_str())
+        .collect();
+    assert_eq!(rules, ["secrets/"], "saved exactly the file's own rule");
+    assert_eq!(
+        loaded.permissions.default, None,
+        "builtin verb not baked in"
+    );
+    assert_eq!(loaded.ui.theme.as_deref(), Some("Kanagawa:wave"));
+    assert_eq!(loaded.codemode.timeout_ms, 9000, "budgets preserved");
+
+    // A codemode edit writes just its three switches, preserving the budgets.
+    save_config_layer(
+        &path,
+        ConfigEdit::Codemode {
+            enabled: shuvarie_config::CodemodeEnabled::Auto,
+            mode: shuvarie_config::CodemodeMode::Only,
+            store: true,
+        },
+    )
+    .unwrap();
+    let loaded = Config::load_from(&path).unwrap();
+    assert_eq!(
+        loaded.codemode.enabled,
+        shuvarie_config::CodemodeEnabled::Auto
+    );
+    assert_eq!(loaded.codemode.mode, shuvarie_config::CodemodeMode::Only);
+    assert!(loaded.codemode.store);
+    assert_eq!(loaded.codemode.timeout_ms, 9000, "budgets preserved");
+    assert_eq!(loaded.ui.theme.as_deref(), Some("Kanagawa:wave"));
+    let rules: Vec<&str> = loaded
+        .permissions
+        .paths
+        .rules
+        .iter()
+        .map(|rule| rule.path.as_str())
+        .collect();
+    assert_eq!(rules, ["secrets/"], "still the file's own rules only");
+}
+
+/// A config file without a `permissions` section gains none on a save: the
+/// built-in baseline stays implicit.
+#[test]
+fn saving_a_config_edit_never_writes_the_builtin_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.kdl");
+    std::fs::write(&path, "").unwrap();
+
+    let theme = Some("Kanagawa".to_string());
+    save_config_layer(&path, ConfigEdit::UiTheme(&theme)).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("theme"), "{text}");
+    assert!(!text.contains("permissions"), "{text}");
+}
