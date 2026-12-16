@@ -16,7 +16,7 @@ frizbee.workspace = true
 futures-util.workspace = true
 unicode-normalization = "0.1"
 globset.workspace = true
-html-to-markdown-rs = { version = "3", default-features = false }
+html-to-markdown-rs = { version = "4", default-features = false }
 ignore.workspace = true
 image.workspace = true
 sha2.workspace = true
@@ -48,7 +48,7 @@ libc = "0.2"
 [dev-dependencies]
 base64.workspace = true
 http.workspace = true
-httpmock = "0.8"
+httpmock = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jiff.workspace = true
 shuvarie-lsp.workspace = true
