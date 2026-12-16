@@ -3414,6 +3414,38 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(dir.join(DATA_DIR_NAME))
 }
 
+/// Relocates [`state_dir`] when set: a harness that spawns cores (and any
+/// deployment that keeps its state somewhere of its own choosing) must not
+/// write into a real user's state directory.
+pub const STATE_HOME_ENV: &str = "SHUVARIE_STATE_HOME";
+
+/// The per-user state directory (`$XDG_STATE_HOME/shuvarie[-dev]`, i.e.
+/// `~/.local/state/shuvarie` on Linux), holding data that outlives a session
+/// without being configuration — the synced registry snapshot lives here
+/// (`providers.json`). Platforms without an XDG state home fall back to their
+/// local data directory: `%LOCALAPPDATA%\shuvarie[-dev]` on Windows and
+/// `~/Library/Application Support/shuvarie[-dev]` on macOS. [`STATE_HOME_ENV`]
+/// replaces the whole path when it is set.
+pub fn state_dir() -> Result<PathBuf> {
+    let dir = state_home().ok_or_else(|| {
+        ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no state directory for this platform",
+        ))
+    })?;
+    Ok(dir.join(DATA_DIR_NAME))
+}
+
+/// The platform's state home: the [`STATE_HOME_ENV`] override, else the XDG
+/// state directory where the platform has one, else the local storage
+/// directory it keeps per-user application data in.
+fn state_home() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(STATE_HOME_ENV).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    dirs::state_dir().or_else(dirs::data_local_dir)
+}
+
 /// The sorted `*.kdl` drop-ins of `dir` (a missing or non-directory `dir`
 /// yields none).
 fn dropin_files(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -4824,6 +4856,34 @@ mod tests {
         assert_eq!(
             candidates[1],
             PathBuf::from(format!("/proj/{WORKSPACE_DIR_NAME}/config.kdl"))
+        );
+    }
+
+    #[test]
+    fn state_dir_honours_the_relocation_override() {
+        let _lock = global_dir_lock();
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: serialized behind `global_dir_lock`.
+        unsafe { std::env::set_var(STATE_HOME_ENV, home.path()) };
+        let dir = state_dir().unwrap();
+        // SAFETY: restoring the test process env.
+        unsafe { std::env::remove_var(STATE_HOME_ENV) };
+
+        assert_eq!(dir, home.path().join(DATA_DIR_NAME));
+    }
+
+    #[test]
+    fn state_dir_names_the_per_user_state_of_this_platform() {
+        // The XDG state home on Linux, the local app-data directory on Windows,
+        // the application-support directory on macOS: whatever the platform
+        // has, the state lives one directory down in Shuvarie's own name.
+        let Ok(dir) = state_dir() else {
+            return; // no state directory for this platform/user
+        };
+        assert!(dir.ends_with(DATA_DIR_NAME), "{}", dir.display());
+        assert!(
+            dir.parent().is_some_and(|parent| parent != dir),
+            "the state lives inside a platform directory"
         );
     }
 

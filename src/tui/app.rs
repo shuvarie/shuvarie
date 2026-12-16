@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ratatui::prelude::*;
+use shuvarie_core::catalog::RegistrySource;
 use shuvarie_core::{
     Connections, DEFAULT_NOTIFY_ERROR_SOUNDS, DEFAULT_NOTIFY_SOUNDS, DetectedProvider,
     Event as CoreEvent, Model, NotifyPrefs, RegistriesConfig, UiPrefs,
@@ -40,6 +41,7 @@ use super::model_picker::{ModelPicker, ModelPickerEffect, ModelPickerMessage};
 use super::notify;
 use super::peak_table::{PeakTableEffect, PeakTableMessage, PeakTablePopup};
 use super::provider_scan::{ProviderScanEffect, ProviderScanMessage, ProviderScanPrompt};
+use super::registry::SyncSource;
 use super::scene;
 use super::screensaver::{Screensaver, ScreensaverEffect, ScreensaverMessage};
 use super::search::SearchMessage;
@@ -51,6 +53,7 @@ use super::session::{
 use super::session_picker::{SessionPicker, SessionPickerEffect, SessionPickerMessage};
 use super::sidebar::SidebarMessage;
 use super::spinner::SpinnerKind;
+use super::sync_from::{SyncFromEffect, SyncFromMessage, SyncFromPicker};
 use super::tabs::{self, Staged, Tab, TabBarEntry, TabId};
 use super::theme;
 use super::theme_picker::{ThemePicker, ThemePickerEffect, ThemePickerMessage};
@@ -86,6 +89,9 @@ pub enum Overlay {
     /// The `/scan-providers` confirmation dialog: the providers whose key
     /// variables the environment holds, offered as one batch to register.
     ProviderScan,
+    /// The "sync from…" picker (Ctrl+O): which copy of a registry to sync,
+    /// opened over the provider or model selector.
+    SyncFrom,
     SessionPicker,
     HistorySearch,
     TitleEdit,
@@ -181,6 +187,8 @@ pub enum AppMessage {
     /// the viewer's display cache share this channel). Mapped from
     /// `CoreEvent::AttachmentMedia`.
     MediaArrived(Vec<(String, Option<MediaBytes>)>),
+    /// The "sync from…" picker: navigation, the pick, and its dismiss.
+    SyncFrom(SyncFromMessage),
     /// The configured scene set (startup), for the switcher; `warnings`
     /// carries one message per same-level scene conflict.
     ScenesLoaded {
@@ -198,12 +206,12 @@ pub enum AppMessage {
     ConfigError {
         error: String,
     },
-    /// A registry's online fetch (from either selector popup) succeeded.
+    /// A registry's sync (from either selector popup) succeeded.
     RegistryLoaded {
         registry: String,
         providers: Vec<selune::Provider>,
     },
-    /// A registry's online fetch failed.
+    /// A registry's sync failed.
     RegistryError {
         registry: String,
         error: String,
@@ -360,6 +368,9 @@ pub struct App {
     pub welcome: Welcome,
     pub confirm_quit: ConfirmQuit,
     pub provider_scan: ProviderScanPrompt,
+    /// The "sync from…" picker and where it goes back to when it closes.
+    pub sync_from: SyncFromPicker,
+    sync_from_return: Overlay,
     pub add_provider_form: Option<AddProviderForm>,
     /// The decision-provider dialog. Its fields are plain strings, so the form
     /// exists only while the overlay is open.
@@ -739,6 +750,8 @@ impl App {
             welcome,
             confirm_quit: ConfirmQuit::new(),
             provider_scan: ProviderScanPrompt::new(),
+            sync_from: SyncFromPicker::new(),
+            sync_from_return: Overlay::None,
             add_provider_form: None,
             add_decision_provider_form: None,
             model_picker: ModelPicker::new(),
@@ -1228,6 +1241,12 @@ impl App {
                         .update(HistorySearchMessage::Resize { viewport_height: h });
                 }
             }
+            Overlay::SyncFrom => {
+                if let Some(h) = sync_from_list_height(area) {
+                    self.sync_from
+                        .update(SyncFromMessage::Resize { viewport_height: h });
+                }
+            }
             // The decision-provider dialog is a fixed-size form with no list,
             // so it needs no viewport recalculation; the rest paint no
             // `scroll_offset_for` list at all.
@@ -1414,6 +1433,9 @@ impl App {
                                 .provider_scan
                                 .map_event(&key)
                                 .map(AppMessage::ProviderScan);
+                        }
+                        Overlay::SyncFrom => {
+                            return self.sync_from.map_event(&key).map(AppMessage::SyncFrom);
                         }
                         Overlay::SessionPicker => {
                             return self
@@ -1981,6 +2003,7 @@ impl App {
             | Overlay::CommandMenu
             | Overlay::ConfirmQuit
             | Overlay::ProviderScan
+            | Overlay::SyncFrom
             | Overlay::SessionPicker
             | Overlay::Tree
             | Overlay::Scene
@@ -2092,6 +2115,40 @@ impl App {
                             self.overlay = Overlay::AddProvider;
                         }
                         ProviderScanEffect::Cancel => self.close_overlay(),
+                    }
+                }
+            }
+            AppMessage::SyncFrom(m) => {
+                if let Some(effect) = self.sync_from.update(m) {
+                    match effect {
+                        SyncFromEffect::Sync { registry, source } => {
+                            // The pick lands back in the selector that opened
+                            // the picker: its registry manager owns the states.
+                            self.leave_sync_from();
+                            match self.overlay {
+                                Overlay::AddProvider => {
+                                    if let Some(form) = &mut self.add_provider_form
+                                        && let AddProviderOutcome::SyncRegistries(syncs) = form
+                                            .update(AddProviderMessage::SyncFrom {
+                                                registry,
+                                                source,
+                                            })
+                                    {
+                                        self.sync_registries(syncs);
+                                    }
+                                }
+                                Overlay::ModelPicker => {
+                                    if let Some(ModelPickerEffect::SyncRegistries(syncs)) = self
+                                        .model_picker
+                                        .update(ModelPickerMessage::SyncFrom { registry, source })
+                                    {
+                                        self.sync_registries(syncs);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        SyncFromEffect::Close => self.leave_sync_from(),
                     }
                 }
             }
@@ -2398,12 +2455,8 @@ impl App {
                         AddProviderOutcome::Cancel => {
                             self.close_overlay();
                         }
-                        AddProviderOutcome::FetchRegistries(ids) => {
-                            for registry in ids {
-                                self.ctx
-                                    .send(shuvarie_core::Command::FetchRegistry { registry });
-                            }
-                        }
+                        AddProviderOutcome::OpenSync(sources) => self.open_sync_from(sources),
+                        AddProviderOutcome::SyncRegistries(syncs) => self.sync_registries(syncs),
                         AddProviderOutcome::ScanEnv => {
                             // The form stays up under the offer, so declining it
                             // lands back on the list the scan was picked from.
@@ -2501,13 +2554,11 @@ impl App {
                             self.send_all(shuvarie_core::Command::SetActiveModel { model });
                             self.leave_model_picker();
                         }
-                        ModelPickerEffect::FetchRegistries(ids) => {
-                            // Going online keeps the picker up: the fetch fills
-                            // the rows it was asked for.
-                            for registry in ids {
-                                self.ctx
-                                    .send(shuvarie_core::Command::FetchRegistry { registry });
-                            }
+                        ModelPickerEffect::OpenSync(sources) => self.open_sync_from(sources),
+                        ModelPickerEffect::SyncRegistries(syncs) => {
+                            // Syncing keeps the picker up: the result fills the
+                            // rows it was asked for.
+                            self.sync_registries(syncs)
                         }
                         ModelPickerEffect::Close => {
                             if self
@@ -2607,7 +2658,7 @@ impl App {
             AppMessage::RegistryLoaded {
                 registry,
                 providers,
-            } => match self.overlay {
+            } => match self.registry_route() {
                 Overlay::AddProvider => {
                     if let Some(form) = &mut self.add_provider_form {
                         form.update(AddProviderMessage::RegistryLoaded {
@@ -2625,7 +2676,7 @@ impl App {
                 }
                 _ => {}
             },
-            AppMessage::RegistryError { registry, error } => match self.overlay {
+            AppMessage::RegistryError { registry, error } => match self.registry_route() {
                 Overlay::AddProvider => {
                     if let Some(form) = &mut self.add_provider_form {
                         form.update(AddProviderMessage::RegistryError {
@@ -2638,7 +2689,14 @@ impl App {
                     self.model_picker
                         .update(ModelPickerMessage::RegistryError { registry, error });
                 }
-                _ => {}
+                // A sync that landed after its selector closed has no popup to
+                // report to: the status row carries it, and the registry keeps
+                // serving the copy its local save holds.
+                _ => {
+                    self.session.update(SessionMessage::ShowStatus {
+                        status: format!("registry `{registry}`: {error}"),
+                    });
+                }
             },
             AppMessage::ModelsLoaded {
                 provider_name,
@@ -3016,10 +3074,7 @@ impl App {
             .filter_map(|p| p.catalog_id().map(str::to_string))
             .collect();
         let form = AddProviderForm::new(&names, &catalog_ids, &self.registries);
-        for registry in form.ids_needing_fetch() {
-            self.ctx
-                .send(shuvarie_core::Command::FetchRegistry { registry });
-        }
+        self.sync_registries(form.pending_syncs());
         self.add_provider_form = Some(form);
         self.overlay = Overlay::AddProvider;
     }
@@ -3061,10 +3116,7 @@ impl App {
     fn open_model_picker(&mut self) {
         self.model_picker
             .open(&self.ctx.connections, &self.models, &self.registries);
-        for registry in self.model_picker.ids_needing_fetch() {
-            self.ctx
-                .send(shuvarie_core::Command::FetchRegistry { registry });
-        }
+        self.sync_registries(self.model_picker.pending_syncs());
         for provider_name in self.model_picker.pending_live_providers() {
             self.ctx
                 .send(shuvarie_core::Command::ListModels { provider_name });
@@ -3692,6 +3744,44 @@ impl App {
         self.overlay = Overlay::ProviderScan;
     }
 
+    /// The overlay registry events belong to. The "sync from…" picker sits
+    /// over a selector, so a sync that lands while it is open still reaches the
+    /// selector's registry manager underneath.
+    fn registry_route(&self) -> Overlay {
+        if self.overlay == Overlay::SyncFrom {
+            self.sync_from_return
+        } else {
+            self.overlay
+        }
+    }
+
+    /// Opens the "sync from…" picker (Ctrl+O) over the selector that asked for
+    /// it: the copies to sync are the ones that selector's registries offer.
+    fn open_sync_from(&mut self, sources: Vec<SyncSource>) {
+        if sources.is_empty() || self.sync_from.open {
+            return;
+        }
+        self.sync_from.open(sources);
+        self.sync_from_return = self.overlay;
+        self.overlay = Overlay::SyncFrom;
+    }
+
+    /// Closes the "sync from…" picker and hands the page back to the selector
+    /// that opened it.
+    fn leave_sync_from(&mut self) {
+        self.sync_from.close();
+        self.overlay = self.sync_from_return;
+        self.sync_from_return = Overlay::None;
+    }
+
+    /// Sends one sync command per registry, on this tab's core.
+    fn sync_registries(&self, syncs: Vec<(String, RegistrySource)>) {
+        for (registry, source) in syncs {
+            self.ctx
+                .send(shuvarie_core::Command::SyncRegistry { registry, source });
+        }
+    }
+
     /// Registers the providers a scan found: one
     /// [`shuvarie_core::Command::AddProvider`] per detection, each of which
     /// persists `connections.kdl`, plus the active-provider hand-off the
@@ -3843,6 +3933,8 @@ impl App {
         self.add_provider_form = None;
         self.add_decision_provider_form = None;
         self.model_picker.close();
+        self.sync_from.close();
+        self.sync_from_return = Overlay::None;
         self.session_picker.close();
         self.tree_popup.close();
         self.history_search.close();
@@ -3952,10 +4044,10 @@ impl App {
     }
 
     pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
-        // `auth` and `warning` are transient popups that paint above every
-        // overlay; the dialogs underneath them take the dim border so the
-        // stack reads top-down.
-        let stacked = self.auth.open || self.warning.open;
+        // `auth`, `warning` and the "sync from…" picker are transient popups
+        // that paint above every overlay; the dialogs underneath them take the
+        // dim border so the stack reads top-down.
+        let stacked = self.auth.open || self.warning.open || self.sync_from.open;
 
         if self.welcome.open {
             // Onboarding owns the whole screen: the session is not painted at
@@ -3973,6 +4065,10 @@ impl App {
                 WelcomeStage::Intro | WelcomeStage::AllSet => {}
             }
             self.provider_scan.view(frame, area, stacked);
+            // The picker is the topmost dialog: only the transient popups above
+            // it dim its border.
+            self.sync_from
+                .view(frame, area, self.auth.open || self.warning.open);
             self.view_popups(frame, area, stacked);
             return;
         }
@@ -4043,6 +4139,10 @@ impl App {
         self.provider_scan.view(frame, area, stacked);
         self.todo_popup.view(frame, area, stacked);
         self.peak_table.view(frame, area, stacked);
+        // The "sync from…" picker sits over the selector that opened it and
+        // under the transient popups.
+        self.sync_from
+            .view(frame, area, self.auth.open || self.warning.open);
         self.view_popups(frame, area, stacked);
 
         // A terminal on the other side of light and dark from the theme would
@@ -4150,6 +4250,12 @@ fn model_picker_list_height(area: Rect, fullscreen: bool) -> Option<u16> {
         return dialog_inner_list_height(fullscreen_rect(area), 2);
     }
     overlay_inner_list_height(area, 60, 60, 2)
+}
+
+/// The "sync from…" picker's list height: its dialog spends one row on the
+/// hint bar.
+fn sync_from_list_height(area: Rect) -> Option<u16> {
+    overlay_inner_list_height(area, 50, 50, 1)
 }
 
 /// The add-provider dialog's list height for its stage: the select stage
@@ -4425,6 +4531,101 @@ mod tests {
         assert!(
             saw_login,
             "OAuth2 device-flow kinds always kick off sign-in"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sync_picker_sends_the_chosen_copy_and_returns_to_the_form() {
+        let (mut app, mut rx) = app_with_rx(Connections::default());
+        app.open_add_provider();
+        assert!(app.overlay == Overlay::AddProvider);
+        let sources = app
+            .add_provider_form
+            .as_ref()
+            .expect("the form is open")
+            .registries
+            .sync_sources();
+        assert_eq!(sources.len(), 2, "the built-in registry offers both copies");
+
+        app.open_sync_from(sources);
+        assert!(app.overlay == Overlay::SyncFrom);
+        take_commands(&mut rx);
+
+        // The built-in copy is the second row.
+        app.update(AppMessage::SyncFrom(SyncFromMessage::Next));
+        app.update(AppMessage::SyncFrom(SyncFromMessage::Select));
+        assert!(
+            app.overlay == Overlay::AddProvider,
+            "the picker hands the page back to the selector that opened it"
+        );
+        let commands = take_commands(&mut rx);
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [shuvarie_core::Command::SyncRegistry { registry, source }]
+                    if registry == shuvarie_core::catalog::SELUNE_REGISTRY
+                        && *source == RegistrySource::Builtin
+            ),
+            "the pick syncs the built-in registry from its bundled catalog: {commands:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dismissing_the_sync_picker_sends_nothing() {
+        let (mut app, mut rx) = app_with_rx(Connections::default());
+        app.open_add_provider();
+        let sources = app
+            .add_provider_form
+            .as_ref()
+            .expect("the form is open")
+            .registries
+            .sync_sources();
+        app.open_sync_from(sources);
+        take_commands(&mut rx);
+
+        app.update(AppMessage::SyncFrom(SyncFromMessage::Close));
+        assert!(app.overlay == Overlay::AddProvider);
+        assert!(take_commands(&mut rx).is_empty(), "nothing was synced");
+    }
+
+    #[tokio::test]
+    async fn the_model_picker_offers_every_configured_registry_to_sync_from() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        app.registries.custom.push(shuvarie_core::CustomRegistry {
+            name: "acme".into(),
+            url: Some("https://acme.test/providers.json".into()),
+            ..shuvarie_core::CustomRegistry::default()
+        });
+        app.open_model_picker();
+        take_commands(&mut rx);
+
+        let sources = app.model_picker.registries.sync_sources();
+        let labels: Vec<&str> = sources.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Selune · online registry",
+                "Selune · builtin registry",
+                "acme"
+            ]
+        );
+
+        app.open_sync_from(sources);
+        assert!(app.overlay == Overlay::SyncFrom);
+        // The custom registry is the last row.
+        app.update(AppMessage::SyncFrom(SyncFromMessage::Next));
+        app.update(AppMessage::SyncFrom(SyncFromMessage::Next));
+        app.update(AppMessage::SyncFrom(SyncFromMessage::Select));
+        assert!(app.overlay == Overlay::ModelPicker);
+        let commands = take_commands(&mut rx);
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [shuvarie_core::Command::SyncRegistry { registry, source }]
+                    if registry == "acme" && *source == RegistrySource::Online
+            ),
+            "the custom registry syncs from its url: {commands:?}"
         );
     }
 

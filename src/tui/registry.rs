@@ -1,7 +1,7 @@
 use ratatui::prelude::*;
 use ratatui::style::Modifier;
 use selune::Provider;
-use shuvarie_core::catalog::{SELUNE_REGISTRY, registry_catalog};
+use shuvarie_core::catalog::{RegistrySnapshot, RegistrySource, SELUNE_REGISTRY, registry_catalog};
 use shuvarie_core::{CustomRegistry, RegistriesConfig, RegistryEntry};
 
 use super::theme;
@@ -9,21 +9,21 @@ use super::theme;
 /// The display name for the built-in registry's group.
 const SELUNE_NAME: &str = "Selune";
 
-/// The state of an on-demand remote registry fetch.
+/// The state of a registry sync.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FetchState {
+pub enum SyncState {
     Idle,
-    Fetching,
+    Syncing,
     Failed(String),
 }
 
-impl FetchState {
+impl SyncState {
     /// The failure message, when failed. (The group headers render the error
     /// inline.)
     #[allow(dead_code)]
     pub fn error(&self) -> Option<&str> {
         match self {
-            FetchState::Failed(error) => Some(error),
+            SyncState::Failed(error) => Some(error),
             _ => None,
         }
     }
@@ -39,11 +39,16 @@ pub struct RegistrySeed {
     /// The display name for group headers.
     pub name: String,
 
-    /// The registry starts online, fetching its remote source.
+    /// The registry starts online, syncing its remote source.
     pub remote_first: bool,
 
     /// Whether the registry has an online source at all.
     pub remote_configured: bool,
+
+    /// The configured `url` of a custom registry, named by the "sync from…"
+    /// picker. `None` for the built-in registry (its hosted source is fixed)
+    /// and for a registry with no online source.
+    pub url: Option<String>,
 }
 
 impl RegistrySeed {
@@ -54,6 +59,7 @@ impl RegistrySeed {
             name: SELUNE_NAME.to_string(),
             remote_first: entry.remote_first,
             remote_configured: true,
+            url: None,
         }
     }
 
@@ -64,14 +70,36 @@ impl RegistrySeed {
             name: registry.name.clone(),
             remote_first: registry.remote_first,
             remote_configured: registry.url.is_some(),
+            url: registry.url.clone(),
         }
+    }
+
+    /// The built-in Selune registry, which has a bundled catalog of its own.
+    pub fn is_builtin(&self) -> bool {
+        self.id == SELUNE_REGISTRY
     }
 }
 
-/// One registry's popup state: which source it shows, its fetch progress, and
+/// One row of the "sync from…" picker: a registry and the copy to read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncSource {
+    /// The registry to sync.
+    pub registry: String,
+
+    /// Which copy of it to sync from.
+    pub source: RegistrySource,
+
+    /// The row's label, e.g. `Selune · online registry`.
+    pub label: String,
+
+    /// A dimmed note after the label: where that copy comes from.
+    pub detail: String,
+}
+
+/// One registry's popup state: which source it shows, its sync progress, and
 /// the providers for the active source. Seeded from the core catalog when the
-/// popup opens, then kept current by registry events — the popup never
-/// re-reads the catalog mid-session.
+/// popup opens, then kept current by registry events — the only thing a sync
+/// re-reads is the deploy tag, which the event does not carry.
 #[derive(Clone, Debug)]
 pub struct RegistryState {
     pub seed: RegistrySeed,
@@ -80,40 +108,72 @@ pub struct RegistryState {
     /// offline one.
     pub online: bool,
 
-    pub state: FetchState,
+    pub state: SyncState,
 
     /// The providers for the active source: the online snapshot once loaded
-    /// (empty until a fetch succeeds), else the offline one.
+    /// (empty until a sync succeeds), else the offline one.
     providers: Vec<Provider>,
+
+    /// The online snapshot the catalog held when this state was seeded, and
+    /// whether it held one. Switching sources mid-session shows it without
+    /// re-reading the catalog.
+    remote_snapshot: Vec<Provider>,
+    has_remote: bool,
 
     /// The offline snapshot failed to load (a broken or missing `path`
     /// file); the group header reports it while offline.
     local_error: Option<String>,
+
+    /// A sync the catalog already failed (the startup seed, or a popup that has
+    /// since closed) — reported beside the data the save still holds.
+    sync_error: Option<String>,
+
+    /// The deploy tag of the snapshot on show (the built-in registry's save
+    /// carries one, Selune's bundled catalog does not).
+    deploy_tag: Option<String>,
+
+    /// Whether this state mirrors the process catalog. The test fixtures do
+    /// not: they reuse the built-in registry's id without inheriting whatever
+    /// the process synced for it.
+    from_catalog: bool,
 }
 
 impl RegistryState {
     /// Seeds from a `[registries]` entry; the registry starts online when
-    /// `remote-first` is set, marking a pending fetch when no snapshot is
+    /// `remote-first` is set, marking a pending sync when no snapshot is
     /// loaded yet.
     fn new(seed: RegistrySeed) -> Self {
         let catalog = registry_catalog(&seed.id);
+        Self::with_snapshot(seed, catalog, true)
+    }
+
+    /// Seeds from a catalog snapshot: the process catalog's for a real
+    /// registry, an empty one for the test fixtures.
+    fn with_snapshot(seed: RegistrySeed, catalog: RegistrySnapshot, from_catalog: bool) -> Self {
         let online = seed.remote_first && seed.remote_configured;
+        let has_remote = catalog.remote.is_some();
+        let remote_snapshot = catalog.remote.unwrap_or_default();
         let providers = if online {
-            catalog.remote.unwrap_or_default()
+            remote_snapshot.clone()
         } else {
             catalog.local
         };
         let state = if online && providers.is_empty() {
-            FetchState::Fetching
+            SyncState::Syncing
         } else {
-            FetchState::Idle
+            SyncState::Idle
         };
         Self {
             seed,
             online,
             state,
             providers,
+            remote_snapshot,
+            has_remote,
             local_error: catalog.local_error,
+            sync_error: catalog.sync_error,
+            deploy_tag: catalog.deploy_tag,
+            from_catalog,
         }
     }
 
@@ -127,10 +187,15 @@ impl RegistryState {
         &self.seed.name
     }
 
+    /// The deploy tag of the snapshot on show, when it carries one.
+    pub fn deploy_tag(&self) -> Option<&str> {
+        self.deploy_tag.as_deref()
+    }
+
     /// The group header row for the selectable lists: the registry name plus
-    /// a source badge — offline/online, fetch progress/failure while
-    /// matching, or a load failure reported whenever the offline snapshot is
-    /// the active source.
+    /// a source badge — offline/online and the deploy tag, sync progress or
+    /// failure while matching, or a load failure reported whenever the offline
+    /// snapshot is the active source.
     pub fn header_line(&self) -> Line<'static> {
         let mut spans = vec![
             Span::raw("  "),
@@ -138,28 +203,35 @@ impl RegistryState {
                 .fg(theme::text_dim())
                 .add_modifier(Modifier::BOLD),
         ];
-        if !self.online
-            && let Some(error) = &self.local_error
-        {
+        // A load failure is reported while the offline snapshot is the active
+        // source; a sync failure always, though a fresh attempt supersedes a
+        // recorded one.
+        let load_error = self.local_error.as_ref().filter(|_| !self.online);
+        let sync_error = match &self.state {
+            SyncState::Failed(error) => Some(error),
+            SyncState::Syncing => None,
+            SyncState::Idle => self.sync_error.as_ref(),
+        };
+        if let Some(error) = load_error {
             spans.push(Span::raw("  · failed to load — ".to_string()).fg(theme::text_muted()));
             spans.push(Span::raw(error.clone()).fg(theme::error()));
             return Line::from(spans);
         }
-        spans.push(match &self.state {
-            FetchState::Fetching => Span::raw("  · fetching…".to_string()).fg(theme::text_muted()),
-            FetchState::Failed(error) => {
-                spans.push(Span::raw("  · fetch failed — ".to_string()).fg(theme::text_muted()));
-                spans.push(Span::raw(error.clone()).fg(theme::error()));
-                return Line::from(spans);
-            }
-            FetchState::Idle => {
-                if self.online {
-                    Span::raw("  · online".to_string()).fg(theme::accent())
-                } else {
-                    Span::raw("  · offline".to_string()).fg(theme::text_muted())
-                }
-            }
+        if let Some(error) = sync_error {
+            spans.push(Span::raw("  · sync failed — ".to_string()).fg(theme::text_muted()));
+            spans.push(Span::raw(error.clone()).fg(theme::error()));
+            return Line::from(spans);
+        }
+        spans.push(if self.state == SyncState::Syncing {
+            Span::raw("  · syncing…".to_string()).fg(theme::text_muted())
+        } else if self.online {
+            Span::raw("  · online".to_string()).fg(theme::accent())
+        } else {
+            Span::raw("  · offline".to_string()).fg(theme::text_muted())
         });
+        if let Some(tag) = self.deploy_tag() {
+            spans.push(Span::raw(format!("  · {tag}")).fg(theme::text_muted()));
+        }
         Line::from(spans)
     }
 
@@ -168,46 +240,54 @@ impl RegistryState {
         &self.providers
     }
 
-    /// Whether this registry may go online at all.
+    /// Whether this registry may sync at all.
     fn can_go_online(&self) -> bool {
         self.seed.remote_configured
     }
 
     /// Switches to the online source: the loaded remote snapshot when the
-    /// catalog has one, otherwise an empty list until a fetch succeeds.
+    /// catalog had one at seeding, otherwise an empty list until a sync
+    /// succeeds.
     fn go_online(&mut self) {
         self.online = true;
-        let remote = registry_catalog(&self.seed.id).remote;
-        self.providers = remote.clone().unwrap_or_default();
-        self.state = if remote.is_some() {
-            FetchState::Idle
+        self.providers = self.remote_snapshot.clone();
+        self.state = if self.has_remote {
+            SyncState::Idle
         } else {
-            FetchState::Fetching
+            SyncState::Syncing
         };
     }
 
-    /// A fetch succeeded: the online snapshot replaces the list. Ignored for
-    /// an offline registry (it never fetches).
+    /// A sync succeeded: the online snapshot replaces the list. Ignored for
+    /// an offline registry (it never syncs).
     fn on_loaded(&mut self, providers: Vec<Provider>) -> bool {
         if !self.online {
             return false;
         }
-        self.state = FetchState::Idle;
-        self.providers = providers;
+        self.state = SyncState::Idle;
+        self.sync_error = None;
+        self.providers = providers.clone();
+        self.remote_snapshot = providers;
+        self.has_remote = true;
+        // A sync may have written a newer save: the deploy tag is metadata the
+        // catalog holds, so it is re-read rather than carried in the event.
+        if self.from_catalog {
+            self.deploy_tag = registry_catalog(&self.seed.id).deploy_tag;
+        }
         true
     }
 
-    /// A fetch failed; the list keeps whatever it showed.
+    /// A sync failed; the list keeps whatever it showed.
     fn on_error(&mut self, error: String) {
-        self.state = FetchState::Failed(error);
+        self.state = SyncState::Failed(error);
     }
 }
 
 /// The registries a popup reads from: one state per configured registry,
 /// selune first, in config order. Replaces the single-source view — every
 /// registry has the same offline/online duality (a custom registry's `path`
-/// file plays the embedded catalog's role), and Ctrl+O initiates the online
-/// registries instead of toggling one source.
+/// file plays the synced save's role), and Ctrl+O picks what to sync from
+/// instead of toggling one source.
 pub struct RegistryManager {
     registries: Vec<RegistryState>,
 }
@@ -263,42 +343,84 @@ impl RegistryManager {
             .position(|registry| registry.providers.iter().any(|p| p.id.0 == provider_id))
     }
 
-    /// The ids currently fetching — one `Command::FetchRegistry` per id is due.
-    pub fn ids_needing_fetch(&self) -> Vec<String> {
+    /// The syncs a popup owes its registries: the ones `remote-first` started
+    /// and no event has resolved yet.
+    pub fn pending_syncs(&self) -> Vec<(String, RegistrySource)> {
         self.registries
             .iter()
-            .filter(|registry| registry.state == FetchState::Fetching)
-            .map(|registry| registry.seed.id.clone())
+            .filter(|registry| registry.state == SyncState::Syncing)
+            .map(|registry| (registry.seed.id.clone(), RegistrySource::Online))
             .collect()
     }
 
-    /// Whether Ctrl+O has any effect: some registry can go online.
-    pub fn can_toggle(&self) -> bool {
+    /// Whether Ctrl+O has any effect: some registry has a copy to sync from.
+    pub fn can_sync(&self) -> bool {
         self.registries.iter().any(RegistryState::can_go_online)
     }
 
-    /// Whether any tracked registry is fetching.
-    pub fn any_fetching(&self) -> bool {
+    /// Whether any tracked registry is syncing.
+    pub fn any_syncing(&self) -> bool {
         self.registries
             .iter()
-            .any(|registry| registry.state == FetchState::Fetching)
+            .any(|registry| registry.state == SyncState::Syncing)
     }
 
-    /// Brings every remote-capable registry online and retries failed
-    /// fetches; already-loaded snapshots stay put. Returns the ids that need
-    /// a fetch.
-    pub fn initiate_online(&mut self) -> Vec<String> {
-        for registry in &mut self.registries {
-            if registry.can_go_online() {
-                registry.go_online();
+    /// The copies the "sync from…" picker offers, in list order: the built-in
+    /// registry's hosted and bundled catalogs, then every custom registry with
+    /// a `url`. A registry with no online source cannot be synced at all, so it
+    /// is not offered.
+    pub fn sync_sources(&self) -> Vec<SyncSource> {
+        let mut sources = Vec::new();
+        for registry in &self.registries {
+            if !registry.can_go_online() {
+                continue;
             }
+            if registry.seed.is_builtin() {
+                sources.push(SyncSource {
+                    registry: registry.seed.id.clone(),
+                    source: RegistrySource::Online,
+                    label: format!("{} · online registry", registry.name()),
+                    detail: "the hosted catalog".to_string(),
+                });
+                sources.push(SyncSource {
+                    registry: registry.seed.id.clone(),
+                    source: RegistrySource::Builtin,
+                    label: format!("{} · builtin registry", registry.name()),
+                    detail: "bundled with Shuvarie".to_string(),
+                });
+                continue;
+            }
+            sources.push(SyncSource {
+                registry: registry.seed.id.clone(),
+                source: RegistrySource::Online,
+                label: registry.name().to_string(),
+                detail: registry.seed.url.clone().unwrap_or_default(),
+            });
         }
-        self.ids_needing_fetch()
+        sources
     }
 
-    /// A fetch succeeded for the registry with the given id; `true` when a
+    /// Switches the chosen registry to its online source and reports the sync
+    /// that is due. `None` when the registry is untracked or cannot sync.
+    pub fn begin_sync(
+        &mut self,
+        id: &str,
+        source: RegistrySource,
+    ) -> Option<(String, RegistrySource)> {
+        let registry = self
+            .registries
+            .iter_mut()
+            .find(|registry| registry.seed.id == id)?;
+        if !registry.can_go_online() {
+            return None;
+        }
+        registry.go_online();
+        Some((id.to_string(), source))
+    }
+
+    /// A sync succeeded for the registry with the given id; `true` when a
     /// tracked online registry resolved and the popup should re-read the
-    /// union snapshot. Untracked ids (other registries' fetches) are ignored.
+    /// union snapshot. Untracked ids (other registries' syncs) are ignored.
     pub fn on_loaded(&mut self, id: &str, providers: Vec<Provider>) -> bool {
         match self.registries.iter_mut().find(|r| r.seed.id == id) {
             Some(registry) => registry.on_loaded(providers),
@@ -306,7 +428,7 @@ impl RegistryManager {
         }
     }
 
-    /// A fetch failed for the registry with the given id; untracked ids are
+    /// A sync failed for the registry with the given id; untracked ids are
     /// ignored.
     pub fn on_error(&mut self, id: &str, error: String) {
         if let Some(registry) = self.registries.iter_mut().find(|r| r.seed.id == id) {
@@ -324,11 +446,31 @@ impl RegistryManager {
         }
         self
     }
+
+    /// Test-only seeding: descriptors read from no process catalog. The
+    /// fixtures reuse the built-in registry's id, so a process that already
+    /// synced it would otherwise leak its snapshot — and its errors — into
+    /// them.
+    #[cfg(test)]
+    pub(crate) fn fixtures(seeds: impl IntoIterator<Item = RegistrySeed>) -> Self {
+        Self {
+            registries: seeds
+                .into_iter()
+                .map(|seed| RegistryState::with_snapshot(seed, RegistrySnapshot::default(), false))
+                .collect(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fixture managers read no process catalog: the fixtures reuse the
+    /// built-in registry's id.
+    fn manager(seeds: impl IntoIterator<Item = RegistrySeed>) -> RegistryManager {
+        RegistryManager::fixtures(seeds)
+    }
 
     fn seed(id: &str, remote_first: bool) -> RegistrySeed {
         RegistrySeed {
@@ -336,6 +478,14 @@ mod tests {
             name: id.to_string(),
             remote_first,
             remote_configured: true,
+            url: None,
+        }
+    }
+
+    fn url_seed(id: &str) -> RegistrySeed {
+        RegistrySeed {
+            url: Some(format!("https://example.test/{id}.json")),
+            ..seed(id, false)
         }
     }
 
@@ -348,20 +498,23 @@ mod tests {
 
     #[test]
     fn offline_by_default() {
-        let manager = RegistryManager::new([seed("selune", false)]);
+        let manager = manager([seed("selune", false)]);
         let registry = manager.state("selune").unwrap();
         assert!(!registry.online);
-        assert_eq!(registry.state, FetchState::Idle);
-        assert!(manager.ids_needing_fetch().is_empty());
+        assert_eq!(registry.state, SyncState::Idle);
+        assert!(manager.pending_syncs().is_empty());
     }
 
     #[test]
-    fn remote_first_starts_online_and_needs_fetch() {
-        let manager = RegistryManager::new([seed("selune", true)]);
+    fn remote_first_starts_online_and_needs_a_sync() {
+        let manager = manager([seed("selune", true)]);
         let registry = manager.state("selune").unwrap();
         assert!(registry.online);
-        assert_eq!(registry.state, FetchState::Fetching);
-        assert_eq!(manager.ids_needing_fetch(), vec!["selune".to_string()]);
+        assert_eq!(registry.state, SyncState::Syncing);
+        assert_eq!(
+            manager.pending_syncs(),
+            vec![("selune".to_string(), RegistrySource::Online)]
+        );
     }
 
     #[test]
@@ -402,50 +555,99 @@ mod tests {
             0,
             "disabled registries seed no popup group at all"
         );
-        assert!(!manager.can_toggle());
-        assert!(manager.ids_needing_fetch().is_empty());
+        assert!(!manager.can_sync());
+        assert!(manager.pending_syncs().is_empty());
+        assert!(manager.sync_sources().is_empty());
     }
 
     #[test]
-    fn initiate_online_bring_every_capable_registry_online() {
-        let mut manager = RegistryManager::new([
-            seed("selune", false),
-            seed("acme", false),
+    fn sync_sources_offer_the_builtin_copies_then_custom_urls() {
+        let manager = manager([
+            RegistrySeed::selune(RegistryEntry::default()),
+            url_seed("acme"),
             path_only_seed("local-only"),
         ]);
+        let sources = manager.sync_sources();
+        let rows: Vec<(&str, RegistrySource, &str)> = sources
+            .iter()
+            .map(|source| {
+                (
+                    source.registry.as_str(),
+                    source.source,
+                    source.label.as_str(),
+                )
+            })
+            .collect();
         assert_eq!(
-            manager.initiate_online(),
-            vec!["selune".to_string(), "acme".to_string()],
-            "path-only registries never fetch"
+            rows,
+            vec![
+                ("selune", RegistrySource::Online, "Selune · online registry"),
+                (
+                    "selune",
+                    RegistrySource::Builtin,
+                    "Selune · builtin registry"
+                ),
+                ("acme", RegistrySource::Online, "acme"),
+            ],
+            "the bundled copies lead, path-only registries are never offered"
         );
-        assert!(manager.state("selune").unwrap().online);
-        assert!(manager.state("acme").unwrap().online);
-        assert!(!manager.state("local-only").unwrap().online);
+        assert_eq!(
+            sources[2].detail, "https://example.test/acme.json",
+            "a custom row names the url it syncs from"
+        );
     }
 
     #[test]
-    fn initiate_online_is_idempotent_when_loaded() {
-        let mut manager = RegistryManager::new([seed("selune", true)]);
-        assert_eq!(manager.initiate_online(), vec!["selune".to_string()]);
-        // The loaded event resolves the fetch…
+    fn begin_sync_switches_the_registry_online_and_reports_the_sync() {
+        let mut manager = manager([seed("selune", false), path_only_seed("local-only")]);
+        assert_eq!(
+            manager.begin_sync("selune", RegistrySource::Builtin),
+            Some(("selune".to_string(), RegistrySource::Builtin))
+        );
+        assert!(manager.state("selune").unwrap().online);
+        assert_eq!(manager.state("selune").unwrap().state, SyncState::Syncing);
+        assert_eq!(
+            manager.begin_sync("local-only", RegistrySource::Online),
+            None,
+            "a registry with no online source cannot be synced"
+        );
+        assert_eq!(manager.begin_sync("nowhere", RegistrySource::Online), None);
+    }
+
+    #[test]
+    fn begin_sync_is_idempotent_when_loaded() {
+        let mut manager = manager([seed("selune", true)]);
+        assert_eq!(
+            manager.begin_sync("selune", RegistrySource::Online),
+            Some(("selune".to_string(), RegistrySource::Online))
+        );
+        // The loaded event resolves the sync…
         assert!(manager.on_loaded("selune", vec![]));
-        assert_eq!(manager.state("selune").unwrap().state, FetchState::Idle);
-        // …but without a catalog snapshot the next initiation retries.
-        assert_eq!(manager.initiate_online(), vec!["selune".to_string()]);
+        assert_eq!(manager.state("selune").unwrap().state, SyncState::Idle);
+        // …and syncing again asks for another round: a sync is never skipped.
+        assert_eq!(
+            manager.begin_sync("selune", RegistrySource::Online),
+            Some(("selune".to_string(), RegistrySource::Online))
+        );
     }
 
     #[test]
     fn path_only_registry_has_no_online_source() {
-        let mut manager = RegistryManager::new([path_only_seed("local-only")]);
-        assert!(!manager.can_toggle());
-        assert!(manager.initiate_online().is_empty());
+        let mut manager = manager([path_only_seed("local-only")]);
+        assert!(!manager.can_sync());
+        assert!(
+            manager
+                .begin_sync("local-only", RegistrySource::Online)
+                .is_none()
+        );
         assert!(manager.state("local-only").unwrap().providers().is_empty());
     }
 
     #[test]
     fn loaded_and_error_events_route_by_id() {
-        let mut manager = RegistryManager::new([seed("selune", false), seed("acme", false)]);
-        manager.initiate_online();
+        let mut manager = manager([seed("selune", false), seed("acme", false)]);
+        manager.begin_sync("selune", RegistrySource::Online);
+        manager.begin_sync("acme", RegistrySource::Online);
 
         assert!(
             !manager.on_loaded("local-only", vec![]),
@@ -456,23 +658,23 @@ mod tests {
         manager.on_error("acme", "boom".to_string());
         assert_eq!(
             manager.state("acme").unwrap().state,
-            FetchState::Failed("boom".to_string())
+            SyncState::Failed("boom".to_string())
         );
         assert_eq!(
             manager.state("selune").unwrap().state,
-            FetchState::Fetching,
+            SyncState::Syncing,
             "another registry's failure does not mark this one"
         );
 
         assert!(manager.on_loaded("acme", vec![]));
-        assert_eq!(manager.state("acme").unwrap().state, FetchState::Idle);
+        assert_eq!(manager.state("acme").unwrap().state, SyncState::Idle);
     }
 
     #[test]
     fn loaded_event_is_ignored_while_offline() {
-        let mut manager = RegistryManager::new([seed("selune", false)]);
+        let mut manager = manager([seed("selune", false)]);
         assert!(!manager.on_loaded("selune", vec![]));
-        assert_eq!(manager.state("selune").unwrap().state, FetchState::Idle);
+        assert_eq!(manager.state("selune").unwrap().state, SyncState::Idle);
     }
 
     /// A provider stub — the resolution check only reads its id.
@@ -498,7 +700,7 @@ mod tests {
     fn resolving_registry_prefers_the_first_registry_that_knows_an_id() {
         // Resolution follows registry order: the first registry whose active
         // snapshot knows the id wins, even when a later one knows it too.
-        let manager = RegistryManager::new([seed("selune", false), seed("acme", false)])
+        let manager = manager([seed("selune", false), seed("acme", false)])
             .with_state_providers("selune", vec![provider_stub("shared")])
             .with_state_providers(
                 "acme",
@@ -524,36 +726,47 @@ mod tests {
 
     #[test]
     fn header_name_and_badges_reflect_the_source_state() {
-        let manager = RegistryManager::new([seed("selune", false)]);
+        let manager = manager([seed("selune", false)]);
 
         let header = manager.state("selune").unwrap().header_line();
         assert!(header_text(&header).starts_with("  selune"), "{header:?}");
         assert!(header_text(&header).contains("· offline"));
 
         let mut manager = manager;
-        manager.registries[0].state = FetchState::Failed("boom".to_string());
+        manager.registries[0].state = SyncState::Failed("boom".to_string());
         let header = manager.state("selune").unwrap().header_line();
         assert!(
-            header_text(&header).contains("· fetch failed — boom"),
+            header_text(&header).contains("· sync failed — boom"),
             "{header:?}"
         );
 
         manager.registries[0].online = true;
-        manager.registries[0].state = FetchState::Idle;
+        manager.registries[0].state = SyncState::Idle;
         let header = manager.state("selune").unwrap().header_line();
         assert!(header_text(&header).contains("· online"), "{header:?}");
     }
 
     #[test]
+    fn header_carries_the_deploy_tag_of_the_snapshot() {
+        let mut manager = manager([seed("selune", false)]);
+        manager.registries[0].deploy_tag = Some("deploy-2026121501".to_string());
+        let header = manager.state("selune").unwrap().header_line();
+        assert!(
+            header_text(&header).contains("· deploy-2026121501"),
+            "{header:?}"
+        );
+    }
+
+    #[test]
     fn header_name_shows_the_display_name() {
-        let manager = RegistryManager::new([RegistrySeed::selune(RegistryEntry::default())]);
+        let manager = manager([RegistrySeed::selune(RegistryEntry::default())]);
         let header = manager.state("selune").unwrap().header_line();
         assert!(header_text(&header).starts_with("  Selune"), "{header:?}");
     }
 
     #[test]
     fn header_reports_a_local_load_failure_while_offline() {
-        let mut manager = RegistryManager::new([path_only_seed("local-only")]);
+        let mut manager = manager([path_only_seed("local-only")]);
         manager.registries[0].local_error = Some("read failed: boom".to_string());
         manager.registries[0].providers.clear();
         let header = manager.state("local-only").unwrap().header_line();
@@ -565,13 +778,35 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_in_flight_beats_a_stale_local_load_failure() {
-        let mut manager = RegistryManager::new([seed("selune", false)]);
+    fn a_sync_in_flight_beats_a_stale_local_load_failure() {
+        let mut manager = manager([seed("selune", false)]);
         manager.registries[0].local_error = Some("read failed: boom".to_string());
-        manager.initiate_online();
+        manager.begin_sync("selune", RegistrySource::Online);
         let header = manager.state("selune").unwrap().header_line();
         let text = header_text(&header);
-        assert!(text.contains("· fetching…"), "{header:?}",);
+        assert!(text.contains("· syncing…"), "{header:?}",);
         assert!(!text.contains("failed to load"));
+    }
+
+    #[test]
+    fn header_reports_a_recorded_sync_failure_beside_the_saved_data() {
+        let mut manager = manager([seed("selune", false)]);
+        manager.registries[0].sync_error = Some("unexpected status code: 503".to_string());
+        let header = manager.state("selune").unwrap().header_line();
+        assert!(
+            header_text(&header).contains("· sync failed — unexpected status code: 503"),
+            "{header:?}"
+        );
+
+        // A sync in flight supersedes the stale failure…
+        manager.begin_sync("selune", RegistrySource::Online);
+        let header = manager.state("selune").unwrap().header_line();
+        assert!(header_text(&header).contains("· syncing…"), "{header:?}");
+
+        // …and a successful one clears it.
+        assert!(manager.on_loaded("selune", vec![]));
+        assert_eq!(manager.state("selune").unwrap().sync_error, None);
+        let header = manager.state("selune").unwrap().header_line();
+        assert!(header_text(&header).contains("· online"), "{header:?}");
     }
 }

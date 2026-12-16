@@ -159,7 +159,7 @@ rhai = { version = "1.27", features = ["serde"] }
 # `rustls` is its TLS.
 riglite = { path = "vendor/riglite", features = ["typesafeai"] }
 rmcp = { version = "3.4", default-features = false }
-selune = "0.5"
+selune = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11"

@@ -284,13 +284,17 @@ pub enum Command {
     McpReconnect {
         name: String,
     },
-    /// Fetch one registry's online source on demand: the built-in hosted
-    /// (Selune) registry or a custom `[registries]` one. A disabled registry
-    /// or one without an online source is reported as an error. Reports
-    /// [`Event::RegistryLoaded`] or [`Event::RegistryError`], tagged with the
-    /// registry id.
-    FetchRegistry {
+    /// Sync one registry on demand from the chosen source: the built-in
+    /// (Selune) registry — from its hosted source or from Selune's bundled
+    /// catalog, which also refreshes the local save file — or a custom
+    /// `[registries]` one from its `url`. A disabled registry, one without the
+    /// requested source, or a built-in sync for a custom registry is reported
+    /// as an error. Reports [`Event::RegistryLoaded`] or
+    /// [`Event::RegistryError`], tagged with the registry id.
+    SyncRegistry {
         /// The registry id (`selune` for the built-in one).
         registry: String,
+        /// Which copy to sync from.
+        source: crate::catalog::RegistrySource,
     },
 }

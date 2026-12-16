@@ -3,13 +3,14 @@ use ratatui::prelude::*;
 use ratatui::style::Modifier;
 use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use selune::Provider;
+use shuvarie_core::catalog::RegistrySource;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::{alt, ctrl};
 
 use super::components::InputBuffer;
 use super::list::{render_list_item, render_list_item_line, scroll_offset_for};
-use super::registry::RegistryManager;
+use super::registry::{RegistryManager, SyncSource};
 use super::search::{Search, SearchMessage, filter_indices};
 use super::{popup, theme};
 
@@ -110,7 +111,13 @@ pub enum AddProviderMessage {
     Next,
     Prev,
     Select,
-    ToggleSource,
+    /// Open the "sync from…" picker over the list (Ctrl+O).
+    OpenSync,
+    /// Sync one registry from the chosen copy, as picked there.
+    SyncFrom {
+        registry: String,
+        source: RegistrySource,
+    },
     OpenCustom,
     RegistryLoaded {
         registry: String,
@@ -146,7 +153,10 @@ pub enum AddProviderMessage {
 pub enum AddProviderOutcome {
     None,
     Cancel,
-    FetchRegistries(Vec<String>),
+    /// The "sync from…" picker should open with these copies to choose from.
+    OpenSync(Vec<SyncSource>),
+    /// One sync command per registry the user picked a copy for.
+    SyncRegistries(Vec<(String, RegistrySource)>),
     /// The select stage's scan row: the app reads the environment for the
     /// providers whose key variable is set and offers them as one batch. The
     /// form stays up, so the offer can be declined back onto it.
@@ -325,9 +335,10 @@ impl AddProviderForm {
         form
     }
 
-    /// The registry ids to fetch when the form opens.
-    pub fn ids_needing_fetch(&self) -> Vec<String> {
-        self.registries.ids_needing_fetch()
+    /// The registry syncs owed when the form opens (`remote-first` registries
+    /// nobody has resolved yet).
+    pub fn pending_syncs(&self) -> Vec<(String, RegistrySource)> {
+        self.registries.pending_syncs()
     }
 
     /// The selected select-stage row's provider, `None` for the pinned custom
@@ -537,8 +548,8 @@ impl AddProviderForm {
                     return match key.code {
                         KeyCode::Char('n') => Some(AddProviderMessage::Next),
                         KeyCode::Char('p') => Some(AddProviderMessage::Prev),
-                        KeyCode::Char('o') if self.registries.can_toggle() => {
-                            Some(AddProviderMessage::ToggleSource)
+                        KeyCode::Char('o') if self.registries.can_sync() => {
+                            Some(AddProviderMessage::OpenSync)
                         }
                         KeyCode::Char('i') => Some(AddProviderMessage::OpenCustom),
                         _ => None,
@@ -626,17 +637,18 @@ impl AddProviderForm {
                 }
                 AddProviderStage::Select => AddProviderOutcome::Cancel,
             },
-            AddProviderMessage::ToggleSource => {
-                let ids = self.registries.initiate_online();
-                // Going online may have switched sources (an already-loaded
-                // snapshot appears, a pending fetch empties one); the rows
-                // re-balance either way.
+            AddProviderMessage::OpenSync => {
+                AddProviderOutcome::OpenSync(self.registries.sync_sources())
+            }
+            AddProviderMessage::SyncFrom { registry, source } => {
+                // Syncing switches the registry to its online copy (an
+                // already-loaded snapshot appears, a pending sync empties one),
+                // so the rows re-balance either way.
+                let Some(sync) = self.registries.begin_sync(&registry, source) else {
+                    return AddProviderOutcome::None;
+                };
                 self.rebuild_rows();
-                if ids.is_empty() {
-                    AddProviderOutcome::None
-                } else {
-                    AddProviderOutcome::FetchRegistries(ids)
-                }
+                AddProviderOutcome::SyncRegistries(vec![sync])
             }
             AddProviderMessage::RegistryLoaded {
                 registry,
@@ -1131,8 +1143,8 @@ impl AddProviderForm {
                 ("↑↓", "navigate"),
                 ("Enter", "continue"),
             ];
-            if self.registries.can_toggle() {
-                hints.push(("Ctrl+O", "online registry"));
+            if self.registries.can_sync() {
+                hints.push(("Ctrl+O", "sync from…"));
             }
             hints.push(("Ctrl+I", "custom"));
             hints.push(("Esc", "cancel"));
@@ -1299,7 +1311,7 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::registry::FetchState;
+    use crate::tui::registry::SyncState;
     use selune::{InferenceProvider, Model as SeluneModel, ModelLimit};
     use termina::event::Modifiers;
 
@@ -1718,14 +1730,28 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_o_is_hidden_when_nothing_can_go_online() {
+    fn ctrl_o_is_hidden_when_nothing_can_be_synced() {
         let form = AddProviderForm::with_registries(RegistryManager::new(Vec::new()), &[], &[]);
         assert_eq!(form.rows.len(), 2, "just the two action rows");
-        assert!(!form.registries.can_toggle());
+        assert!(!form.registries.can_sync());
         assert_eq!(
             form.map_event(&key(KeyCode::Char('o'), Modifiers::CONTROL)),
             None,
-            "no toggle mapping when nothing can go online"
+            "no sync mapping when nothing can be synced"
+        );
+    }
+
+    #[test]
+    fn ctrl_o_offers_the_copies_to_sync_from() {
+        let mut form = form();
+        assert_eq!(
+            form.map_event(&key(KeyCode::Char('o'), Modifiers::CONTROL)),
+            Some(AddProviderMessage::OpenSync)
+        );
+        assert_eq!(
+            form.update(AddProviderMessage::OpenSync),
+            AddProviderOutcome::OpenSync(form.registries.sync_sources()),
+            "the picker lists the built-in registry's two copies"
         );
     }
 
@@ -2155,10 +2181,14 @@ mod tests {
     fn registry_loaded_refreshes_remote_snapshot() {
         let mut form = form();
         assert_eq!(
-            form.update(AddProviderMessage::ToggleSource),
-            AddProviderOutcome::FetchRegistries(vec![
-                shuvarie_core::catalog::SELUNE_REGISTRY.to_string()
-            ])
+            form.update(AddProviderMessage::SyncFrom {
+                registry: shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+                source: RegistrySource::Online,
+            }),
+            AddProviderOutcome::SyncRegistries(vec![(
+                shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+                RegistrySource::Online,
+            )])
         );
         form.update(AddProviderMessage::RegistryLoaded {
             registry: shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
@@ -2173,7 +2203,7 @@ mod tests {
                 .state(shuvarie_core::catalog::SELUNE_REGISTRY)
                 .unwrap()
                 .state,
-            FetchState::Idle
+            SyncState::Idle
         );
         assert_eq!(
             list_strings(&form),
@@ -2194,7 +2224,7 @@ mod tests {
                 .state(shuvarie_core::catalog::SELUNE_REGISTRY)
                 .unwrap()
                 .state,
-            FetchState::Idle
+            SyncState::Idle
         );
         assert_eq!(
             list_strings(&form),
@@ -2215,7 +2245,7 @@ mod tests {
                 .state(shuvarie_core::catalog::SELUNE_REGISTRY)
                 .unwrap()
                 .state,
-            FetchState::Failed("offline".into())
+            SyncState::Failed("offline".into())
         );
         assert_eq!(
             list_strings(&form),
@@ -2228,8 +2258,11 @@ mod tests {
     fn foreign_registry_events_are_ignored() {
         let mut form = form();
         assert!(matches!(
-            form.update(AddProviderMessage::ToggleSource),
-            AddProviderOutcome::FetchRegistries(_)
+            form.update(AddProviderMessage::SyncFrom {
+                registry: shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+                source: RegistrySource::Online,
+            }),
+            AddProviderOutcome::SyncRegistries(_)
         ));
         let before = list_strings(&form);
         form.update(AddProviderMessage::RegistryLoaded {
@@ -2245,7 +2278,7 @@ mod tests {
                 .state(shuvarie_core::catalog::SELUNE_REGISTRY)
                 .unwrap()
                 .state,
-            FetchState::Fetching,
+            SyncState::Syncing,
             "another registry's fetch does not resolve this source"
         );
         assert_eq!(list_strings(&form), before, "snapshot untouched");
@@ -2259,7 +2292,7 @@ mod tests {
                 .state(shuvarie_core::catalog::SELUNE_REGISTRY)
                 .unwrap()
                 .state,
-            FetchState::Fetching,
+            SyncState::Syncing,
             "another registry's failure does not mark this source"
         );
     }

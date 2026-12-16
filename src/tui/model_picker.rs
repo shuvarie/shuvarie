@@ -6,13 +6,14 @@ use ratatui::prelude::*;
 use ratatui::style::Modifier;
 use ratatui::widgets::{List, ListItem, Paragraph};
 use selune::Provider;
+use shuvarie_core::catalog::RegistrySource;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
 use crate::tui::utils::num::fmt_scaled_number;
 
 use super::list::{render_list_item_line, scroll_offset_for};
-use super::registry::RegistryManager;
+use super::registry::{RegistryManager, SyncSource};
 use super::search::{Search, SearchMessage, filter_indices};
 use super::{add_provider::dialog_rect, popup, theme};
 
@@ -24,7 +25,13 @@ pub enum ModelPickerMessage {
     Prev,
     Select,
     Close,
-    ToggleSource,
+    /// Open the "sync from…" picker over the list (Ctrl+O).
+    OpenSync,
+    /// Sync one registry from the chosen copy, as picked there.
+    SyncFrom {
+        registry: String,
+        source: RegistrySource,
+    },
     RegistryLoaded {
         registry: String,
         providers: Vec<Provider>,
@@ -50,7 +57,10 @@ pub enum ModelPickerEffect {
         provider: Option<String>,
         model: String,
     },
-    FetchRegistries(Vec<String>),
+    /// The "sync from…" picker should open with these copies to choose from.
+    OpenSync(Vec<SyncSource>),
+    /// One sync command per registry the user picked a copy for.
+    SyncRegistries(Vec<(String, RegistrySource)>),
     Close,
 }
 
@@ -152,9 +162,10 @@ impl ModelPicker {
         self.search.clear();
     }
 
-    /// The registry ids to fetch when the picker opens.
-    pub fn ids_needing_fetch(&self) -> Vec<String> {
-        self.registries.ids_needing_fetch()
+    /// The registry syncs owed when the picker opens (`remote-first`
+    /// registries nobody has resolved yet).
+    pub fn pending_syncs(&self) -> Vec<(String, RegistrySource)> {
+        self.registries.pending_syncs()
     }
 
     /// Providers whose models must be fetched live (`ListModels`): no cached
@@ -326,7 +337,7 @@ impl ModelPicker {
                     })
                     .collect();
             }
-            if self.registries.any_fetching() {
+            if self.registries.any_syncing() {
                 return vec![Row::Status {
                     text: "loading registry…".to_string(),
                 }];
@@ -367,8 +378,8 @@ impl ModelPicker {
             return match key.code {
                 KeyCode::Char('n') => Some(ModelPickerMessage::Next),
                 KeyCode::Char('p') => Some(ModelPickerMessage::Prev),
-                KeyCode::Char('o') if self.registries.can_toggle() => {
-                    Some(ModelPickerMessage::ToggleSource)
+                KeyCode::Char('o') if self.registries.can_sync() => {
+                    Some(ModelPickerMessage::OpenSync)
                 }
                 _ => None,
             };
@@ -393,16 +404,15 @@ impl ModelPicker {
                 self.close();
                 Some(ModelPickerEffect::Close)
             }
-            ModelPickerMessage::ToggleSource => {
-                let ids = self.registries.initiate_online();
-                // Going online may have switched sources; the rows re-read
-                // the manager either way.
+            ModelPickerMessage::OpenSync => {
+                Some(ModelPickerEffect::OpenSync(self.registries.sync_sources()))
+            }
+            ModelPickerMessage::SyncFrom { registry, source } => {
+                // Syncing switches the registry to its online copy; the rows
+                // re-read the manager either way.
+                let sync = self.registries.begin_sync(&registry, source)?;
                 self.rebuild();
-                if ids.is_empty() {
-                    None
-                } else {
-                    Some(ModelPickerEffect::FetchRegistries(ids))
-                }
+                Some(ModelPickerEffect::SyncRegistries(vec![sync]))
             }
             ModelPickerMessage::RegistryLoaded {
                 registry,
@@ -586,8 +596,8 @@ impl ModelPicker {
             } else {
                 hints.push(("Enter", "select"));
             }
-            if self.registries.can_toggle() {
-                hints.push(("Ctrl+O", "online registry"));
+            if self.registries.can_sync() {
+                hints.push(("Ctrl+O", "sync from…"));
             }
             hints.push(("Esc", "close"));
             Paragraph::new(theme::help_line(&hints))
@@ -606,6 +616,7 @@ impl Default for ModelPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::registry::RegistrySeed;
     use selune::{InferenceProvider, Model as SeluneModel, ModelLimit};
 
     fn model_code(id: &str) -> selune::ModelCode {
@@ -828,13 +839,21 @@ mod tests {
     }
 
     #[test]
-    fn toggle_source_requests_fetch_when_unloaded() {
+    fn ctrl_o_offers_the_copies_and_syncing_loads_the_snapshot() {
         let mut p = picker();
         assert_eq!(
-            p.update(ModelPickerMessage::ToggleSource),
-            Some(ModelPickerEffect::FetchRegistries(vec![
-                shuvarie_core::catalog::SELUNE_REGISTRY.to_string()
-            ]))
+            p.update(ModelPickerMessage::OpenSync),
+            Some(ModelPickerEffect::OpenSync(p.registries.sync_sources()))
+        );
+        assert_eq!(
+            p.update(ModelPickerMessage::SyncFrom {
+                registry: shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+                source: RegistrySource::Online,
+            }),
+            Some(ModelPickerEffect::SyncRegistries(vec![(
+                shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+                RegistrySource::Online,
+            )]))
         );
         assert!(
             p.registries
@@ -846,7 +865,7 @@ mod tests {
             registry: shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
             providers: vec![registry_provider("remote-co", "Remote Co", &["r-1"])],
         });
-        assert!(p.ids_needing_fetch().is_empty());
+        assert!(p.pending_syncs().is_empty());
         assert_eq!(
             p.registries
                 .state(shuvarie_core::catalog::SELUNE_REGISTRY)
@@ -862,10 +881,14 @@ mod tests {
     fn foreign_registry_events_are_ignored() {
         let mut p = picker();
         assert_eq!(
-            p.update(ModelPickerMessage::ToggleSource),
-            Some(ModelPickerEffect::FetchRegistries(vec![
-                shuvarie_core::catalog::SELUNE_REGISTRY.to_string()
-            ]))
+            p.update(ModelPickerMessage::SyncFrom {
+                registry: shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+                source: RegistrySource::Online,
+            }),
+            Some(ModelPickerEffect::SyncRegistries(vec![(
+                shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+                RegistrySource::Online,
+            )]))
         );
         let before = p.rows.len();
         p.update(ModelPickerMessage::RegistryLoaded {
@@ -959,11 +982,15 @@ mod tests {
     fn catalog_specs_migrate_into_their_registry_after_the_fetch() {
         // Unseeded: the catalog id resolves nowhere, so while the fetch is
         // pending the spec shows the registry loading row instead of falling
-        // through to live data.
-        let mut p = picker_with_registries(RegistryManager::from_config(
-            &shuvarie_core::RegistriesConfig::default(),
-        ));
-        p.update(ModelPickerMessage::ToggleSource);
+        // through to live data. The fixture registry reads no process catalog,
+        // so a process that already synced it cannot answer here.
+        let mut p = picker_with_registries(RegistryManager::fixtures([RegistrySeed::selune(
+            shuvarie_core::RegistryEntry::default(),
+        )]));
+        p.update(ModelPickerMessage::SyncFrom {
+            registry: shuvarie_core::catalog::SELUNE_REGISTRY.to_string(),
+            source: RegistrySource::Online,
+        });
         assert!(
             p.rows.iter().any(|row| matches!(
                 row,

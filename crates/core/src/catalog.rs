@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use selune::{Client, Provider};
+use selune::{Catalog, Client, Provider};
 use shuvarie_config::{Connections, CustomRegistry, ProviderConfig, RegistriesConfig};
 use shuvarie_llm::{ProviderKind, TokenUsage};
 
@@ -12,10 +12,25 @@ const REASONING_FACTOR: f64 = 0.6;
 /// The registry id of the built-in hosted registry.
 pub const SELUNE_REGISTRY: &str = "selune";
 
+/// The built-in registry's local save inside the state directory
+/// (`<state dir>/providers.json`): the synced document, deploy tag included.
+const LOCAL_REGISTRY_FILE: &str = "providers.json";
+
 /// How long a remote fetch may run before the HTTP client gives up. The
 /// caller wraps the blocking fetch in a task timeout too; this bounds the
 /// underlying thread either way.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Which copy of a registry a sync reads from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RegistrySource {
+    /// The registry's own online source: the hosted service for the built-in
+    /// registry, the configured `url` for a custom one.
+    #[default]
+    Online,
+    /// Selune's compile-time embedded catalog — the built-in registry only.
+    Builtin,
+}
 
 /// Where a registry's online snapshot comes from. The built-in registry goes
 /// through the selune client (honoring `CATALOG_URL`); custom registries fetch
@@ -34,7 +49,7 @@ enum RemoteSource {
 impl RemoteSource {
     fn fetch(&self) -> Result<Vec<Provider>, String> {
         match self {
-            RemoteSource::Hosted => fetch_hosted(),
+            RemoteSource::Hosted => fetch_hosted_catalog().map(|catalog| catalog.providers),
             RemoteSource::Url { url, headers } => fetch_url(url, headers),
         }
     }
@@ -43,14 +58,17 @@ impl RemoteSource {
 /// Per-registry catalog state. Only enabled registries exist here: a disabled
 /// registry is never registered (config `init` drops it), so it never loads,
 /// fetches, or appears in lookups. The local snapshot is always available (for
-/// the built-in registry it is the compile-time embedded catalog; for custom
-/// registries the `path` file, loaded lazily on first use and cached, load
-/// errors included). The remote snapshot holds the latest successful fetch
-/// and is `None` until one succeeds.
+/// the built-in registry the synced save file, or the embedded catalog when
+/// there is none; for custom registries the `path` file, loaded lazily on
+/// first use and cached, load errors included). The remote snapshot holds the
+/// latest successful fetch and is `None` until one succeeds.
 struct RegistryState {
     id: String,
     /// Fetch the remote source at startup instead of on demand.
     remote_first: bool,
+    /// The built-in Selune registry: its local snapshot is a save file synced
+    /// from the hosted or the embedded catalog, not a configured `path`.
+    builtin: bool,
     /// The online source, when the registry has one.
     source: Option<RemoteSource>,
     /// The offline snapshot, kept after a successful load (or error).
@@ -62,22 +80,31 @@ struct RegistryState {
     /// Why the local snapshot failed to load, cached so a broken file is
     /// read once instead of on every access.
     local_error: Option<String>,
+    /// The deploy tag of the loaded local snapshot, when the document carries
+    /// one (built-in registry only).
+    deploy_tag: Option<String>,
+    /// Why the last sync failed, kept so the popups can report it alongside the
+    /// data the save still holds.
+    sync_error: Option<String>,
     /// The latest successful remote fetch.
     remote: Option<Vec<Provider>>,
 }
 
 impl RegistryState {
-    /// The built-in registry: the embedded offline catalog and the hosted
-    /// service as its online source.
+    /// The built-in registry: a local save synced from the hosted service (or
+    /// from the embedded catalog when the hosted one cannot be reached).
     fn selune() -> Self {
         Self {
             id: SELUNE_REGISTRY.to_string(),
             remote_first: false,
+            builtin: true,
             source: Some(RemoteSource::Hosted),
-            local: selune::embedded::all(),
-            local_path: None,
-            local_loaded: true,
+            local: Vec::new(),
+            local_path: local_registry_path().ok(),
+            local_loaded: false,
             local_error: None,
+            deploy_tag: None,
+            sync_error: None,
             remote: None,
         }
     }
@@ -92,11 +119,14 @@ impl RegistryState {
         Self {
             id: config.name.clone(),
             remote_first: config.remote_first,
+            builtin: false,
             source,
             local: Vec::new(),
             local_path: config.path.clone(),
             local_loaded: config.path.is_none(),
             local_error: None,
+            deploy_tag: None,
+            sync_error: None,
             remote: None,
         }
     }
@@ -105,13 +135,17 @@ impl RegistryState {
         self.source.is_some()
     }
 
-    /// Load the `path` snapshot on first use. A load error is cached: a
-    /// broken file is reported once instead of being retried on every read.
+    /// Load the local snapshot on first use. A load error is cached: a broken
+    /// file is reported once instead of being retried on every read.
     fn ensure_local(&mut self) {
         if self.local_loaded {
             return;
         }
         self.local_loaded = true;
+        if self.builtin {
+            self.load_save();
+            return;
+        }
         let path = self
             .local_path
             .as_deref()
@@ -120,6 +154,24 @@ impl RegistryState {
         match load_local_file(&path) {
             Ok(providers) => self.local = providers,
             Err(error) => self.local_error = Some(error),
+        }
+    }
+
+    /// The built-in registry's local snapshot: the synced save file, or
+    /// Selune's embedded catalog when there is no save yet (a first run whose
+    /// sync has not happened yet, or a machine with no state directory).
+    fn load_save(&mut self) {
+        let path = self.local_path.clone();
+        match path.as_deref().map(load_save) {
+            Some(Ok(Some(catalog))) => {
+                self.local = catalog.providers;
+                self.deploy_tag = catalog.deploy_tag;
+            }
+            Some(Ok(None)) | None => self.local = selune::embedded::all(),
+            Some(Err(error)) => {
+                self.local = selune::embedded::all();
+                self.local_error = Some(error);
+            }
         }
     }
 
@@ -152,10 +204,6 @@ struct CatalogState {
 }
 
 impl CatalogState {
-    fn find(&self, id: &str) -> Option<&RegistryState> {
-        self.registries.iter().find(|r| r.id == id)
-    }
-
     fn find_mut(&mut self, id: &str) -> Option<&mut RegistryState> {
         self.registries.iter_mut().find(|r| r.id == id)
     }
@@ -233,7 +281,7 @@ pub fn registry_ids() -> Vec<String> {
 pub struct RegistrySnapshot {
     /// The registry id (`selune` for the built-in one).
     pub id: String,
-    /// The offline snapshot (the embedded catalog for the built-in registry,
+    /// The offline snapshot (the synced save file for the built-in registry,
     /// the `path` file for custom ones; empty when it failed to load).
     pub local: Vec<Provider>,
     /// Why the offline snapshot failed to load, when it did.
@@ -242,6 +290,12 @@ pub struct RegistrySnapshot {
     pub remote: Option<Vec<Provider>>,
     /// Whether the registry has an online source at all.
     pub remote_configured: bool,
+    /// The deploy tag of the loaded local snapshot, when it carries one (the
+    /// built-in registry's save does; Selune's embedded catalog does not).
+    pub deploy_tag: Option<String>,
+    /// Why the last sync failed. The save still holds its data, so this is a
+    /// report, not an empty registry.
+    pub sync_error: Option<String>,
 }
 
 impl RegistrySnapshot {
@@ -271,6 +325,8 @@ pub fn registry_catalog(id: &str) -> RegistrySnapshot {
         local_error: registry.local_error.clone(),
         remote: registry.remote.clone(),
         remote_configured: registry.has_source(),
+        deploy_tag: registry.deploy_tag.clone(),
+        sync_error: registry.sync_error.clone(),
     }
 }
 
@@ -290,27 +346,150 @@ pub fn providers() -> Vec<Provider> {
         .collect()
 }
 
-/// Fetch one registry's online source, storing a successful result as its
-/// remote snapshot. An empty response counts as a failure so a wrong URL
-/// serving an empty list is reported instead of silently clearing the view.
-/// A registry without an online source (or an unknown/disabled id) errors.
-pub fn fetch_registry(id: &str) -> Result<Vec<Provider>, String> {
-    let source = {
-        let state = lock();
-        match state.find(id) {
-            Some(registry) => registry.source.clone(),
-            None => return Err(format!("unknown registry `{id}`")),
+/// Sync one registry, storing a successful result as its remote snapshot.
+///
+/// The built-in registry is not fetched but synced: see [`sync_document`].
+/// Custom registries fetch their `url`, and an empty response counts as a
+/// failure so a wrong URL serving an empty list is reported instead of
+/// silently clearing the view. A registry without the requested source (or an
+/// unknown/disabled id) errors.
+pub fn sync_registry(id: &str, source: RegistrySource) -> Result<Vec<Provider>, String> {
+    enum Work {
+        Sync(Option<std::path::PathBuf>),
+        Fetch(RemoteSource),
+    }
+    // Decide what to do without holding the lock across the fetch: the UI
+    // reads the catalog while a sync is in flight.
+    let work = {
+        let mut state = lock();
+        let Some(registry) = state.find_mut(id) else {
+            return Err(format!("unknown registry `{id}`"));
+        };
+        if registry.builtin {
+            registry.ensure_local();
+            Work::Sync(registry.local_path.clone())
+        } else if source == RegistrySource::Builtin {
+            return Err(format!("registry `{id}` has no builtin catalog"));
+        } else if let Some(source) = registry.source.clone() {
+            Work::Fetch(source)
+        } else {
+            return Err(format!("registry `{id}` has no online source"));
         }
     };
-    let Some(source) = source else {
-        return Err(format!("registry `{id}` has no online source"));
-    };
-    let providers = source.fetch()?;
-    if providers.is_empty() {
-        return Err(format!("registry `{id}` returned no providers"));
+    match work {
+        Work::Sync(path) => {
+            let synced = sync_document(path.as_deref(), source);
+            if let Some(registry) = lock().find_mut(id) {
+                registry.local = synced.providers.clone();
+                registry.deploy_tag = synced.deploy_tag.clone();
+                registry.sync_error = synced.error.clone();
+                // The sync always settles on a document (the fetched copy, the
+                // save, or Selune's bundled catalog), so a load error from
+                // before it no longer describes the snapshot.
+                registry.local_error = None;
+                // The popups' online copy is what the sync resolved to: holding
+                // it beside the save keeps their source toggle meaningful.
+                if !synced.providers.is_empty() {
+                    registry.remote = Some(synced.providers.clone());
+                }
+            }
+            match synced.error {
+                Some(error) => Err(error),
+                None if synced.providers.is_empty() => {
+                    Err(format!("registry `{id}` holds no providers"))
+                }
+                None => Ok(synced.providers),
+            }
+        }
+        Work::Fetch(source) => {
+            let providers = source.fetch()?;
+            if providers.is_empty() {
+                return Err(format!("registry `{id}` returned no providers"));
+            }
+            store_remote(id, providers.clone());
+            Ok(providers)
+        }
     }
-    store_remote(id, providers.clone());
-    Ok(providers)
+}
+
+/// One sync's outcome: the document that won, and the failure to report.
+struct Synced {
+    providers: Vec<Provider>,
+    deploy_tag: Option<String>,
+    error: Option<String>,
+}
+
+/// Sync the built-in registry's local save from `source` and report the
+/// document that won.
+///
+/// The save's deploy tag decides: an incoming document with a newer tag
+/// overwrites the save, an older one never does, and an untagged document
+/// (Selune's embedded catalog carries no tag) ranks below any tagged one. With
+/// no usable save the incoming document is written whatever its tag, and when
+/// the hosted registry cannot be fetched or parsed the error comes back with
+/// Selune's embedded catalog seeding the save — the application always ends up
+/// with a catalog.
+fn sync_document(path: Option<&Path>, source: RegistrySource) -> Synced {
+    // A broken save has nothing worth keeping: the incoming document replaces
+    // it, so its parse error never has to be reported.
+    let stored = match path.map(load_save) {
+        Some(Ok(catalog)) => catalog,
+        Some(Err(_)) | None => None,
+    };
+    let incoming = match source {
+        RegistrySource::Online => fetch_hosted_catalog(),
+        RegistrySource::Builtin => Ok(builtin_catalog()),
+    };
+    let (catalog, error) = match (incoming, stored) {
+        // The save is at least as new as the source: keep it, write nothing.
+        (Ok(new), Some(old))
+            if !deploy_tag_is_newer(new.deploy_tag.as_deref(), old.deploy_tag.as_deref()) =>
+        {
+            (old, None)
+        }
+        (Ok(new), _) => {
+            let written = path
+                .map(|path| write_save(path, &new))
+                .and_then(Result::err);
+            (new, written)
+        }
+        (Err(error), Some(old)) => (old, Some(error)),
+        (Err(error), None) => {
+            let builtin = builtin_catalog();
+            let _ = path.map(|path| write_save(path, &builtin));
+            (builtin, Some(error))
+        }
+    };
+    Synced {
+        providers: catalog.providers,
+        deploy_tag: catalog.deploy_tag,
+        error,
+    }
+}
+
+/// Seed the built-in registry's local save before anything reads the catalog.
+///
+/// No usable save syncs from the hosted registry, falling back to Selune's
+/// embedded catalog when that fetch or its parse fails; a save that is there
+/// is left alone (a `remote-first` registry is left to the startup refresh,
+/// which syncs it anyway). The failure is recorded on the registry — the
+/// popups report it beside the data the save holds — and returned here for the
+/// caller to log.
+pub fn seed_selune_local() -> Option<String> {
+    let path = {
+        let mut state = lock();
+        let registry = state.find_mut(SELUNE_REGISTRY)?;
+        if registry.remote_first {
+            return None;
+        }
+        registry.ensure_local();
+        registry.local_path.clone()
+    };
+    let path = path?;
+    match load_save(&path) {
+        Ok(Some(_)) => None,
+        Ok(None) | Err(_) => sync_registry(SELUNE_REGISTRY, RegistrySource::Online).err(),
+    }
 }
 
 /// Store a registry's remote snapshot.
@@ -323,7 +502,7 @@ fn store_remote(id: &str, providers: Vec<Provider>) {
 /// Fetch a registry's remote source for the bounded startup refresh,
 /// swallowing errors (the union falls back to the offline snapshot).
 pub fn refresh_registry(id: &str) {
-    let _ = fetch_registry(id);
+    let _ = sync_registry(id, RegistrySource::Online);
 }
 
 /// The ids of registries with an online source that should be fetched at
@@ -338,13 +517,78 @@ pub fn remote_first_ids() -> Vec<String> {
         .collect()
 }
 
-/// Fetch the hosted selune registry. An empty response is an error so the
-/// caller can report it.
-fn fetch_hosted() -> Result<Vec<Provider>, String> {
-    match Client::new().get_providers() {
-        Ok(providers) if !providers.is_empty() => Ok(providers),
+/// Fetch the hosted selune registry document. An empty response is an error so
+/// the caller can report it instead of syncing an empty registry.
+fn fetch_hosted_catalog() -> Result<Catalog, String> {
+    match Client::new().get_catalog() {
+        Ok(catalog) if !catalog.providers.is_empty() => Ok(catalog),
         Ok(_) => Err("the hosted registry returned no providers".to_string()),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Selune's embedded catalog as a registry document. It carries no deploy tag
+/// (the embedded configs are per-provider files), so it ranks below any tagged
+/// save.
+fn builtin_catalog() -> Catalog {
+    Catalog {
+        deploy_tag: None,
+        providers: selune::embedded::all(),
+    }
+}
+
+/// Where the built-in registry's local save lives:
+/// `<state dir>/providers.json` (`~/.local/state/shuvarie` on Linux,
+/// `%LOCALAPPDATA%\shuvarie` on Windows).
+pub fn local_registry_path() -> Result<std::path::PathBuf, String> {
+    shuvarie_config::state_dir()
+        .map(|dir| dir.join(LOCAL_REGISTRY_FILE))
+        .map_err(|e| e.to_string())
+}
+
+/// Read a registry document from `path`. `Ok(None)` when the file is absent —
+/// there is nothing to keep, and a sync seeds it without reporting an error.
+fn load_save(path: &Path) -> Result<Option<Catalog>, String> {
+    let json = match std::fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    serde_json::from_str(&json)
+        .map(Some)
+        .map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+/// Write a registry document to `path`, creating the state directory when it is
+/// not there yet.
+fn write_save(path: &Path, catalog: &Catalog) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(catalog).map_err(|e| e.to_string())?;
+    std::fs::write(path, format!("{json}\n")).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+/// The numeric order of a deploy tag (`deploy-YYYYMMDDNN` → `2026121501`).
+/// `None` when the tag does not end in the documented timestamp — which is what
+/// makes an untagged document rank below a tagged one.
+pub fn deploy_tag_rank(tag: &str) -> Option<u64> {
+    let tail = tag.trim().rsplit('-').next()?;
+    let dated = tail.len() >= 6 && tail.chars().all(|c| c.is_ascii_digit());
+    dated.then(|| tail.parse().ok()).flatten()
+}
+
+/// Whether a registry document with `new`'s deploy tag is newer than the one
+/// carrying `current`. A tagged document beats an untagged one; two untagged
+/// (or unparseable) tags leave the current document in place.
+pub fn deploy_tag_is_newer(new: Option<&str>, current: Option<&str>) -> bool {
+    match (
+        new.and_then(deploy_tag_rank),
+        current.and_then(deploy_tag_rank),
+    ) {
+        (Some(new), Some(current)) => new > current,
+        (Some(_), None) => true,
+        _ => false,
     }
 }
 
@@ -369,15 +613,21 @@ fn fetch_url(url: &str, headers: &[(String, String)]) -> Result<Vec<Provider>, S
     if !status.is_success() {
         return Err(format!("unexpected status code: {}", status.as_u16()));
     }
-    response.json::<Vec<Provider>>().map_err(|e| e.to_string())
+    response
+        .json::<Catalog>()
+        .map(|catalog| catalog.providers)
+        .map_err(|e| e.to_string())
 }
 
 /// Load a registry's offline snapshot from a local `providers.json` file
-/// (the same format the registries serve).
+/// (the same format the registries serve: a document carrying a deploy tag, or
+/// a bare provider list as registries used to be published).
 fn load_local_file(path: &Path) -> Result<Vec<Provider>, String> {
     let json =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    serde_json::from_str(&json).map_err(|e| format!("parse {}: {e}", path.display()))
+    serde_json::from_str::<Catalog>(&json)
+        .map(|catalog| catalog.providers)
+        .map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
 /// Look up a provider by id in the given catalog.
@@ -1432,10 +1682,16 @@ mod tests {
         }
     }
 
-    /// Drops every registry but the built-in one, clearing its remote.
+    /// Drops every registry but the built-in one, clearing its remote and
+    /// detaching its save file: a unit test must never read or write the
+    /// machine's real state directory. The save and sync rules are covered on
+    /// [`sync_document`] directly, against a temp file.
     fn reset_catalog() {
         let mut state = lock();
-        state.registries = vec![RegistryState::selune()];
+        let mut builtin = RegistryState::selune();
+        builtin.local_path = None;
+        builtin.local_loaded = false;
+        state.registries = vec![builtin];
     }
 
     fn custom_registry(
@@ -1623,7 +1879,11 @@ mod tests {
         assert!(registry_catalog("acme").remote.is_some(), "snapshot kept");
         let flags = {
             let state = lock();
-            state.find("acme").map(|r| r.remote_first)
+            state
+                .registries
+                .iter()
+                .find(|r| r.id == "acme")
+                .map(|r| r.remote_first)
         };
         assert_eq!(flags, Some(true), "flags refreshed from config");
     }
@@ -1776,11 +2036,11 @@ mod tests {
         init(&config_with(&[custom_registry("local-only", None, None)]));
 
         assert_eq!(
-            fetch_registry("nowhere"),
+            sync_registry("nowhere", RegistrySource::Online),
             Err("unknown registry `nowhere`".to_string())
         );
         assert_eq!(
-            fetch_registry("local-only"),
+            sync_registry("local-only", RegistrySource::Online),
             Err("registry `local-only` has no online source".to_string())
         );
     }
@@ -1793,7 +2053,7 @@ mod tests {
         disabled.disabled = true;
         init(&config_with(&[disabled]));
         assert_eq!(
-            fetch_registry("acme"),
+            sync_registry("acme", RegistrySource::Online),
             Err("unknown registry `acme`".to_string()),
             "a disabled registry is not registered, so it cannot fetch"
         );
@@ -1808,7 +2068,7 @@ mod tests {
         custom.headers = vec![("X-Custom".to_string(), "1".to_string())];
         init(&config_with(&[custom]));
 
-        let providers = fetch_registry("acme").expect("fetches");
+        let providers = sync_registry("acme", RegistrySource::Online).expect("fetches");
         assert_eq!(providers.len(), 1);
         assert_eq!(
             registry_catalog("acme").remote.as_ref().map(|p| p.len()),
@@ -1831,7 +2091,7 @@ mod tests {
             None,
         )]));
         assert_eq!(
-            fetch_registry("acme"),
+            sync_registry("acme", RegistrySource::Online),
             Err("registry `acme` returned no providers".to_string())
         );
         assert!(registry_catalog("acme").remote.is_none());
@@ -1866,5 +2126,364 @@ mod tests {
             "the embedded catalog is preloaded"
         );
         assert_eq!(snapshot.effective().len(), snapshot.local.len());
+    }
+
+    // --- the built-in registry's local save and sync ----------------------
+
+    /// A registry document with an optional deploy tag, as the hosted service
+    /// serves it.
+    fn catalog_json(deploy_tag: Option<&str>, provider_id: &str) -> String {
+        let tag = match deploy_tag {
+            Some(tag) => format!("\"deploy_tag\":\"{tag}\","),
+            None => String::new(),
+        };
+        format!(
+            "{{{tag}\"providers\":[{{\"name\":\"Acme\",\"id\":\"{provider_id}\",\"models\":[]}}]}}"
+        )
+    }
+
+    /// The mock server serves a `&'static str`, so test documents are leaked.
+    fn leaked(body: String) -> &'static str {
+        Box::leak(body.into_boxed_str())
+    }
+
+    /// Points the hosted fetch at `mock` for the duration of `body`.
+    fn with_catalog_url<R>(url: &str, body: impl FnOnce() -> R) -> R {
+        // SAFETY: serialized behind `global_lock` by every caller.
+        unsafe { std::env::set_var("CATALOG_URL", url) };
+        let out = body();
+        unsafe { std::env::remove_var("CATALOG_URL") };
+        out
+    }
+
+    #[test]
+    fn deploy_tag_rank_parses_the_deployment_timestamp() {
+        assert_eq!(deploy_tag_rank("deploy-2026121501"), Some(2026121501));
+        assert_eq!(deploy_tag_rank(" deploy-20261215 "), Some(20261215));
+        assert_eq!(deploy_tag_rank("2026121501"), Some(2026121501));
+        assert_eq!(deploy_tag_rank("deploy-early"), None);
+        assert_eq!(deploy_tag_rank("deploy-12"), None);
+        assert_eq!(deploy_tag_rank(""), None);
+    }
+
+    #[test]
+    fn deploy_tags_rank_tagged_documents_above_untagged_ones() {
+        assert!(deploy_tag_is_newer(
+            Some("deploy-2026121502"),
+            Some("deploy-2026121501")
+        ));
+        assert!(!deploy_tag_is_newer(
+            Some("deploy-2026121501"),
+            Some("deploy-2026121502")
+        ));
+        assert!(
+            !deploy_tag_is_newer(Some("deploy-2026121501"), Some("deploy-2026121501")),
+            "the same tag is not newer"
+        );
+        assert!(deploy_tag_is_newer(Some("deploy-2026010101"), None));
+        assert!(
+            !deploy_tag_is_newer(None, Some("deploy-2026010101")),
+            "the untagged embedded catalog never outranks a save"
+        );
+        assert!(!deploy_tag_is_newer(None, None));
+    }
+
+    #[test]
+    fn sync_writes_a_missing_save_from_the_hosted_registry() {
+        let _guard = global_lock();
+        let mock = spawn_mock_registry(
+            leaked(catalog_json(Some("deploy-2026121501"), "acme-hosted")),
+            200,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state/providers.json");
+
+        let synced = with_catalog_url(&mock.url, || {
+            sync_document(Some(&path), RegistrySource::Online)
+        });
+
+        assert_eq!(synced.error, None);
+        assert_eq!(synced.providers.len(), 1);
+        assert_eq!(synced.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        let saved = load_save(&path).unwrap().expect("the save was written");
+        assert_eq!(saved.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        assert_eq!(saved.providers[0].id.0, "acme-hosted");
+    }
+
+    #[test]
+    fn sync_keeps_a_save_at_least_as_new_as_the_source() {
+        let _guard = global_lock();
+        let mock = spawn_mock_registry(
+            leaked(catalog_json(Some("deploy-2026121501"), "acme-hosted")),
+            200,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        let current = Catalog {
+            deploy_tag: Some("deploy-2026121502".to_string()),
+            providers: selune::embedded::all(),
+        };
+        write_save(&path, &current).unwrap();
+
+        let synced = with_catalog_url(&mock.url, || {
+            sync_document(Some(&path), RegistrySource::Online)
+        });
+
+        assert_eq!(synced.error, None, "keeping the save is not a failure");
+        assert_eq!(synced.deploy_tag.as_deref(), Some("deploy-2026121502"));
+        assert_eq!(
+            synced.providers.len(),
+            current.providers.len(),
+            "the newer save's providers win"
+        );
+        let saved = load_save(&path).unwrap().unwrap();
+        assert_eq!(
+            saved.deploy_tag.as_deref(),
+            Some("deploy-2026121502"),
+            "the older fetched registry does not overwrite the save"
+        );
+    }
+
+    #[test]
+    fn sync_overwrites_an_older_save() {
+        let _guard = global_lock();
+        let mock = spawn_mock_registry(
+            leaked(catalog_json(Some("deploy-2026121501"), "acme-hosted")),
+            200,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        write_save(
+            &path,
+            &Catalog {
+                deploy_tag: Some("deploy-2026010101".to_string()),
+                providers: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let synced = with_catalog_url(&mock.url, || {
+            sync_document(Some(&path), RegistrySource::Online)
+        });
+
+        assert_eq!(synced.error, None);
+        assert_eq!(synced.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        let saved = load_save(&path).unwrap().unwrap();
+        assert_eq!(saved.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        assert_eq!(saved.providers[0].id.0, "acme-hosted");
+    }
+
+    #[test]
+    fn a_broken_save_is_replaced_by_the_source() {
+        let _guard = global_lock();
+        let mock = spawn_mock_registry(
+            leaked(catalog_json(Some("deploy-2026121501"), "acme-hosted")),
+            200,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(&path, "<html>").unwrap();
+
+        let synced = with_catalog_url(&mock.url, || {
+            sync_document(Some(&path), RegistrySource::Online)
+        });
+
+        assert_eq!(synced.error, None);
+        assert_eq!(synced.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        assert_eq!(load_save(&path).unwrap().unwrap().providers.len(), 1);
+    }
+
+    #[test]
+    fn a_failed_fetch_falls_back_to_the_embedded_catalog() {
+        let _guard = global_lock();
+        let mock = spawn_mock_registry("boom", 500);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+
+        let synced = with_catalog_url(&mock.url, || {
+            sync_document(Some(&path), RegistrySource::Online)
+        });
+
+        let error = synced.error.expect("the fetch failure is reported");
+        assert!(error.contains("status code"), "{error}");
+        assert_eq!(
+            synced.providers.len(),
+            selune::embedded::all().len(),
+            "Selune's embedded catalog seeds the registry"
+        );
+        let saved = load_save(&path)
+            .unwrap()
+            .expect("the bundled catalog is saved");
+        assert_eq!(saved.deploy_tag, None);
+        assert_eq!(saved.providers.len(), synced.providers.len());
+    }
+
+    #[test]
+    fn a_failed_fetch_keeps_an_existing_save() {
+        let _guard = global_lock();
+        let mock = spawn_mock_registry("boom", 500);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        let current = Catalog {
+            deploy_tag: Some("deploy-2026121501".to_string()),
+            providers: Vec::new(),
+        };
+        write_save(&path, &current).unwrap();
+
+        let synced = with_catalog_url(&mock.url, || {
+            sync_document(Some(&path), RegistrySource::Online)
+        });
+
+        assert!(
+            synced.error.is_some(),
+            "the fetch failure is still reported"
+        );
+        assert_eq!(synced.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        assert_eq!(load_save(&path).unwrap().unwrap(), current);
+    }
+
+    #[test]
+    fn syncing_from_the_builtin_catalog_seeds_a_missing_save() {
+        let _guard = global_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+
+        let synced = sync_document(Some(&path), RegistrySource::Builtin);
+
+        assert_eq!(synced.error, None);
+        assert_eq!(synced.deploy_tag, None);
+        assert_eq!(synced.providers.len(), selune::embedded::all().len());
+        assert_eq!(
+            load_save(&path).unwrap().unwrap().providers.len(),
+            synced.providers.len()
+        );
+    }
+
+    #[test]
+    fn the_builtin_catalog_never_overwrites_a_tagged_save() {
+        let _guard = global_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        let current = Catalog {
+            deploy_tag: Some("deploy-2026121501".to_string()),
+            providers: Vec::new(),
+        };
+        write_save(&path, &current).unwrap();
+
+        let synced = sync_document(Some(&path), RegistrySource::Builtin);
+
+        assert_eq!(synced.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        assert_eq!(synced.providers, current.providers);
+        assert_eq!(load_save(&path).unwrap().unwrap(), current);
+    }
+
+    #[test]
+    fn a_sync_without_a_state_directory_still_answers() {
+        let _guard = global_lock();
+        let synced = sync_document(None, RegistrySource::Builtin);
+        assert_eq!(synced.error, None);
+        assert_eq!(synced.providers.len(), selune::embedded::all().len());
+    }
+
+    #[test]
+    fn registry_documents_and_bare_provider_lists_both_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+
+        std::fs::write(&path, catalog_json(Some("deploy-2026121501"), "acme-doc")).unwrap();
+        let document = load_local_file(&path).expect("a registry document parses");
+        assert_eq!(document[0].id.0, "acme-doc");
+
+        std::fs::write(&path, provider_json("acme-list", "Acme")).unwrap();
+        let legacy = load_local_file(&path).expect("a bare provider list still parses");
+        assert_eq!(legacy[0].id.0, "acme-list");
+    }
+
+    #[test]
+    fn a_custom_registry_may_serve_a_document() {
+        let _guard = global_lock();
+        reset_catalog();
+        let mock = spawn_mock_registry(
+            leaked(catalog_json(Some("deploy-2026121501"), "acme-doc")),
+            200,
+        );
+        init(&config_with(&[custom_registry(
+            "acme",
+            Some(&mock.url),
+            None,
+        )]));
+
+        let providers = sync_registry("acme", RegistrySource::Online).expect("parses the document");
+        assert_eq!(providers[0].id.0, "acme-doc");
+    }
+
+    #[test]
+    fn fetching_the_builtin_registry_syncs_its_save() {
+        let _guard = global_lock();
+        reset_catalog();
+        let mock = spawn_mock_registry(
+            leaked(catalog_json(Some("deploy-2026121501"), "acme-hosted")),
+            200,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        lock().find_mut(SELUNE_REGISTRY).unwrap().local_path = Some(path.clone());
+
+        let providers = with_catalog_url(&mock.url, || {
+            sync_registry(SELUNE_REGISTRY, RegistrySource::Online)
+        })
+        .expect("syncs");
+        assert_eq!(providers.len(), 1);
+
+        let snapshot = registry_catalog(SELUNE_REGISTRY);
+        assert_eq!(
+            snapshot.local.len(),
+            1,
+            "the save replaces the embedded list"
+        );
+        assert_eq!(snapshot.deploy_tag.as_deref(), Some("deploy-2026121501"));
+        assert!(snapshot.sync_error.is_none());
+        assert!(snapshot.local_error.is_none());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_failed_builtin_sync_reports_and_keeps_serving_the_embedded_catalog() {
+        let _guard = global_lock();
+        reset_catalog();
+        let mock = spawn_mock_registry("nope", 503);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        lock().find_mut(SELUNE_REGISTRY).unwrap().local_path = Some(path.clone());
+
+        let error = with_catalog_url(&mock.url, || {
+            sync_registry(SELUNE_REGISTRY, RegistrySource::Online)
+        })
+        .expect_err("the fetch failure is reported");
+        assert!(error.contains("status code"), "{error}");
+
+        let snapshot = registry_catalog(SELUNE_REGISTRY);
+        assert_eq!(snapshot.sync_error.as_deref(), Some(error.as_str()));
+        assert_eq!(
+            snapshot.local.len(),
+            selune::embedded::all().len(),
+            "the bundled catalog still serves the popups"
+        );
+        assert!(path.exists(), "the bundled catalog seeds the save");
+    }
+
+    #[test]
+    fn the_builtin_source_is_refused_for_a_custom_registry() {
+        let _guard = global_lock();
+        reset_catalog();
+        init(&config_with(&[custom_registry(
+            "acme",
+            Some("https://example.test/x.json"),
+            None,
+        )]));
+        assert_eq!(
+            sync_registry("acme", RegistrySource::Builtin),
+            Err("registry `acme` has no builtin catalog".to_string())
+        );
     }
 }

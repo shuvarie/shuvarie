@@ -80,6 +80,8 @@ mod session_picker;
 mod sidebar;
 mod slash;
 mod spinner;
+/// The "sync from…" picker: which copy of a registry a Ctrl+O sync reads.
+mod sync_from;
 /// The tab strip: one agent per tab, each with its own core task and workspace.
 mod tabs;
 mod theme;

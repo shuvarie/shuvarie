@@ -15,15 +15,15 @@ pub enum Event {
         provider_name: String,
         error: String,
     },
-    /// A registry's online fetch (on demand or `remote-first` at startup)
-    /// succeeded.
+    /// A registry's sync (on demand or `remote-first` at startup) succeeded:
+    /// the providers it now holds.
     RegistryLoaded {
         /// The registry id (`selune` for the built-in one).
         registry: String,
         providers: Vec<selune::Provider>,
     },
-    /// A registry's online fetch (on demand or `remote-first` at startup)
-    /// failed.
+    /// A registry's sync (on demand or `remote-first` at startup) failed. The
+    /// built-in registry keeps serving the copy its local save holds.
     RegistryError {
         /// The registry id (`selune` for the built-in one).
         registry: String,

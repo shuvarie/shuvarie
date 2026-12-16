@@ -223,8 +223,23 @@ mod tests {
     }
 
     /// A spawner reading an explicit empty config, so a test never picks up the
-    /// user's config chain, registries, or skills.
+    /// user's config chain, registries, or skills. The state directory is
+    /// relocated the same way: a spawned core seeds the registry save there, and
+    /// that must never be the machine's real one.
     fn spawner(dir: &Path) -> CoreSpawner {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let state = std::env::temp_dir().join(format!("shuvarie-state-{}", std::process::id()));
+            std::fs::create_dir_all(&state).unwrap();
+            // SAFETY: set once for this test process, before any core resolves
+            // the catalog. The catalog URL points nowhere: the registry seed
+            // must fail fast on a refused connection rather than reach the
+            // hosted registry from a test.
+            unsafe {
+                std::env::set_var(shuvarie_core::STATE_HOME_ENV, &state);
+                std::env::set_var("CATALOG_URL", "http://127.0.0.1:1/providers.json");
+            }
+        });
         let config = dir.join("config.kdl");
         std::fs::write(&config, "").unwrap();
         CoreSpawner::new(Some(config), TrustGrants::all(), false)

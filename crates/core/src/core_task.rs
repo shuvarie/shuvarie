@@ -387,10 +387,21 @@ pub async fn run(
     // Register the configured registries (built-in first, then the custom
     // `[registries]` ones) before anything reads the catalog.
     crate::catalog::init(&config.registries);
+    // The built-in registry reads its catalog from the local save file, so seed
+    // it before anything (clients, pricing, context, embeddings) looks a model
+    // up: a missing save syncs from the hosted registry, and falls back to
+    // Selune's bundled catalog when that fetch fails. Bounded like the refresh
+    // below — a slow catalog lands in the save whenever its fetch finishes,
+    // after the application has already started on the bundled copy. A failure
+    // is recorded on the registry, where the selectors report it beside the
+    // providers the save holds; nothing is announced as an event, so the
+    // startup event sequence stays what the TUI expects.
+    let seeded = tokio::task::spawn_blocking(crate::catalog::seed_selune_local);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), seeded).await;
     // Refresh registries that prefer the remote catalog before wiring up
     // clients, so pricing/context/embedding lookups see fresh data. Only
     // registries with an online source and `remote-first` set: the
-    // offline-first default skips the fetch (the popups fetch on demand via
+    // offline-first default skips the fetch (the popups sync on demand via
     // Ctrl+O), and a disabled registry is not registered at all. All fetches
     // run at once, bounded so an unreachable catalog never blocks startup.
     let remote_first_ids = crate::catalog::remote_first_ids();
@@ -581,10 +592,11 @@ pub async fn run(
                     Command::SetHeadless => {
                         ctx.headless = true;
                     }
-                    Command::FetchRegistry { registry } => {
+                    Command::SyncRegistry { registry, source } => {
                         let registry_id = registry.clone();
-                        let fetch =
-                            tokio::task::spawn_blocking(move || crate::catalog::fetch_registry(&registry));
+                        let fetch = tokio::task::spawn_blocking(move || {
+                            crate::catalog::sync_registry(&registry, source)
+                        });
                         let outcome =
                             match tokio::time::timeout(std::time::Duration::from_secs(15), fetch)
                                 .await

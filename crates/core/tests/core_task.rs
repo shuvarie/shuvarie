@@ -7,6 +7,7 @@ use shuvarie_core::{
 use shuvarie_db::Store;
 
 fn empty_config() -> Config {
+    isolate_state();
     let mut config = Config::default();
     // A compaction spills the conversation it replaces, and a test must not write
     // into the real data directory: each config gets its own scratch root.
@@ -2733,6 +2734,28 @@ async fn a_second_compaction_resumes_from_the_first_checkpoint() {
     );
 }
 
+/// Points the built-in registry's local save at a scratch state directory: a
+/// test must never read or write the machine's real `providers.json`. Set once
+/// per test binary, before any core task resolves the catalog. The catalog URL
+/// points nowhere, so a seed fails fast on a refused connection instead of
+/// reaching the hosted registry from a test.
+fn isolate_state() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("shuvarie-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: set once for this test process, before the catalog is read.
+        unsafe {
+            std::env::set_var(shuvarie_config::STATE_HOME_ENV, &dir);
+            std::env::set_var("CATALOG_URL", NO_HOSTED_REGISTRY);
+        }
+    });
+}
+
+/// The catalog URL the suite leaves behind: a refused connection, so nothing
+/// leaves the machine.
+const NO_HOSTED_REGISTRY: &str = "http://127.0.0.1:1/providers.json";
+
 /// A mock registry server: serves `body` as JSON, recording each request's
 /// head (path, headers) for assertions. Returns the base URL and the recorded
 /// requests.
@@ -2815,6 +2838,20 @@ async fn run_with_config(
     (cmd_tx, event_rx, handle)
 }
 
+/// Waits until `ready` holds, for a startup fetch the core only time-boxes: a
+/// loaded machine can report its first event before the fetch finishes, and the
+/// fetch lands whenever it lands.
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ready() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// A remote-first custom registry is fetched once at startup, before any
 /// event, so its snapshot is loaded by the time the first event arrives.
 #[tokio::test]
@@ -2828,6 +2865,12 @@ async fn remote_first_custom_registry_fetches_at_startup() {
     .await;
     recv_skills_loaded(&mut event_rx).await;
 
+    wait_until("the startup fetch", || {
+        shuvarie_core::catalog::registry_catalog("acme-rf")
+            .remote
+            .is_some()
+    })
+    .await;
     let snapshot = shuvarie_core::catalog::registry_catalog("acme-rf");
     assert_eq!(snapshot.id, "acme-rf");
     assert_eq!(
@@ -2841,7 +2884,7 @@ async fn remote_first_custom_registry_fetches_at_startup() {
     let _ = handle.await;
 }
 
-/// `Command::FetchRegistry` for a custom registry reports the loaded snapshot
+/// `Command::SyncRegistry` for a custom registry reports the loaded snapshot
 /// tagged with the registry id.
 #[tokio::test]
 async fn fetch_registry_command_reports_the_configured_registry() {
@@ -2855,7 +2898,8 @@ async fn fetch_registry_command_reports_the_configured_registry() {
     recv_skills_loaded(&mut event_rx).await;
 
     cmd_tx
-        .send(Command::FetchRegistry {
+        .send(Command::SyncRegistry {
+            source: shuvarie_core::catalog::RegistrySource::Online,
             registry: "acme-fetch".into(),
         })
         .await
@@ -2896,7 +2940,8 @@ async fn fetch_registry_command_refuses_a_disabled_registry() {
     recv_skills_loaded(&mut event_rx).await;
 
     cmd_tx
-        .send(Command::FetchRegistry {
+        .send(Command::SyncRegistry {
+            source: shuvarie_core::catalog::RegistrySource::Online,
             registry: "acme-sleepy".into(),
         })
         .await
@@ -2926,7 +2971,8 @@ async fn fetch_registry_command_refuses_an_unknown_registry() {
     recv_skills_loaded(&mut event_rx).await;
 
     cmd_tx
-        .send(Command::FetchRegistry {
+        .send(Command::SyncRegistry {
+            source: shuvarie_core::catalog::RegistrySource::Online,
             registry: "nowhere".into(),
         })
         .await
@@ -2948,11 +2994,45 @@ async fn fetch_registry_command_refuses_an_unknown_registry() {
     let _ = handle.await;
 }
 
-/// The built-in selune registry with `remote-first` fetches the hosted
-/// catalog (routed through `CATALOG_URL`) at startup.
+/// `Command::SyncRegistry` for the built-in registry syncs it from Selune's
+/// bundled catalog and reports the providers it now holds.
+#[tokio::test]
+async fn fetch_registry_command_syncs_the_builtin_catalog() {
+    let (cmd_tx, mut event_rx, handle) = run_with_config(empty_config()).await;
+    recv_skills_loaded(&mut event_rx).await;
+
+    cmd_tx
+        .send(Command::SyncRegistry {
+            registry: shuvarie_core::catalog::SELUNE_REGISTRY.into(),
+            source: shuvarie_core::catalog::RegistrySource::Builtin,
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let ev = tokio::time::timeout(deadline - tokio::time::Instant::now(), event_rx.recv())
+        .await
+        .expect("timed out waiting for the registry event")
+        .expect("core task ended");
+    match ev {
+        Event::RegistryLoaded {
+            registry,
+            providers,
+        } => {
+            assert_eq!(registry, shuvarie_core::catalog::SELUNE_REGISTRY);
+            assert!(!providers.is_empty(), "the bundled catalog holds providers");
+        }
+        other => panic!("expected RegistryLoaded, got {other:?}"),
+    }
+
+    drop(cmd_tx);
+    let _ = handle.await;
+}
+
+/// The built-in selune registry with `remote-first` syncs the hosted catalog
+/// (routed through `CATALOG_URL`) at startup.
 #[tokio::test]
 async fn remote_first_selune_registry_fetches_the_hosted_catalog() {
-    let (url, _requests) =
+    let (url, requests) =
         spawn_mock_registry("[{\"name\":\"Acme\",\"id\":\"acme-remote\",\"models\":[]}]");
     unsafe { std::env::set_var("CATALOG_URL", &url) };
     let mut config = empty_config();
@@ -2965,14 +3045,20 @@ async fn remote_first_selune_registry_fetches_the_hosted_catalog() {
     );
     let (cmd_tx, mut event_rx, handle) = run_with_config(config).await;
     recv_skills_loaded(&mut event_rx).await;
-    unsafe { std::env::remove_var("CATALOG_URL") };
 
+    wait_until("the hosted fetch", || !requests.lock().unwrap().is_empty()).await;
+    // Restored rather than cleared: the rest of the suite keeps the refused
+    // address `isolate_state` installed.
+    unsafe { std::env::set_var("CATALOG_URL", NO_HOSTED_REGISTRY) };
+    assert!(
+        !requests.lock().unwrap().is_empty(),
+        "the hosted catalog was fetched at startup"
+    );
     let snapshot =
         shuvarie_core::catalog::registry_catalog(shuvarie_core::catalog::SELUNE_REGISTRY);
-    assert_eq!(
-        snapshot.remote.map(|providers| providers.len()),
-        Some(1),
-        "the hosted catalog was fetched at startup"
+    assert!(
+        !snapshot.local.is_empty(),
+        "the built-in registry still serves the catalog"
     );
 
     drop(cmd_tx);

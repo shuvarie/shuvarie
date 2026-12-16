@@ -130,7 +130,7 @@ background tab: you stepped away from it, not away from wanting to know.
 one tab. `update` handles that variant first, before anything else looks at the message.
 
 The classification is **by exception** (`core_event_is_global`): the fifteen events that are the
-user's setup rather than a tab's agent are global — catalog and registry fetches, saved config,
+user's setup rather than a tab's agent are global — catalog and registry syncs, saved config,
 OAuth, shell warnings, and the answers to interactive commands (`SessionsLoaded`, `SessionTree`,
 `SearchResults`). Everything else defaults to belonging to its tab.
 
@@ -227,7 +227,9 @@ offers that project's scenes. The default a *new session* starts under is likewi
 ## Two globals, on purpose
 
 - **The Selune catalog.** `catalog::init` is idempotent per registry id, and the TUI's model pickers
-  read the same catalog. Tabs are expected to agree on `registries`; a tab whose config disagrees
+  read the same catalog. The built-in registry serves one saved document (`<state dir>/providers.json`,
+  synced at startup or from the "sync from…" picker, newest deploy tag winning), so every tab reads
+  the same copy. Tabs are expected to agree on `registries`; a tab whose config disagrees
   changes lookups in every tab rather than only its own. Per-tab registries would mean a per-tab
   catalog, which is a separate piece of work.
 - **`connections.kdl` and the `ui` prefs.** See above.
