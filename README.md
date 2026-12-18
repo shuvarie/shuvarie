@@ -24,22 +24,22 @@
 > *With Shuvarie, we can:*
 
 - **Summon your knights in millis** — never awaits.
-- **Bind any patron** — OpenAI, Anthropic, Gemini, Ollama, or another OpenAI-compatible plane. One grimoire (`connections.kdl`) holds every pact, and its secrets live nowhere else.
-- **Send a fully armed knight** — it reads and writes scrolls (files), forges patches, scrys with grep and glob, consults the LSP oracles for diagnostics, fetches tomes from the far webs, and lights the ritual circle (your shell) when the quest demands.
-- **Rule by the code of chivalry** — every tool call passes the permission wards: allowed, denied, or brought before your seat. A denied incantation cuts the turn; a questionable one waits for your seal.
-- **Swear oaths (scenes)** — change the knight's oath mid-campaign: each scene is a named bundle of system prelude, injected hooks, and a tool roster, forged in KDL. `Ctrl+Alt+←`/`Ctrl+Alt+→` ride through the configured oaths (wrapping at either end, stepping over the start-only ones once the quest is under way), `/scene` opens the list to pick one. Built-in oaths ride along: **Advisor** (advice and planning, read-only), **Reviewer** (code review without edits), and **Orchestrator** (agent orchestration: delegate subtasks to subagent workers — a planning bench for design-heavy topics, the execution workers for the doing — then verify and integrate) — reshaped fieldwise in KDL or shadowed by your own.
-- **Gather a party** — worker subagents ride out on their own errands with their own preambles and tools — scenes can also forge extra members (`description` + `toolset`) — or stand down by decree.
-- **Ride several quests at once (tabs)** — each tab is its own knight in its own keep: `/newtab ~/another-project` summons a second agent there, and the first rides on undisturbed while you talk to the second. `Alt+←`/`Alt+→` between them, `Alt+1…9` leaps straight to one, `/closetab` sends one home.
-- **Walk the threads of fate** — every turn is a branch in a living tree: `/tree` to walk it, fork it, strike it from the tale; `/undo` and `/replay` to ride the roads not taken. No file is ever reverted — only fate re-chosen.
-- **Employ scribes of Candlekeep** — when a quest outgrows the patron's memory, the elder scrolls are condensed into a summary while the recent past stays verbatim, and the ride goes on unbroken.
-- **Fill the spellbook (skills)** — lay `SKILL.md` scrolls in `.agents/skills`; they are found, validated, shelved in the sidebar, and cast with `/skill:<name>`.
-- **Raise your own heraldry (themes)** — the built-in banner is **Faerun**, dark and light-parchment both; forge a palette in KDL and the knight reads your terminal's mode at dusk and dawn.
-- **Scry the chronicles (search)** — `Ctrl+R` first reads the plain ink (full-text search), then listens for omens (semantic embeddings), and fuses both into one vision.
-- **Show the knight raw material** — `/attach` (optionally `/attach <dir>`) opens a fuzzy finder over the current directory and attaches whatever you pick (`Ctrl+D` changes the directory being searched, with path hints as you type): documents (pdf, docx, pptx, odt/ods/odp, xls family, rtf, epub, csv — converted to markdown) or images (png/jpeg/gif/webp — sent as multimodal parts when the model supports them, capped and downscaled to fit). Drag a file onto the terminal and its path becomes an attachment, and `Ctrl+Shift+V` (or `Alt+Shift+V`) pastes an image straight off the system clipboard (`attachments { clipboard-command }`, auto-detecting `wl-paste`/`xclip`/`pngpaste`). `/manage-attachments` opens one dialog over the pending strip to add another file through the same finder, reorder what will be sent, and remove what will not. Attached images render right in the chat pane; the `/images` command (or a click on the image) opens the fullscreen viewer. The model reads documents and images through the `read_file` tool (`read_file plan.pdf`, `read_file shot.png`); text files get the line-windowed view, documents return converted markdown, and images return image content to multimodal models; legacy `.doc`/`.ppt` can ride an external converter (`attachments { office-converter }`).
-- **Speak to the local spirits** — a prompt that begins with `!` never reaches the patron; it runs as your own shell command, inside the keep.
+- **Bind any patron** — OpenAI, Anthropic, Gemini, Ollama, or any OpenAI-compatible endpoint. One grimoire (`connections.kdl`) holds every pact, keys kept there or read from the environment via `api-key-env`.
+- **Send a fully armed knight** — reads and writes files, forges patches, searches with grep and glob, consults the LSP oracles, fetches tomes from the webs, and runs shell commands.
+- **Rule by the code of chivalry** — every tool call passes the permission wards: allowed, denied, or brought before your seat.
+- **Swear oaths (scenes)** — each scene bundles a system prelude, hooks, and a tool roster in KDL; `Ctrl+Alt+←`/`Ctrl+Alt+→` cycle them, `/scene` picks one. Built-in oaths: **Advisor** (read-only advice and planning), **Reviewer** (read-only review), and **Orchestrator** (delegates subtasks to subagents, then verifies and integrates).
+- **Gather a party** — worker subagents ride out with their own preambles and toolsets; scenes can forge extra members.
+- **Ride several quests at once (tabs)** — each tab is its own knight in its own keep: `/newtab [path]`, `/closetab`, `Alt+←`/`Alt+→`, `Alt+1…9`.
+- **Walk the threads of fate** — `/tree` walks, forks, and prunes the turn tree; `/undo` and `/replay` ride the roads not taken. No file is ever reverted.
+- **Employ scribes of Candlekeep** — the elder scrolls are condensed into a summary while the recent past stays verbatim.
+- **Fill the spellbook (skills)** — `SKILL.md` scrolls in `.agents/skills` are found, validated, shelved in the sidebar, and cast with `/skill:<name>`.
+- **Raise your own heraldry (themes)** — the built-in **Faerun** banner in dark and light-parchment; forge your own palette in KDL and the knight follows your terminal's mode.
+- **Scry the chronicles (search)** — `Ctrl+R` fuses full-text search and semantic embeddings into one vision.
+- **Show the knight raw material** — `/attach [dir]` fuzzy-finds files: documents (pdf, docx, pptx, odt/ods/odp, xls family, rtf, epub, csv — converted to markdown) or images (png/jpeg/gif/webp — sent as multimodal parts, capped and downscaled). Drop a file on the terminal to attach it; `Ctrl+Shift+V` (or `Alt+Shift+V`) pastes a clipboard image; `/manage-attachments` reorders or removes them; `/images` opens the fullscreen viewer. The model reads them through `read_file` (legacy `.doc`/`.ppt` via `attachments { office-converter }`).
+- **Speak to the local spirits** — a prompt that begins with `!` never reaches the patron; it runs as your own shell command.
 - **Honor the law of leave** — entering an untraveled workspace, the knight asks which scrolls it may read (context files, skills, configs) and remembers your answer.
-- **Cast your own spells** — defining and using your own commands.
-- **Summon your stdio and MCP** — letting your knights use stdio commands and MCP servers like a druid.
+- **Cast your own spells** — define and use your own commands.
+- **Summon your stdio and MCP** — stdio commands and MCP servers for your knights.
 
 ## Install
 
