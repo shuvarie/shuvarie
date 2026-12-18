@@ -293,6 +293,7 @@ impl ManageAttachments {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::utils::hint_label;
     use ratatui::{Terminal, backend::TestBackend};
     use termina::event::Modifiers;
 
@@ -471,7 +472,7 @@ mod tests {
         assert!(painted.contains("Attachments (2)"), "{painted}");
         assert!(painted.contains("docs/plan.pdf"), "{painted}");
         assert!(painted.contains("shots/ui.png"), "{painted}");
-        assert!(painted.contains("Ctrl+A"), "{painted}");
+        assert!(painted.contains(hint_label("Ctrl+A").as_ref()), "{painted}");
         assert!(painted.contains("remove"), "{painted}");
     }
 
@@ -481,7 +482,7 @@ mod tests {
         let dialog = open();
         let painted = text(&paint(&dialog, &[]));
         assert!(painted.contains("No attachments"), "{painted}");
-        assert!(painted.contains("Ctrl+A"), "{painted}");
+        assert!(painted.contains(hint_label("Ctrl+A").as_ref()), "{painted}");
     }
 
     #[test]

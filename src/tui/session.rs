@@ -2426,6 +2426,7 @@ mod tests {
     use shuvarie_core::tool_record::ToolRecord;
     use termina::event::Modifiers;
 
+    use crate::tui::utils::hint_label;
     use crate::tui::workspace::WorkspaceInfo;
 
     fn todo_record(args_json: &str) -> ToolRecord {
@@ -3643,7 +3644,10 @@ mod tests {
         screen.update(queued("one"));
         let buf = draw(&screen, 100, 24);
         let (_, footer) = find_row(&buf, "recall steered");
-        assert!(footer.contains("Alt+↑"), "footer: {footer:?}");
+        assert!(
+            footer.contains(hint_label("Alt+↑").as_ref()),
+            "footer: {footer:?}"
+        );
     }
 
     #[test]
@@ -4544,7 +4548,10 @@ mod tests {
         let buf = draw(&screen, 100, 24);
         let (_, footer) = find_row(&buf, "Esc×2");
         assert!(footer.contains("interrupt"), "footer: {footer:?}");
-        assert!(footer.contains("Ctrl+C quit"), "footer: {footer:?}");
+        assert!(
+            footer.contains(&format!("{} quit", hint_label("Ctrl+C"))),
+            "footer: {footer:?}"
+        );
     }
 
     #[test]
@@ -4552,7 +4559,7 @@ mod tests {
         let mut screen = SessionScreen::new();
         screen.input.buffer.set("draft");
         let buf = draw(&screen, 100, 24);
-        let (_, footer) = find_row(&buf, "Ctrl+C");
+        let (_, footer) = find_row(&buf, hint_label("Ctrl+C").as_ref());
         assert!(footer.contains("clear"), "footer: {footer:?}");
         assert!(!footer.contains("quit"), "footer: {footer:?}");
     }
@@ -4562,7 +4569,7 @@ mod tests {
         let mut screen = streaming_screen();
         screen.input.buffer.set("draft");
         let buf = draw(&screen, 100, 24);
-        let (_, footer) = find_row(&buf, "Ctrl+C");
+        let (_, footer) = find_row(&buf, hint_label("Ctrl+C").as_ref());
         assert!(footer.contains("clear"), "footer: {footer:?}");
         assert!(!footer.contains("quit"), "footer: {footer:?}");
     }
@@ -4604,7 +4611,7 @@ mod tests {
         assert!(info.contains("84k/200k (42%)"), "row {y}: {info:?}");
         assert!(info.contains("$0.12"), "row {y}: {info:?}");
         assert!(info.contains("⚑3"), "row {y}: {info:?}");
-        let (footer_y, _) = find_row(&buf, "Ctrl+M");
+        let (footer_y, _) = find_row(&buf, hint_label("Ctrl+M").as_ref());
         assert_eq!(footer_y + 1, buf.area().height, "footer is the last row");
         assert_eq!(y, footer_y - 1, "info line sits between status and footer");
     }
@@ -4638,9 +4645,12 @@ mod tests {
             },
         });
         let buf = draw(&screen, 79, 24);
-        let (footer_y, footer) = find_row(&buf, "Ctrl+M");
+        let (footer_y, footer) = find_row(&buf, hint_label("Ctrl+M").as_ref());
         assert_eq!(footer_y, buf.area().height - 1, "footer is the last row");
-        assert!(footer.contains("Ctrl+C quit"), "hints render: {footer:?}");
+        assert!(
+            footer.contains(&format!("{} quit", hint_label("Ctrl+C"))),
+            "hints render: {footer:?}"
+        );
         assert!(
             footer.contains("~/repos/shuvarie ⎇ main"),
             "path and branch render right-aligned: {footer:?}"
@@ -4662,7 +4672,7 @@ mod tests {
             },
         });
         let buf = draw(&screen, 80, 24);
-        let (footer_y, footer) = find_row(&buf, "Ctrl+M");
+        let (footer_y, footer) = find_row(&buf, hint_label("Ctrl+M").as_ref());
         assert_eq!(footer_y, buf.area().height - 1, "footer is the last row");
         assert!(!footer.contains("⎇"), "footer stays hint-only: {footer:?}");
         let (path_y, path) = find_row(&buf, "~/repos/shuvarie");

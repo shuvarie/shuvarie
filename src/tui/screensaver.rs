@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use termina::event::{KeyCode, KeyEvent, KeyEventKind};
 
+use super::utils::ctrl;
 use super::welcome::art;
 
 mod lightning;
@@ -148,7 +149,7 @@ impl Screensaver {
         if key.kind != KeyEventKind::Press {
             return None;
         }
-        if key.modifiers.contains(Modifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if ctrl(key) && key.code == KeyCode::Char('c') {
             return Some(ScreensaverMessage::RequestQuit);
         }
         Some(ScreensaverMessage::Close)
@@ -194,6 +195,7 @@ mod tests {
     use super::*;
 
     use ratatui::buffer::Buffer;
+    use termina::event::Modifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, Modifiers::NONE)

@@ -120,6 +120,8 @@ The whole hall can be sworn at once: `/scan-providers` reads every variable the 
 ### Commands
 
 > *Words of command the knight obeys:*
+>
+> On macOS builds, shortcut hints use Apple's symbols (`⌃` Control, `⌥` Option, `⇧` Shift) for the same Ctrl/Alt bindings.
 
 - `!command` — speak to your local spirits; no word of it reaches the patron
 - `/scene [name]` — swear another oath; `Ctrl+Alt+←`/`Ctrl+Alt+→` walk the configured scenes without the list

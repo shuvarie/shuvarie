@@ -9,7 +9,7 @@ use shuvarie_core::{
     Connections, DEFAULT_NOTIFY_ERROR_SOUNDS, DEFAULT_NOTIFY_SOUNDS, DetectedProvider,
     Event as CoreEvent, Model, NotifyPrefs, RegistriesConfig, UiPrefs,
 };
-use termina::event::{KeyCode, KeyEventKind, Modifiers, MouseButton, MouseEventKind};
+use termina::event::{KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use termina::{Event as TermEvent, PlatformTerminal};
 use tokio::sync::mpsc::Sender;
 
@@ -1390,7 +1390,7 @@ impl App {
                             self.overlay,
                             Overlay::Welcome | Overlay::AddProvider | Overlay::ModelPicker
                         )
-                        && key.modifiers.contains(Modifiers::CONTROL)
+                        && ctrl(&key)
                         && key.code == KeyCode::Char('c')
                     {
                         return Some(AppMessage::Welcome(WelcomeMessage::RequestQuit));
@@ -4315,7 +4315,9 @@ fn history_search_list_height(area: Rect) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::utils::hint_label;
     use std::path::Path;
+    use termina::event::Modifiers;
 
     fn app_with(connections: Connections) -> App {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -6199,7 +6201,7 @@ mod tests {
         let screen = painted(&app);
         assert!(screen.contains("ERR-MARKER"), "{screen}");
         assert!(
-            !screen.contains("Ctrl+M"),
+            !screen.contains(hint_label("Ctrl+M").as_ref()),
             "the error replaces the key hints: {screen}"
         );
 
@@ -6217,7 +6219,7 @@ mod tests {
         let screen = painted(&app);
         assert!(!screen.contains("ERR-MARKER"), "{screen}");
         assert!(
-            screen.contains("Ctrl+M"),
+            screen.contains(hint_label("Ctrl+M").as_ref()),
             "the key hints are back: {screen}"
         );
         assert!(
@@ -6572,7 +6574,7 @@ mod tests {
         // The row is the composer's own chip, painted by the composer's strip
         // (a dropped path is labelled by its file name).
         assert!(screen.contains("plan.pdf"), "{screen}");
-        assert!(screen.contains("Ctrl+A"), "{screen}");
+        assert!(screen.contains(hint_label("Ctrl+A").as_ref()), "{screen}");
         assert!(screen.contains("remove"), "{screen}");
     }
 

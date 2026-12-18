@@ -1312,6 +1312,7 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 mod tests {
     use super::*;
     use crate::tui::registry::SyncState;
+    use crate::tui::utils::hint_label;
     use selune::{InferenceProvider, Model as SeluneModel, ModelLimit};
     use termina::event::Modifiers;
 
@@ -2036,7 +2037,7 @@ mod tests {
         // The env source is hidden, so its hint bar entry is too.
         let text = rows(terminal.backend().buffer()).join("\n");
         assert!(
-            !text.contains("Alt+E"),
+            !text.contains(hint_label("Alt+E").as_ref()),
             "no env toggle without a variable:\n{text}"
         );
     }

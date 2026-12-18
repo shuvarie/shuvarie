@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use futures_util::StreamExt;
 use ratatui::prelude::*;
 use ratatui::widgets::{List, ListItem, Paragraph};
-use termina::event::{Event, KeyCode, KeyEventKind, Modifiers};
+use termina::event::{Event, KeyCode, KeyEventKind};
 use termina::{EventStream, PlatformTerminal, Terminal};
 
 use shuvarie_core::{Category, TrustGrants, WorkspaceScan};
 
 use super::add_provider::centered_rect;
+use super::utils::ctrl;
 use super::{escape, list, popup, theme};
 
 /// How the trust prompt ended.
@@ -74,9 +75,7 @@ async fn prompt_loop(
             continue;
         }
         match key.code {
-            KeyCode::Char('c') | KeyCode::Char('d')
-                if key.modifiers.contains(Modifiers::CONTROL) =>
-            {
+            KeyCode::Char('c') | KeyCode::Char('d') if ctrl(&key) => {
                 return Ok(TrustPromptOutcome::Quit);
             }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => model.move_up(),

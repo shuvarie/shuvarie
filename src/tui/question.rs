@@ -4,12 +4,13 @@ use ratatui::layout::{Alignment, Constraint, Layout};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Padding, Paragraph, Wrap};
 use shuvarie_core::QuestionPrompt;
-use termina::event::{KeyCode, KeyEvent, Modifiers};
+use termina::event::{KeyCode, KeyEvent};
 
 use super::components::InputBuffer;
 use super::list::scroll_offset_for_row;
 use super::theme;
 use super::utils::text::wrap_text;
+use super::utils::{alt, ctrl};
 
 pub enum QuestionMessage {
     Up,
@@ -174,7 +175,7 @@ impl QuestionUI {
             return None;
         }
         if self.typing_custom {
-            if ctrl_mod(key) {
+            if ctrl(key) {
                 return match key.code {
                     KeyCode::Char('b') => Some(QuestionMessage::CustomLeft),
                     KeyCode::Char('f') => Some(QuestionMessage::CustomRight),
@@ -185,7 +186,7 @@ impl QuestionUI {
                     _ => None,
                 };
             }
-            if key.modifiers.contains(Modifiers::ALT) {
+            if alt(key) {
                 return match key.code {
                     KeyCode::Char('b') => Some(QuestionMessage::CustomLeftWord),
                     KeyCode::Char('f') => Some(QuestionMessage::CustomRightWord),
@@ -205,7 +206,7 @@ impl QuestionUI {
                 _ => None,
             };
         }
-        if ctrl_mod(key) {
+        if ctrl(key) {
             return match key.code {
                 KeyCode::Char('n') => Some(QuestionMessage::Down),
                 KeyCode::Char('p') => Some(QuestionMessage::Up),
@@ -693,10 +694,6 @@ fn scrolled_paragraph(lines: Vec<Line<'static>>, offset: usize) -> Paragraph<'st
 /// same paragraph would paint.
 fn measured_height(lines: &[Line<'static>], width: u16) -> usize {
     wrapped_paragraph(lines.to_vec()).line_count(width)
-}
-
-fn ctrl_mod(key: &KeyEvent) -> bool {
-    key.modifiers.contains(Modifiers::CONTROL)
 }
 
 fn truncate_span(text: &str, width: u16, color: Color) -> Span<'static> {

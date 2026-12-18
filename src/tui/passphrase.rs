@@ -11,11 +11,12 @@ use std::collections::VecDeque;
 use ratatui::layout::Alignment;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Padding, Paragraph};
-use termina::event::{KeyCode, KeyEvent, Modifiers};
+use termina::event::{KeyCode, KeyEvent};
 
 use super::components::flatten_newlines;
 use super::theme;
 use super::utils::text::wrap_text;
+use super::utils::{alt, ctrl};
 
 /// Rows the GPG prompt may wrap to before clipping with an ellipsis.
 const MAX_PROMPT_ROWS: usize = 3;
@@ -118,7 +119,7 @@ impl PassphraseUI {
         if !self.open {
             return None;
         }
-        if key.modifiers.contains(Modifiers::CONTROL) {
+        if ctrl(key) {
             return match key.code {
                 KeyCode::Char('a') => Some(PassphraseMessage::Home),
                 KeyCode::Char('e') => Some(PassphraseMessage::End),
@@ -129,7 +130,7 @@ impl PassphraseUI {
                 _ => None,
             };
         }
-        if key.modifiers.contains(Modifiers::ALT) {
+        if alt(key) {
             return None;
         }
         match key.code {
@@ -310,6 +311,7 @@ impl Default for PassphraseUI {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termina::event::Modifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, Modifiers::empty())

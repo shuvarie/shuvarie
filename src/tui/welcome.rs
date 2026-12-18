@@ -24,9 +24,10 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Alignment;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
-use termina::event::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+use termina::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use super::theme;
+use super::utils::ctrl;
 
 pub mod art;
 
@@ -138,7 +139,7 @@ impl Welcome {
     /// keys, so nothing else is mapped on their pages — the router forwards to
     /// them instead.
     pub fn map_event(&self, key: &KeyEvent) -> Option<WelcomeMessage> {
-        if key.modifiers.contains(Modifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if ctrl(key) && key.code == KeyCode::Char('c') {
             return Some(WelcomeMessage::RequestQuit);
         }
         match self.stage {
@@ -228,6 +229,7 @@ impl Default for Welcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termina::event::Modifiers;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, Modifiers::NONE)

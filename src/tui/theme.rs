@@ -22,6 +22,7 @@ use termina::{EventReader, PlatformTerminal};
 use shuvarie_core::{ResolvedTheme, Rgb, ThemeColors, ThemeVariant};
 
 use super::escape;
+use super::utils::hint_label;
 
 static ACTIVE: RwLock<ThemeColors> = RwLock::new(ThemeColors::faerun());
 
@@ -330,7 +331,7 @@ pub fn help_line(bindings: &[(&'static str, &'static str)]) -> Line<'static> {
         if i > 0 {
             spans.push(Span::raw("    ").fg(text_muted()));
         }
-        spans.push(Span::raw(*key).fg(accent()));
+        spans.push(Span::raw(hint_label(key)).fg(accent()));
         spans.push(Span::raw(format!(" {label}")).fg(text_muted()));
     }
     Line::from(spans)

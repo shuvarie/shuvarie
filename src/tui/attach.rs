@@ -786,6 +786,7 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::utils::hint_label;
 
     fn roots() -> Roots {
         Roots {
@@ -1230,7 +1231,7 @@ mod tests {
         assert!(find_row(&buf, "docs/plan.pdf").is_some());
         assert!(find_row(&buf, "docs/shot.png").is_some());
         assert!(
-            find_row(&buf, "Ctrl+D").is_some(),
+            find_row(&buf, hint_label("Ctrl+D").as_ref()).is_some(),
             "the hint bar names the directory key"
         );
         // The typed query replaces the placeholder.

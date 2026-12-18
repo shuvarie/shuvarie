@@ -2,8 +2,9 @@ use ratatui::layout::Alignment;
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
-use termina::event::{KeyCode, KeyEvent, Modifiers};
+use termina::event::{KeyCode, KeyEvent};
 
+use super::utils::ctrl;
 use super::{add_provider::centered_rect, popup, theme};
 
 pub enum ConfirmQuitMessage {
@@ -34,7 +35,7 @@ impl ConfirmQuit {
     }
 
     pub fn map_event(&self, key: &KeyEvent) -> Option<ConfirmQuitMessage> {
-        if key.modifiers.contains(Modifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if ctrl(key) && key.code == KeyCode::Char('c') {
             return Some(ConfirmQuitMessage::Confirm);
         }
         match key.code {
