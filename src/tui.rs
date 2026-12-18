@@ -390,6 +390,9 @@ where
     // across the spinners currently animating. `None` when none are. Armed
     // after each draw, before it is ever read.
     let mut spinner_wake;
+    // Drives the chat scrollbar: wakes for the next repeat of a held track
+    // press, or once for the idle fade. `None` while the loop can stay asleep.
+    let mut bar_wake;
     // Drives the sidebar's peak/off-peak countdown: the line follows the wall
     // clock, so it wakes on its own interval while a catalog schedule governs
     // the active model. `None` otherwise. Armed by [`arm_peak_wake`], which
@@ -418,14 +421,17 @@ where
         // frame boundary keeps every spinner at its own frame rate; the
         // fullscreen scenes animate off the same clock, and the loop takes
         // whichever comes first.
-        spinner_wake = match (
+        spinner_wake = [
             spinner::next_wake(app.active_spinners()),
             app.animation_wake(),
-        ) {
-            (Some(spinner), Some(scene)) => Some(spinner.min(scene)),
-            (spinner, scene) => spinner.or(scene),
-        }
+        ]
+        .into_iter()
+        .flatten()
+        .min()
         .map(|until| tokio::time::Instant::now() + until);
+        bar_wake = app
+            .scrollbar_wake()
+            .map(|until| tokio::time::Instant::now() + until);
         peak_wake = arm_peak_wake(Instant::now(), app.peak_wake(), peak_wake);
         picker_wake = app
             .session_picker
@@ -480,6 +486,23 @@ where
                         &mut app,
                         rat.backend_mut().terminal_mut(),
                         Some(AppMessage::SpinnerUpdate),
+                        &mut deferred,
+                    )
+                }
+                // Scrollbar wake: repeat a held track press, or repaint the
+                // bar out once its idle fade is due.
+                _ = async {
+                    if let Some(deadline) = bar_wake {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if bar_wake.is_some() => {
+                    bar_wake = None;
+                    apply_msg(
+                        &mut app,
+                        rat.backend_mut().terminal_mut(),
+                        Some(AppMessage::ScrollbarTick),
                         &mut deferred,
                     )
                 }

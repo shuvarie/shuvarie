@@ -289,6 +289,9 @@ pub enum AppMessage {
     ManageAttachments(ManageAttachmentsMessage),
     /// The render loop's spinner wake: refresh the animated spinner renders.
     SpinnerUpdate,
+    /// The render loop's scrollbar wake: repeat a held track press, or repaint
+    /// the idle fade.
+    ScrollbarTick,
     /// The render loop's countdown wake: refresh the sidebar's peak/off-peak
     /// countdown.
     PeakTick,
@@ -1381,6 +1384,27 @@ impl App {
                             row: mouse.row,
                         }))
                     }
+                    // Plain motion with no button down: drives the chat
+                    // scrollbar's hover reveal.
+                    MouseEventKind::Moved => Some(AppMessage::Session(SessionMessage::Hover {
+                        column: mouse.column,
+                        row: mouse.row,
+                    })),
+                    _ => None,
+                },
+                // A scrollbar press is owned by the active chat even if an
+                // overlay opens before the button is released: the release
+                // must still end the repeat instead of being swallowed.
+                TermEvent::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Up(MouseButton::Left) => Some(AppMessage::Session(
+                        SessionMessage::Chat(ChatMessage::ScrollbarCancel),
+                    )),
+                    // Keep the pointer known while an overlay is up, so the
+                    // bar reflects where the mouse really is once it closes.
+                    MouseEventKind::Moved => Some(AppMessage::Session(SessionMessage::Hover {
+                        column: mouse.column,
+                        row: mouse.row,
+                    })),
                     _ => None,
                 },
                 TermEvent::Paste(text) => self.map_paste(&text),
@@ -3045,6 +3069,9 @@ impl App {
             AppMessage::SpinnerUpdate => {
                 self.session.update(SessionMessage::SpinnerUpdate);
             }
+            AppMessage::ScrollbarTick => {
+                self.session.update(SessionMessage::ScrollbarTick);
+            }
             AppMessage::PeakTick => {
                 self.session.update(SessionMessage::PeakTick);
             }
@@ -3419,6 +3446,13 @@ impl App {
             (Some(welcome), Some(screensaver)) => Some(welcome.min(screensaver)),
             (welcome, screensaver) => welcome.or(screensaver),
         }
+    }
+
+    /// The wall-clock delay until the chat scrollbar's idle fade: the bar is
+    /// drawn from the clock, so the loop has to wake once to paint it out.
+    /// `None` while it is already hidden or has nothing to hide.
+    pub fn scrollbar_wake(&self) -> Option<Duration> {
+        self.session.scrollbar_wake()
     }
 
     /// The wall-clock delay until the peak/off-peak countdown's next refresh.

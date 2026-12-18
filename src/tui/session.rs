@@ -91,6 +91,12 @@ pub enum SessionMessage {
         column: u16,
         row: u16,
     },
+    /// The pointer moved with no button held: forwarded to the chat model so
+    /// the scrollbar can reveal itself while the pointer hovers its gutter.
+    Hover {
+        column: u16,
+        row: u16,
+    },
     CopySelection,
     CutSelection,
     CancelRequested,
@@ -292,6 +298,9 @@ pub enum SessionMessage {
     /// The render loop's spinner wake: refresh the animated spinner renders
     /// (the chat's cached turns and the sidebar's cached lines).
     SpinnerUpdate,
+    /// The render loop's scrollbar wake: repeat a held track press, or repaint
+    /// the idle fade.
+    ScrollbarTick,
     /// The render loop's countdown wake: refresh the sidebar's peak/off-peak
     /// countdown.
     PeakTick,
@@ -466,6 +475,12 @@ impl SessionScreen {
 
     pub fn is_busy(&self) -> bool {
         self.busy_kind != BusyKind::Idle
+    }
+
+    /// The wall-clock delay until the chat scrollbar's idle fade, so the render
+    /// loop repaints once the bar has to disappear.
+    pub fn scrollbar_wake(&self) -> Option<Duration> {
+        self.chat.scrollbar_wake()
     }
 
     /// The wide status-row spinner currently animating, if any.
@@ -1090,8 +1105,12 @@ impl SessionScreen {
                 }
                 self.drain_media()
             }
-            SessionMessage::Mouse { kind, column, row } => self.handle_mouse(kind, column, row),
+            SessionMessage::Mouse { kind, column, row } => {
+                self.chat.update(ChatMessage::Pointer { column, row });
+                self.handle_mouse(kind, column, row)
+            }
             SessionMessage::Wheel { up, column, row } => {
+                self.chat.update(ChatMessage::Pointer { column, row });
                 let input_area = self.input_area.get();
                 let history_area = self.history_area.get();
                 let over_popup = self
@@ -1107,6 +1126,10 @@ impl SessionScreen {
                 } else {
                     self.chat.update(ChatMessage::Wheel { up, column, row });
                 }
+                None
+            }
+            SessionMessage::Hover { column, row } => {
+                self.chat.update(ChatMessage::Pointer { column, row });
                 None
             }
             SessionMessage::CopySelection => {
@@ -1614,6 +1637,10 @@ impl SessionScreen {
                 self.sidebar.update(SidebarMessage::SpinnerUpdate);
                 None
             }
+            SessionMessage::ScrollbarTick => {
+                self.chat.update(ChatMessage::ScrollbarTick);
+                None
+            }
             SessionMessage::PeakTick => {
                 self.sidebar.update(SidebarMessage::PeakTick);
                 None
@@ -1759,12 +1786,20 @@ impl SessionScreen {
                 };
                 self.input.update(msg);
             }
+            // A press started on the chat scrollbar must not keep repeating
+            // when the release or a fresh press lands over the composer.
+            if !matches!(kind, MouseKind::Drag) {
+                self.chat.update(ChatMessage::ScrollbarCancel);
+            }
             return None;
         }
         let history_area = self.history_area.get();
         if let Some(popup) = self.bash.rect_for(history_area, input_area)
             && popup.contains(ratatui::layout::Position::new(column, row))
         {
+            if !matches!(kind, MouseKind::Drag) {
+                self.chat.update(ChatMessage::ScrollbarCancel);
+            }
             return None;
         }
         self.chat.update(ChatMessage::Mouse { kind, column, row });
@@ -3069,6 +3104,7 @@ mod tests {
 
     #[test]
     fn retry_countdown_is_red() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let buf = draw(&retry_screen(3, 1), 100, 24);
         let (y, text) = find_row(&buf, "Retry in");
         let col = text.find("connection reset").unwrap() as u16;
@@ -3541,6 +3577,7 @@ mod tests {
 
     #[test]
     fn turn_started_status_row_leads_with_the_initializing_spinner() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut screen = SessionScreen::new();
         screen.update(SessionMessage::TurnStarted {
             content: "hello".into(),

@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use ratatui::prelude::*;
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use ratatui_image::FontSize;
 use serde_json::Value;
 use shuvarie_core::tool_record::ToolRecord;
 use shuvarie_core::{DiagnosticInfo, Role};
 use shuvarie_db::{ReasoningSegment, StoredScroll, TextSegment};
 use shuvarie_llm::{AttachmentKind, FileChange, ShellStreams};
-use tui_scrollbar::{GlyphSet, ScrollBar, ScrollLengths};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::MouseKind;
@@ -25,14 +25,89 @@ use crate::tui::theme;
 /// Selection column bounds of one wrapped row.
 type WrapBounds = (Option<u16>, Option<u16>);
 
-/// Chat scrollbar glyphs: standard Unicode block elements only so every
-/// terminal font renders the thumb edge, with an invisible space track that
-/// keeps the gutter a bare column of chrome like the rest of the frame.
-const CHAT_GLYPHS: GlyphSet = GlyphSet {
-    track_vertical: ' ',
-    track_horizontal: ' ',
-    ..GlyphSet::unicode()
-};
+/// Chat scrollbar glyphs: a thin bar one column wide — a dimmed hairline
+/// track under a heavier thumb — with no arrow endcaps, so the gutter reads
+/// as quiet chrome like the rest of the frame.
+const BAR_TRACK: &str = "│";
+const BAR_THUMB: &str = "┃";
+
+/// How long the scrollbar lingers after the last scroll interaction before it
+/// fades out of the gutter. The gutter column stays reserved either way, so
+/// fading never re-wraps the history.
+const BAR_IDLE: Duration = Duration::from_secs(2);
+
+/// Auto-repeat while a track press is held: the first repeat waits this long
+/// (so a plain click pages exactly once), then the page repeats at this
+/// interval until the button is released or the view reaches the end.
+const BAR_REPEAT_DELAY: Duration = Duration::from_millis(400);
+const BAR_REPEAT_INTERVAL: Duration = Duration::from_millis(80);
+
+/// The bar's gutter: the last column of the history pane, when the content
+/// overflows the viewport and there are at least two rows to lay a track and a
+/// thumb on. `None` when there is nothing to scroll, which is also when the
+/// column stays bare chrome.
+fn bar_area(area: Rect, total: u32) -> Option<Rect> {
+    let viewport = u32::from(area.height);
+    (area.height >= 2 && total > viewport).then(|| Rect {
+        x: area.right().saturating_sub(1),
+        y: area.top(),
+        width: 1,
+        height: area.height,
+    })
+}
+
+/// Rounded integer division, the rounding the scrollbar widget places its
+/// thumb with.
+fn round_div(n: u64, d: u64) -> u64 {
+    (n + d / 2) / d
+}
+
+/// The thumb's rows on a track of `track` rows: `(start, len)`. This is the
+/// arithmetic [`bar_state`] feeds the widget, so the painted thumb and the
+/// drag hit test address the same rows.
+fn thumb_span(track: u32, viewport: u32, total: u32, offset: u32) -> (u32, u32) {
+    let track = u64::from(track);
+    let viewport = u64::from(viewport);
+    let total = u64::from(total);
+    let offset = u64::from(offset);
+    let len = round_div(viewport * track, total).clamp(1, track);
+    let start = round_div(offset * track, total).clamp(0, track - len);
+    (start as u32, len as u32)
+}
+
+/// The scroll offset that puts the thumb's top at `start`: the inverse of
+/// [`thumb_span`], exact at both ends, so dragging to the bottom lands on the
+/// last row and re-engages the bottom-follow.
+fn offset_for_thumb_start(start: u32, track: u32, viewport: u32, total: u32) -> u32 {
+    let max_scroll = total.saturating_sub(viewport);
+    let travel = track.saturating_sub(thumb_span(track, viewport, total, 0).1);
+    if travel == 0 {
+        return 0;
+    }
+    let n = u64::from(start.min(travel)) * u64::from(max_scroll);
+    round_div(n, u64::from(travel)) as u32
+}
+
+/// The chat scrollbar widget: thin, one column wide, in the active palette.
+fn chat_scrollbar() -> Scrollbar<'static> {
+    Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some(BAR_TRACK))
+        .thumb_symbol(BAR_THUMB)
+        .track_style(Style::new().fg(theme::text_muted()))
+        .thumb_style(Style::new().fg(theme::accent()))
+}
+
+/// The state [`chat_scrollbar`] paints from. `content_length` is one past the
+/// last scroll offset — the widget positions its thumb over that range — so
+/// its divisor (`max_position + viewport`) collapses to `total`, which is
+/// exactly what [`thumb_span`] divides by.
+fn bar_state(viewport: u32, total: u32, offset: u32) -> ScrollbarState {
+    ScrollbarState::new(total.saturating_sub(viewport) as usize + 1)
+        .position(offset as usize)
+        .viewport_content_length(viewport as usize)
+}
 
 /// One logical source row under the selection: which turn/segment/source
 /// row it came from, the wrapped rows it covers with their selection column
@@ -378,6 +453,33 @@ pub enum ChatMessage {
     /// still-running `ToolFinished` straggler — repaint their spinner-bearing
     /// segments in place without invalidating their caches.
     SpinnerUpdate,
+    /// The render loop's scrollbar wake: repeat a held track press, or repaint
+    /// the idle fade.
+    ScrollbarTick,
+    /// Cancel an in-flight scrollbar grab or held track press (the release
+    /// landed outside the history pane or an overlay swallowed it).
+    ScrollbarCancel,
+    /// The pointer is at a terminal cell (a motion report, or the location of
+    /// a press, drag, release or wheel event): the scrollbar reveals itself
+    /// while the pointer sits over its gutter.
+    Pointer {
+        column: u16,
+        row: u16,
+    },
+}
+
+/// Which way a held track press pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarPage {
+    Up,
+    Down,
+}
+
+/// A held track press: the direction it pages and when the next repeat is due.
+#[derive(Debug, Clone, Copy)]
+struct BarHold {
+    dir: BarPage,
+    next: Instant,
 }
 
 /// Viewport-relative scroll position. `sticky_bottom` tracks the streaming
@@ -386,13 +488,57 @@ pub enum ChatMessage {
 /// is the content-space position the last frame held the viewport top at
 /// (re-derived from `offset` every frame); it is what gets persisted for a
 /// session. `pending_anchor` holds a restored anchor awaiting its first
-/// frame, where it resolves into an `offset`.
+/// frame, where it resolves into an `offset`. `bar_touched` is when the
+/// scrollbar last reacted to the user — the bar shows for [`BAR_IDLE`] after
+/// — and `bar_grab` is an in-flight thumb drag: the row inside the thumb the
+/// pointer grabbed it at, so the thumb keeps its grip instead of jumping
+/// under the cursor. `bar_hold` is a track press being held: it pages once on
+/// the press and then repeats until release.
 #[derive(Debug, Default, Clone, Copy)]
 struct Scroll {
     offset: u32,
     sticky_bottom: bool,
     anchor: Option<(usize, u32)>,
     pending_anchor: Option<(usize, u32)>,
+    bar_touched: Option<Instant>,
+    bar_grab: Option<u32>,
+    bar_hold: Option<BarHold>,
+}
+
+impl Scroll {
+    /// Note a user scroll: the bar shows, and stays showing for [`BAR_IDLE`].
+    fn touch(&mut self) {
+        self.bar_touched = Some(Instant::now());
+    }
+
+    /// Whether scroll activity still keeps the bar on screen: while the thumb
+    /// is held or a track press is repeating, and until [`BAR_IDLE`] has
+    /// passed since the last scroll.
+    fn bar_awake(&self) -> bool {
+        self.bar_grab.is_some()
+            || self.bar_hold.is_some()
+            || self.bar_touched.is_some_and(|at| at.elapsed() < BAR_IDLE)
+    }
+
+    /// Page one screen toward `dir`, returning whether the view moved. The
+    /// page overlaps the previous one by one row so the line the click landed
+    /// past is still visible, and it clamps at both ends of the content.
+    fn page(&mut self, dir: BarPage, viewport: u32, total: u32) -> bool {
+        let before = self.offset;
+        let page = viewport.saturating_sub(1).max(1);
+        let max_scroll = total.saturating_sub(viewport);
+        match dir {
+            BarPage::Up => {
+                self.offset = self.offset.saturating_sub(page);
+                self.sticky_bottom = false;
+            }
+            BarPage::Down => {
+                self.offset = self.offset.saturating_add(page).min(max_scroll);
+                self.sticky_bottom = self.offset >= max_scroll;
+            }
+        }
+        self.offset != before
+    }
 }
 
 /// How [`Chat::apply_session`] seeds the viewport scroll: restore the
@@ -492,6 +638,10 @@ pub struct Chat {
     /// half-page scrolls measure against it; a scroll arriving before the
     /// first frame falls back to a single row.
     viewport: Cell<u32>,
+    /// The history pane's painted content height in rows, set by the last
+    /// `view`: the bar's geometry (and so its mouse hit test) measures against
+    /// it between frames.
+    total_height: Cell<u32>,
     env_rev: u64,
     /// Blocks the user left with their body rows expanded, addressed by
     /// `(turn, block)`: re-applied when an evicted turn re-materializes, so
@@ -515,6 +665,11 @@ pub struct Chat {
     /// copy-on-select hook the session consumes.
     pending_copy: Cell<bool>,
     history_rect: Cell<Rect>,
+    /// The last pointer cell the terminal reported (motion, or the cell of a
+    /// mouse event). The scrollbar shows while this sits over the bar's
+    /// gutter; `None` on terminals that send no motion reports, where the bar
+    /// is scroll-activity only.
+    pointer: Cell<Option<(u16, u16)>>,
     /// The live chat-search needle (`None` = no highlight). Kept outside the
     /// turn caches so per-keystroke updates never invalidate a render cache;
     /// the tint pass applies it to the painted frame instead.
@@ -599,10 +754,13 @@ impl Chat {
             stored_len: 0,
             scroll: RefCell::new(Scroll {
                 sticky_bottom: true,
+                // The bar is up for the first paint, then fades on its own.
+                bar_touched: Some(Instant::now()),
                 ..Scroll::default()
             }),
             width: Cell::new(0),
             viewport: Cell::new(0),
+            total_height: Cell::new(0),
             env_rev: 0,
             toggled: BTreeSet::new(),
             title_toggled: BTreeSet::new(),
@@ -612,6 +770,7 @@ impl Chat {
             last_click: RefCell::new(None),
             pending_copy: Cell::new(false),
             history_rect: Cell::new(Rect::default()),
+            pointer: Cell::new(None),
             search: RefCell::new(None),
             search_matches: Cell::new(0),
             media: MediaStore::new(FontSize::new(8, 16)),
@@ -899,6 +1058,8 @@ impl Chat {
                 scroll.sticky_bottom = true;
                 scroll.pending_anchor = None;
                 scroll.anchor = None;
+                scroll.bar_grab = None;
+                scroll.bar_hold = None;
             }
             ChatMessage::LspDiagnostics { path, diagnostics } => {
                 if diagnostics.is_empty() {
@@ -930,21 +1091,25 @@ impl Chat {
                 let mut scroll = self.scroll.borrow_mut();
                 scroll.offset = scroll.offset.saturating_sub(1);
                 scroll.sticky_bottom = false;
+                scroll.touch();
             }
             ChatMessage::ScrollDown => {
                 let mut scroll = self.scroll.borrow_mut();
                 scroll.offset = scroll.offset.saturating_add(1);
+                scroll.touch();
             }
             ChatMessage::ScrollHalfPageUp => {
                 let half = self.half_page();
                 let mut scroll = self.scroll.borrow_mut();
                 scroll.offset = scroll.offset.saturating_sub(half);
                 scroll.sticky_bottom = false;
+                scroll.touch();
             }
             ChatMessage::ScrollHalfPageDown => {
                 let half = self.half_page();
                 let mut scroll = self.scroll.borrow_mut();
                 scroll.offset = scroll.offset.saturating_add(half);
+                scroll.touch();
             }
             ChatMessage::Mouse { kind, column, row } => {
                 self.handle_mouse(kind, column, row);
@@ -960,7 +1125,41 @@ impl Chat {
                             scroll.offset = scroll.offset.saturating_add(1);
                         }
                     }
+                    scroll.touch();
                 }
+            }
+            ChatMessage::ScrollbarTick => {
+                let rect = self.history_rect.get();
+                let total = self.total_height.get();
+                let mut scroll = self.scroll.borrow_mut();
+                let Some(hold) = scroll.bar_hold else {
+                    return;
+                };
+                let now = Instant::now();
+                if now < hold.next {
+                    return;
+                }
+                let viewport = u32::from(rect.height);
+                if bar_area(rect, total).is_some() && scroll.page(hold.dir, viewport, total) {
+                    scroll.touch();
+                    scroll.bar_hold = Some(BarHold {
+                        dir: hold.dir,
+                        next: now + BAR_REPEAT_INTERVAL,
+                    });
+                } else {
+                    // Reached the end (or the bar is gone): stop repeating
+                    // until a fresh press.
+                    scroll.bar_hold = None;
+                    scroll.touch();
+                }
+            }
+            ChatMessage::ScrollbarCancel => {
+                let mut scroll = self.scroll.borrow_mut();
+                scroll.bar_grab = None;
+                scroll.bar_hold = None;
+            }
+            ChatMessage::Pointer { column, row } => {
+                self.pointer.set(Some((column, row)));
             }
             ChatMessage::ToggleLastTool => self.toggle_last_tool(),
             ChatMessage::SteeredQueued { content } => {
@@ -1136,6 +1335,7 @@ impl Chat {
         }
 
         let total: u32 = heights.iter().sum();
+        self.total_height.set(total);
         {
             let mut scroll = self.scroll.borrow_mut();
             if scroll.sticky_bottom {
@@ -1480,8 +1680,15 @@ impl Chat {
     }
 
     fn handle_mouse(&mut self, kind: MouseKind, column: u16, row: u16) {
+        if self.bar_mouse(kind, column, row) {
+            return;
+        }
         match kind {
             MouseKind::Down => {
+                let mut scroll = self.scroll.borrow_mut();
+                scroll.bar_grab = None;
+                scroll.bar_hold = None;
+                drop(scroll);
                 self.clear_selection();
                 self.dragging.set(false);
                 let Some(pos) = self.sel_pos_at(column, row) else {
@@ -1522,6 +1729,108 @@ impl Chat {
                 }
             }
         }
+    }
+
+    /// Scrollbar interaction, which owns the gutter column the history text
+    /// never paints in. A press on the thumb grabs it and the drag that follows
+    /// keeps it under the pointer (off the column too — a grab owns the pointer
+    /// until release); a press on the track pages toward the click and keeps
+    /// repeating while the button stays held; a press on a faded bar only wakes
+    /// it, so an invisible gutter never scrolls the view by surprise. `true`
+    /// when the event was the bar's, which keeps the selection pass out of the
+    /// gutter.
+    fn bar_mouse(&mut self, kind: MouseKind, column: u16, row: u16) -> bool {
+        let rect = self.history_rect.get();
+        let bar = bar_area(rect, self.total_height.get());
+        match kind {
+            MouseKind::Down => {
+                if !Self::in_gutter(rect, column, row) {
+                    return false;
+                }
+                let Some(bar) = bar else {
+                    // The content fits: the gutter is bare chrome, not text.
+                    let mut scroll = self.scroll.borrow_mut();
+                    scroll.bar_grab = None;
+                    scroll.bar_hold = None;
+                    return true;
+                };
+                let total = self.total_height.get();
+                let viewport = u32::from(rect.height);
+                let track = u32::from(bar.height);
+                let pointer = u32::from(row - bar.y);
+                let mut scroll = self.scroll.borrow_mut();
+                // The bar is awake when it is on screen: revealed by the
+                // hover the pointer is still doing, or by recent scroll
+                // activity. A press on a hidden bar only wakes it.
+                let awake = scroll.bar_awake() || self.bar_hovered();
+                scroll.touch();
+                scroll.bar_grab = None;
+                scroll.bar_hold = None;
+                if !awake {
+                    // The bar was faded: the press only brings it back.
+                    return true;
+                }
+                let (start, len) = thumb_span(track, viewport, total, scroll.offset);
+                if pointer >= start && pointer < start + len {
+                    scroll.bar_grab = Some(pointer - start);
+                } else {
+                    // Off the thumb: page toward the click, and repeat while
+                    // the button stays held.
+                    let dir = if pointer < start {
+                        BarPage::Up
+                    } else {
+                        BarPage::Down
+                    };
+                    if scroll.page(dir, viewport, total) {
+                        scroll.bar_hold = Some(BarHold {
+                            dir,
+                            next: Instant::now() + BAR_REPEAT_DELAY,
+                        });
+                    }
+                }
+                true
+            }
+            MouseKind::Drag => {
+                let mut scroll = self.scroll.borrow_mut();
+                let Some(grab) = scroll.bar_grab else {
+                    // A held track press keeps the pointer; otherwise the drag
+                    // may belong to a text selection.
+                    return scroll.bar_hold.is_some();
+                };
+                let Some(bar) = bar else {
+                    scroll.bar_grab = None;
+                    return true;
+                };
+                let total = self.total_height.get();
+                let viewport = u32::from(rect.height);
+                let track = u32::from(bar.height);
+                let pointer = u32::from(row.saturating_sub(bar.y)).min(track - 1);
+                scroll.offset =
+                    offset_for_thumb_start(pointer.saturating_sub(grab), track, viewport, total);
+                // Releasing bottom-follow is what makes the drag stick; landing
+                // on the last row re-engages it, exactly as the next frame's
+                // clamp would.
+                scroll.sticky_bottom = scroll.offset >= total.saturating_sub(viewport);
+                scroll.touch();
+                true
+            }
+            MouseKind::Up => {
+                let mut scroll = self.scroll.borrow_mut();
+                let grab = scroll.bar_grab.take().is_some();
+                let hold = scroll.bar_hold.take().is_some();
+                grab || hold
+            }
+        }
+    }
+
+    /// Whether a cell is inside the history pane's reserved gutter column —
+    /// the scrollbar's column, which no history text reaches.
+    fn in_gutter(rect: Rect, column: u16, row: u16) -> bool {
+        rect.width > 0
+            && rect.height > 0
+            && column + 1 == rect.right()
+            && row >= rect.y
+            && row < rect.y + rect.height
     }
 
     /// One row of auto-scroll when a drag reaches a viewport edge; the
@@ -1862,6 +2171,8 @@ impl Chat {
         self.title_toggled.clear();
         self.code_collapsed.clear();
         let mut scroll_state = self.scroll.borrow_mut();
+        scroll_state.bar_grab = None;
+        scroll_state.bar_hold = None;
         match scroll {
             ScrollInit::Restore => {
                 scroll_state.pending_anchor = None;
@@ -2402,26 +2713,51 @@ impl Chat {
         scroll_y: u32,
         content_height: u32,
     ) {
-        let content_len = content_height as usize;
-        let viewport_len = u32::from(area.height) as usize;
-        if area.height < 2 || content_len <= viewport_len {
+        let Some(bar_area) = bar_area(area, content_height) else {
+            return;
+        };
+        if !self.bar_visible() {
             return;
         }
-        let bar_area = Rect {
-            x: area.right().saturating_sub(1),
-            y: area.top(),
-            width: 1,
-            height: area.height,
-        };
-        let scrollbar = ScrollBar::vertical(ScrollLengths {
-            content_len,
-            viewport_len,
-        })
-        .offset(scroll_y as usize)
-        .glyph_set(CHAT_GLYPHS)
-        .track_style(Style::new())
-        .thumb_style(Style::new().fg(theme::accent()));
-        frame.render_widget(&scrollbar, bar_area);
+        let mut state = bar_state(u32::from(area.height), content_height, scroll_y);
+        frame.render_stateful_widget(chat_scrollbar(), bar_area, &mut state);
+    }
+
+    /// Whether the bar paints this frame: while the thumb is held or a track
+    /// press is repeating, while the pointer hovers its gutter, and for
+    /// [`BAR_IDLE`] after the last scroll. Time-driven, so the render loop
+    /// wakes on [`Chat::scrollbar_wake`] for the fade itself.
+    fn bar_visible(&self) -> bool {
+        self.bar_hovered() || self.scroll.borrow().bar_awake()
+    }
+
+    /// Whether the pointer is over the bar's gutter column, with something to
+    /// scroll — hovering a column with no bar reveals nothing.
+    fn bar_hovered(&self) -> bool {
+        let rect = self.history_rect.get();
+        bar_area(rect, self.total_height.get()).is_some()
+            && self
+                .pointer
+                .get()
+                .is_some_and(|(column, row)| Self::in_gutter(rect, column, row))
+    }
+
+    /// How long until the scrollbar's next timed event, for the render loop's
+    /// wake: the next repeat of a held track press, or the idle fade once
+    /// nothing is held. `None` when the loop can stay asleep — already hidden,
+    /// held mid-drag, hovered (the bar stays up while the pointer is on it),
+    /// or nothing to hide.
+    pub fn scrollbar_wake(&self) -> Option<Duration> {
+        let scroll = self.scroll.borrow();
+        if let Some(hold) = scroll.bar_hold {
+            return Some(hold.next.saturating_duration_since(Instant::now()));
+        }
+        if scroll.bar_grab.is_some() || self.bar_hovered() {
+            return None;
+        }
+        let left = BAR_IDLE.checked_sub(scroll.bar_touched?.elapsed())?;
+        bar_area(self.history_rect.get(), self.total_height.get())?;
+        (!left.is_zero()).then_some(left)
     }
 }
 
@@ -4078,6 +4414,9 @@ pub(crate) mod tests {
 
     #[test]
     fn scrollbar_thumb_reaches_track_bottom_when_scrolled_to_bottom() {
+        // The palette is process-wide: hold the lock so no other test's swap
+        // lands between the paint and the color assertions.
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "hi".into(),
@@ -4096,10 +4435,20 @@ pub(crate) mod tests {
         );
         assert_eq!(
             buf[(bar_x, 9)].symbol(),
-            "█",
+            BAR_THUMB,
             "thumb covers the last track row"
         );
-        assert_eq!(buf[(bar_x, 0)].symbol(), " ", "top of the track is empty");
+        assert_eq!(buf[(bar_x, 0)].symbol(), BAR_TRACK, "track above the thumb");
+        assert_eq!(
+            buf[(bar_x, 0)].fg,
+            theme::text_muted(),
+            "the track is dimmed"
+        );
+        assert_eq!(
+            buf[(bar_x, 9)].fg,
+            theme::accent(),
+            "the thumb carries the accent"
+        );
     }
 
     #[test]
@@ -4115,7 +4464,7 @@ pub(crate) mod tests {
         let bar_x = buf.area().width - 1;
         assert_eq!(
             buf[(bar_x, 0)].symbol(),
-            "█",
+            BAR_THUMB,
             "thumb hugs the top when fully scrolled up"
         );
         let bar_symbols: Vec<String> = (0..buf.area().height)
@@ -4135,7 +4484,7 @@ pub(crate) mod tests {
         });
         let buf = draw(&chat, 80, 12);
         assert!(
-            buf[(0, 0)].symbol() != "█",
+            buf[(0, 0)].symbol() != BAR_THUMB,
             "no scrollbar at the top row of the track"
         );
         let row_text: String = (0..60).map(|x| buf[(x, 1)].symbol().to_string()).collect();
@@ -4143,6 +4492,571 @@ pub(crate) mod tests {
             row_text.contains("prompt number 0"),
             "top row shows the first prompt, got: {row_text:?}"
         );
+    }
+
+    #[test]
+    fn scrollbar_fades_after_idle_and_returns_on_scroll() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        chat.scroll.borrow_mut().bar_touched = Some(Instant::now());
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        assert_eq!(buf[(bar_x, 0)].symbol(), BAR_THUMB, "bar up while live");
+
+        // Idle past the fade window: the gutter goes bare, the reserved column
+        // stays so the history does not re-wrap.
+        chat.scroll.borrow_mut().bar_touched =
+            Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+        let buf = draw(&chat, 80, 10);
+        for row in 0..10 {
+            assert_eq!(
+                buf[(bar_x, row)].symbol(),
+                " ",
+                "row {row} bare after the idle fade"
+            );
+        }
+        assert!(chat.scrollbar_wake().is_none(), "nothing left to wake for");
+
+        // Any scroll brings it back, and arms the fade's wake again.
+        chat.update(ChatMessage::ScrollUp);
+        let buf = draw(&chat, 80, 10);
+        assert!(
+            (0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
+            "scrolling wakes the bar"
+        );
+        assert!(
+            chat.scrollbar_wake().is_some(),
+            "the fade still needs its wake"
+        );
+    }
+
+    #[test]
+    fn scrollbar_shows_while_the_pointer_hovers_the_gutter() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        chat.scroll.borrow_mut().bar_touched =
+            Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        assert!(!(0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB));
+        assert!(chat.scrollbar_wake().is_none(), "idle bar stays hidden");
+
+        // Moving onto the gutter reveals the bar without any scrolling, and
+        // holds it there for as long as the pointer sits on it.
+        chat.update(ChatMessage::Pointer {
+            column: bar_x,
+            row: 4,
+        });
+        let buf = draw(&chat, 80, 10);
+        assert!(
+            (0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
+            "hovering the gutter reveals the bar"
+        );
+        assert!(
+            (0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_TRACK),
+            "the track shows alongside the thumb"
+        );
+        assert!(
+            chat.scrollbar_wake().is_none(),
+            "a hovered bar does not need a fade wake"
+        );
+
+        // Leaving the gutter hides it again: hover is the only thing keeping
+        // it up, since the idle window has long passed.
+        chat.update(ChatMessage::Pointer { column: 10, row: 4 });
+        let buf = draw(&chat, 80, 10);
+        assert!(
+            !(0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
+            "leaving the gutter fades the bar"
+        );
+    }
+
+    #[test]
+    fn hover_reveals_a_bar_that_answers_a_press() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        for _ in 0..6000 {
+            chat.update(ChatMessage::ScrollUp);
+        }
+        chat.scroll.borrow_mut().bar_touched =
+            Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        assert_eq!(chat.scroll.borrow().offset, 0, "scrolled to the top");
+
+        // The hover reveals the bar, so a press on the track below the thumb
+        // pages instead of only waking it.
+        chat.update(ChatMessage::Pointer {
+            column: bar_x,
+            row: 9,
+        });
+        draw(&chat, 80, 10);
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 9,
+        });
+        assert!(
+            chat.scroll.borrow().offset > 0,
+            "a hover-revealed bar answers the press"
+        );
+        assert!(
+            chat.scroll.borrow().bar_hold.is_some(),
+            "and the press arms its repeat"
+        );
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Up,
+            column: bar_x,
+            row: 9,
+        });
+        assert!(chat.scroll.borrow().bar_hold.is_none());
+    }
+
+    #[test]
+    fn hover_reveals_no_bar_when_the_content_fits() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(1),
+        });
+        let buf = draw(&chat, 80, 20);
+        let bar_x = buf.area().width - 1;
+        chat.update(ChatMessage::Pointer {
+            column: bar_x,
+            row: 4,
+        });
+        let buf = draw(&chat, 80, 20);
+        for row in 0..20 {
+            assert_eq!(
+                buf[(bar_x, row)].symbol(),
+                " ",
+                "row {row}: nothing to scroll, nothing to reveal"
+            );
+        }
+    }
+
+    #[test]
+    fn scrollbar_thumb_drag_scrolls_the_view() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        for _ in 0..6000 {
+            chat.update(ChatMessage::ScrollUp);
+        }
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        assert_eq!(chat.scroll.borrow().offset, 0, "scrolled to the top");
+        assert_eq!(buf[(bar_x, 0)].symbol(), BAR_THUMB, "thumb at the top");
+
+        // Press the thumb, drag it to the bottom row, release.
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 0,
+        });
+        assert!(
+            chat.scroll.borrow().bar_grab.is_some(),
+            "a press on the thumb grabs it"
+        );
+        assert!(
+            chat.selection.borrow().is_none(),
+            "the gutter never starts a text selection"
+        );
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Drag,
+            column: bar_x,
+            row: 9,
+        });
+        assert!(
+            chat.scroll.borrow().offset > 0,
+            "dragging the thumb down scrolls the view"
+        );
+        let buf = draw(&chat, 80, 10);
+        assert_eq!(
+            buf[(bar_x, 9)].symbol(),
+            BAR_THUMB,
+            "the thumb ends under the pointer at the track bottom"
+        );
+        assert!(
+            chat.scroll.borrow().sticky_bottom,
+            "dragging to the last row re-engages the bottom follow"
+        );
+
+        // A grab owns the pointer past the column's edge too.
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Drag,
+            column: 10,
+            row: 0,
+        });
+        assert_eq!(chat.scroll.borrow().offset, 0, "dragged back to the top");
+        assert!(
+            !chat.scroll.borrow().sticky_bottom,
+            "dragging off the bottom releases the follow"
+        );
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Up,
+            column: bar_x,
+            row: 0,
+        });
+        assert!(
+            chat.scroll.borrow().bar_grab.is_none(),
+            "release ends the drag"
+        );
+    }
+
+    #[test]
+    fn scrollbar_track_click_pages_toward_the_click() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        let viewport = 10u32;
+        let total = chat.total_height.get();
+        let max_scroll = total - viewport;
+        let page = viewport - 1;
+
+        // Park the thumb mid-track with the track showing on both sides.
+        {
+            let mut scroll = chat.scroll.borrow_mut();
+            scroll.sticky_bottom = false;
+            scroll.offset = max_scroll / 2;
+        }
+        let buf = draw(&chat, 80, 10);
+        let (start, len) = thumb_span(viewport, viewport, total, max_scroll / 2);
+        assert!(
+            start > 0 && start + len < viewport,
+            "thumb parked mid-track, got {start}+{len}"
+        );
+        assert_eq!(buf[(bar_x, start as u16)].symbol(), BAR_THUMB);
+
+        // A click below the thumb pages down.
+        let before = chat.scroll.borrow().offset;
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 9,
+        });
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            (before + page).min(max_scroll),
+            "a click below the thumb pages down"
+        );
+
+        // A click above it pages back up and releases the bottom follow.
+        let buf = draw(&chat, 80, 10);
+        let thumb_row = (0..10)
+            .find(|row| buf[(bar_x, *row)].symbol() == BAR_THUMB)
+            .expect("thumb painted");
+        assert!(thumb_row > 0, "the track shows above the thumb");
+        let before = chat.scroll.borrow().offset;
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 0,
+        });
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            before.saturating_sub(page),
+            "a click above the thumb pages up"
+        );
+        assert!(
+            !chat.scroll.borrow().sticky_bottom,
+            "paging up releases the follow"
+        );
+    }
+
+    /// Force the held track press's repeat deadline into the past, then deliver
+    /// the render loop's scrollbar wake.
+    fn force_repeat(chat: &mut Chat) {
+        let mut scroll = chat.scroll.borrow_mut();
+        let hold = scroll.bar_hold.as_mut().expect("a held track press");
+        hold.next = Instant::now() - Duration::from_millis(1);
+        drop(scroll);
+        chat.update(ChatMessage::ScrollbarTick);
+    }
+
+    #[test]
+    fn scrollbar_track_hold_repeats_the_click_until_release() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        let viewport = 10u32;
+        let total = chat.total_height.get();
+        let max_scroll = total - viewport;
+        let page = viewport - 1;
+        {
+            let mut scroll = chat.scroll.borrow_mut();
+            scroll.sticky_bottom = false;
+            scroll.offset = max_scroll / 2;
+        }
+        draw(&chat, 80, 10);
+
+        // Press below the thumb: pages once and arms the repeat.
+        let before = chat.scroll.borrow().offset;
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 9,
+        });
+        let after_press = chat.scroll.borrow().offset;
+        assert_eq!(
+            after_press,
+            (before + page).min(max_scroll),
+            "the press itself pages once"
+        );
+        assert_eq!(
+            chat.scroll.borrow().bar_hold.expect("hold armed").dir,
+            BarPage::Down
+        );
+        let wake = chat.scrollbar_wake().expect("repeat wake armed");
+        assert!(
+            wake <= BAR_REPEAT_DELAY,
+            "the first repeat waits the press delay, got {wake:?}"
+        );
+
+        // A tick before the deadline leaves the view where it is.
+        chat.update(ChatMessage::ScrollbarTick);
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            after_press,
+            "a tick before the delay does not page"
+        );
+        // A drag event while holding is consumed by the bar and does not
+        // disturb the repeat.
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Drag,
+            column: bar_x,
+            row: 5,
+        });
+        assert_eq!(chat.scroll.borrow().offset, after_press);
+        assert!(chat.scroll.borrow().bar_hold.is_some());
+
+        // Once the deadline passes, the wake repeats the page.
+        force_repeat(&mut chat);
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            (after_press + page).min(max_scroll),
+            "holding repeats the click action"
+        );
+        assert!(
+            chat.scroll.borrow().bar_hold.is_some(),
+            "the hold keeps repeating"
+        );
+
+        // Releasing stops the repeat and clears the hold.
+        let held = chat.scroll.borrow().offset;
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Up,
+            column: bar_x,
+            row: 9,
+        });
+        assert!(
+            chat.scroll.borrow().bar_hold.is_none(),
+            "release ends the hold"
+        );
+        chat.update(ChatMessage::ScrollbarTick);
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            held,
+            "a released press no longer repeats"
+        );
+    }
+
+    #[test]
+    fn scrollbar_track_hold_pages_up_and_stops_at_the_end() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        let viewport = 10u32;
+        let total = chat.total_height.get();
+        let max_scroll = total - viewport;
+        let page = viewport - 1;
+        {
+            let mut scroll = chat.scroll.borrow_mut();
+            scroll.sticky_bottom = false;
+            scroll.offset = max_scroll / 2;
+        }
+        let buf = draw(&chat, 80, 10);
+        let (start, _) = thumb_span(viewport, viewport, total, max_scroll / 2);
+        assert!(start > 0, "track shows above the thumb");
+        assert_eq!(buf[(bar_x, 0)].symbol(), BAR_TRACK);
+
+        // Press above the thumb: pages up and holds up.
+        let before = chat.scroll.borrow().offset;
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 0,
+        });
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            before.saturating_sub(page),
+            "pressing above the thumb pages up"
+        );
+        assert_eq!(
+            chat.scroll.borrow().bar_hold.expect("hold armed").dir,
+            BarPage::Up
+        );
+        assert!(
+            !chat.scroll.borrow().sticky_bottom,
+            "holding up keeps the follow released"
+        );
+
+        // Repeating walks all the way to the top and then stops on its own.
+        for _ in 0..1000 {
+            if chat.scroll.borrow().bar_hold.is_none() {
+                break;
+            }
+            force_repeat(&mut chat);
+        }
+        assert_eq!(chat.scroll.borrow().offset, 0, "repeats to the top");
+        assert!(
+            chat.scroll.borrow().bar_hold.is_none(),
+            "the repeat stops once the view cannot move further"
+        );
+        let after = chat.scroll.borrow().offset;
+        chat.update(ChatMessage::ScrollbarTick);
+        assert_eq!(chat.scroll.borrow().offset, after);
+    }
+
+    #[test]
+    fn scrollbar_cancel_ends_a_held_track_press() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        let total = chat.total_height.get();
+        let max_scroll = total - 10;
+        {
+            let mut scroll = chat.scroll.borrow_mut();
+            scroll.sticky_bottom = false;
+            scroll.offset = max_scroll / 2;
+        }
+        draw(&chat, 80, 10);
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 9,
+        });
+        assert!(chat.scroll.borrow().bar_hold.is_some());
+        let held = chat.scroll.borrow().offset;
+        chat.update(ChatMessage::ScrollbarCancel);
+        assert!(
+            chat.scroll.borrow().bar_hold.is_none(),
+            "cancel ends the held press"
+        );
+        chat.update(ChatMessage::ScrollbarTick);
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            held,
+            "a cancelled press never repeats"
+        );
+    }
+
+    #[test]
+    fn press_on_a_faded_bar_only_wakes_it() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        for _ in 0..6000 {
+            chat.update(ChatMessage::ScrollUp);
+        }
+        draw(&chat, 80, 10);
+        chat.scroll.borrow_mut().bar_touched =
+            Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+        let buf = draw(&chat, 80, 10);
+        let bar_x = buf.area().width - 1;
+        assert_eq!(buf[(bar_x, 9)].symbol(), " ", "the bar has faded");
+
+        chat.update(ChatMessage::Mouse {
+            kind: MouseKind::Down,
+            column: bar_x,
+            row: 9,
+        });
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            0,
+            "a faded bar does not scroll the view under a click"
+        );
+        assert!(
+            chat.selection.borrow().is_none(),
+            "and the gutter never starts a selection either"
+        );
+        let buf = draw(&chat, 80, 10);
+        assert!(
+            (0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
+            "the press wakes the bar"
+        );
+    }
+
+    #[test]
+    fn thumb_span_matches_the_painted_scrollbar() {
+        // The drag hit test and the widget must agree row for row, or a drag
+        // lands where the thumb is not.
+        for (total, viewport) in [(12u32, 2u16), (47, 5), (200, 10), (1000, 24)] {
+            let viewport = u32::from(viewport);
+            let max_scroll = total - viewport;
+            for step in 0..=8 {
+                let offset = max_scroll * step / 8;
+                let area = Rect::new(0, 0, 1, viewport as u16);
+                let mut buf = Buffer::empty(area);
+                let mut state = bar_state(viewport, total, offset);
+                chat_scrollbar().render(area, &mut buf, &mut state);
+                let painted: Vec<u32> = (0..viewport)
+                    .filter(|row| buf[(0, *row as u16)].symbol() == BAR_THUMB)
+                    .collect();
+                let (start, len) = thumb_span(viewport, viewport, total, offset);
+                assert_eq!(
+                    painted,
+                    (start..start + len).collect::<Vec<_>>(),
+                    "total={total} viewport={viewport} offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thumb_geometry_is_exact_at_both_ends() {
+        for (total, viewport) in [(12u32, 2u32), (47, 5), (200, 10), (1000, 24)] {
+            let max_scroll = total - viewport;
+            let track = viewport;
+            let len = thumb_span(track, viewport, total, 0).1;
+            let travel = track - len;
+            assert_eq!(offset_for_thumb_start(0, track, viewport, total), 0);
+            assert_eq!(
+                offset_for_thumb_start(travel, track, viewport, total),
+                max_scroll,
+                "the thumb's last row is the last scroll offset"
+            );
+            let mut previous = 0;
+            for start in 0..=travel {
+                let offset = offset_for_thumb_start(start, track, viewport, total);
+                assert!(offset >= previous, "offsets rise with the thumb");
+                previous = offset;
+                let (painted, painted_len) = thumb_span(track, viewport, total, offset);
+                assert!(
+                    painted + painted_len <= track,
+                    "total={total}: thumb overruns the track"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4341,6 +5255,7 @@ pub(crate) mod tests {
 
     #[test]
     fn click_toggles_tool_block() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "check".into(),
@@ -4537,6 +5452,7 @@ pub(crate) mod tests {
 
     #[test]
     fn small_drag_is_a_click_without_selection() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "check".into(),
@@ -4742,6 +5658,7 @@ pub(crate) mod tests {
 
     #[test]
     fn overlay_tints_boundary_row_at_screen_offset() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "alpha beta gamma".into(),
@@ -4776,6 +5693,7 @@ pub(crate) mod tests {
 
     #[test]
     fn overlay_tints_interior_rows_full_width_at_screen_offset() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "alpha beta gamma\nsecond row here".into(),
@@ -4818,6 +5736,7 @@ pub(crate) mod tests {
 
     #[test]
     fn overlay_tints_only_the_selected_turn() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "first turn".into(),
@@ -4858,6 +5777,7 @@ pub(crate) mod tests {
 
     #[test]
     fn overlay_tints_selection_cells() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "alpha beta gamma".into(),
@@ -5573,6 +6493,7 @@ pub(crate) mod tests {
 
     #[test]
     fn search_tints_needle_cells_in_painted_rows() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut session = shuvarie_core::Session::new();
         session.push_user("alpha needle gamma");
         session.push_assistant("delta epsilon");
@@ -5613,6 +6534,7 @@ pub(crate) mod tests {
 
     #[test]
     fn search_tint_counts_only_visible_rows() {
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut session = shuvarie_core::Session::new();
         for i in 0..40 {
             session.push_user(format!("needle turn {i}"));

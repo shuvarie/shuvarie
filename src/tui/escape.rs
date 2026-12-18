@@ -81,12 +81,14 @@ pub const REQUEST_MODIFY_OTHER_KEYS_LEVEL2: Csi = Csi::Mode(Mode::XtermKeyMode {
 // kitty flag pop on exit.
 pub const RESET_MODIFY_OTHER_KEYS: &str = "\x1b[>4n";
 
-// Enable button-event mouse tracking (mode 1002: press/release/drag) with SGR
-// extended coordinates (mode 1006). Termina parses the reports into
-// `Event::Mouse`; terminals that don't support the modes ignore the sequence
-// and mouse input simply never arrives.
+// Enable any-event mouse tracking (mode 1003: press/release/drag plus plain
+// motion while no button is down) with SGR extended coordinates (mode 1006).
+// Motion reports are what the chat scrollbar's hover reveal rides on; presses,
+// drags and releases arrive under the same mode. Termina parses the reports
+// into `Event::Mouse`; terminals that don't support the modes ignore the
+// sequence and mouse input simply never arrives.
 pub const ENABLE_MOUSE: Csi = Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-    DecPrivateModeCode::ButtonEventMouse,
+    DecPrivateModeCode::AnyEventMouse,
 )));
 
 pub const ENABLE_SGR_MOUSE: Csi = Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
@@ -94,7 +96,7 @@ pub const ENABLE_SGR_MOUSE: Csi = Csi::Mode(Mode::SetDecPrivateMode(DecPrivateMo
 )));
 
 pub const DISABLE_MOUSE: Csi = Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
-    DecPrivateModeCode::ButtonEventMouse,
+    DecPrivateModeCode::AnyEventMouse,
 )));
 
 pub const DISABLE_SGR_MOUSE: Csi = Csi::Mode(Mode::ResetDecPrivateMode(DecPrivateMode::Code(
