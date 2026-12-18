@@ -7,6 +7,9 @@
 //! apply, and restore. What the startup probe learned about the terminal's own
 //! background lives here too, so the session page can cover it when the
 //! terminal and the theme disagree about light and dark ([`session_cover`]).
+//! That background follows the terminal while the run is live: theme reports
+//! (mode 2031 notifications) and OSC 11 color reports land here through
+//! [`record_scheme`], and the caller re-resolves auto themes for a new mode.
 
 use std::io::Write;
 use std::sync::RwLock;
@@ -28,7 +31,7 @@ static ACTIVE: RwLock<ThemeColors> = RwLock::new(ThemeColors::faerun());
 
 /// The terminal's own background as the startup probe found it
 /// ([`detect_variant`] records it): the session page's cover is mixed against
-/// it.
+/// it. Live scheme reports ([`record_scheme`]) update it during the run.
 static TERMINAL: RwLock<TerminalBackground> = RwLock::new(TerminalBackground::DARK);
 
 /// Installs the resolved theme for this run: every palette access below
@@ -95,6 +98,7 @@ impl TestPage {
             TerminalBackground {
                 variant,
                 reported: None,
+                mode_reported: false,
             },
         )
     }
@@ -368,12 +372,19 @@ const DETECT_TIMEOUT: Duration = Duration::from_millis(250);
 /// in, and the color it reported when it answered the query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TerminalBackground {
-    /// The mode the background falls in, by relative luminance.
+    /// The mode the terminal is in: the declared one from a theme report, or
+    /// else the mode the reported background falls in by relative luminance.
     variant: ThemeVariant,
 
     /// The color the terminal reported; `None` when detection had to guess,
     /// leaving [`Self::color`] to answer the mode's nominal background.
     reported: Option<Rgb>,
+
+    /// Whether the terminal itself declared its mode (a `CSI ?997` theme
+    /// report). A declaration outranks the luminance of a later OSC 11
+    /// background color, which only refreshes the tone the cover mixes
+    /// against.
+    mode_reported: bool,
 }
 
 impl TerminalBackground {
@@ -382,6 +393,7 @@ impl TerminalBackground {
     const DARK: Self = Self {
         variant: ThemeVariant::Dark,
         reported: None,
+        mode_reported: false,
     };
 
     /// A terminal that answered the query with `rgb`.
@@ -389,6 +401,7 @@ impl TerminalBackground {
         Self {
             variant: luminance_variant(rgb.0, rgb.1, rgb.2),
             reported: Some(rgb),
+            mode_reported: false,
         }
     }
 
@@ -400,6 +413,53 @@ impl TerminalBackground {
             ThemeVariant::Light => ThemeColors::faerun_light().bg,
         })
     }
+}
+
+/// What the terminal reported about its color scheme: a mode report from the
+/// mode 2031 notification (`CSI ?997;1n` dark, `CSI ?997;2n` light), or an
+/// OSC 11 background color report (the answer to a query, or an unsolicited
+/// palette notification).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemeReport {
+    Mode(ThemeVariant),
+    Background(Rgb),
+}
+
+/// Records a terminal color-scheme report, returning the new mode when the
+/// terminal's mode changed — the point at which auto-resolved themes repaint.
+///
+/// A mode report is the terminal declaring its scheme, so it is authoritative
+/// and stays so for later background reports: a light terminal with an
+/// unusually dark background still counts as light. Without a declaration (a
+/// terminal that only answers OSC 11), a background color decides the mode by
+/// luminance. A same-mode background report only refreshes the stored color —
+/// the tone [`session_cover`] mixes against — while a mode flip drops the old
+/// color, which belonged to the other mode.
+pub fn record_scheme(report: SchemeReport) -> Option<ThemeVariant> {
+    let mut terminal = TERMINAL.write().expect("terminal background lock");
+    let previous = *terminal;
+    let next = match report {
+        SchemeReport::Mode(variant) => TerminalBackground {
+            variant,
+            reported: if previous.variant == variant {
+                previous.reported
+            } else {
+                None
+            },
+            mode_reported: true,
+        },
+        SchemeReport::Background(rgb) => TerminalBackground {
+            variant: if previous.mode_reported {
+                previous.variant
+            } else {
+                luminance_variant(rgb.0, rgb.1, rgb.2)
+            },
+            reported: Some(rgb),
+            mode_reported: previous.mode_reported,
+        },
+    };
+    *terminal = next;
+    (next.variant != previous.variant).then_some(next.variant)
 }
 
 /// Asks the terminal for its background color (OSC 11) and maps the answer to
@@ -580,5 +640,68 @@ mod tests {
         // as the dark page's.
         let _page = TestPage::guessed(ThemeColors::faerun_light(), ThemeVariant::Dark);
         assert_close(channels(session_cover()), (213, 209, 202));
+    }
+
+    #[test]
+    fn a_theme_report_flips_the_mode_and_keeps_a_same_mode_color() {
+        let _page = TestPage::new(ThemeColors::faerun(), (12, 12, 14));
+        assert_eq!(
+            record_scheme(SchemeReport::Mode(ThemeVariant::Dark)),
+            None,
+            "a report matching the recorded mode changes nothing"
+        );
+        assert_eq!(
+            record_scheme(SchemeReport::Mode(ThemeVariant::Light)),
+            Some(ThemeVariant::Light)
+        );
+        let terminal = *TERMINAL.read().expect("terminal background lock");
+        assert_eq!(terminal.reported, None, "the old mode's color is dropped");
+        assert!(terminal.mode_reported);
+
+        // The OSC 11 answer after the report refreshes the tone, and a
+        // same-mode report keeps it.
+        assert_eq!(
+            record_scheme(SchemeReport::Background((250, 246, 238))),
+            None
+        );
+        assert_eq!(record_scheme(SchemeReport::Mode(ThemeVariant::Light)), None);
+        let terminal = *TERMINAL.read().expect("terminal background lock");
+        assert_eq!(
+            terminal.reported,
+            Some((250, 246, 238)),
+            "a same-mode report keeps the reported color"
+        );
+
+        assert_eq!(
+            record_scheme(SchemeReport::Mode(ThemeVariant::Dark)),
+            Some(ThemeVariant::Dark)
+        );
+        assert_eq!(
+            TERMINAL.read().expect("terminal background lock").reported,
+            None,
+            "flipping back drops the color that belonged to light"
+        );
+    }
+
+    #[test]
+    fn a_background_report_decides_the_mode_only_without_a_theme_report() {
+        // A terminal that only answers OSC 11: luminance decides the mode.
+        let _page = TestPage::new(ThemeColors::faerun(), (12, 12, 14));
+        assert_eq!(
+            record_scheme(SchemeReport::Background((255, 255, 255))),
+            Some(ThemeVariant::Light)
+        );
+
+        // Once the terminal declared its mode, a background color only
+        // refreshes the tone: even a dark-looking background stays light.
+        assert_eq!(record_scheme(SchemeReport::Mode(ThemeVariant::Light)), None);
+        assert_eq!(
+            record_scheme(SchemeReport::Background((10, 10, 10))),
+            None,
+            "the declared mode outranks the color's luminance"
+        );
+        let terminal = *TERMINAL.read().expect("terminal background lock");
+        assert_eq!(terminal.variant, ThemeVariant::Light);
+        assert_eq!(terminal.reported, Some((10, 10, 10)));
     }
 }

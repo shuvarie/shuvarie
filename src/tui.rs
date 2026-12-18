@@ -266,7 +266,6 @@ pub async fn run_tui(
     let reader = term.event_reader();
     let detected = self::theme::detect_variant(&mut term, &reader);
     let theme = theme_set.resolve(config.ui.theme.as_deref(), detected);
-    let theme_choices = theme_set.choices(detected);
     let event_stream = EventStream::new(reader.clone(), |_| true);
 
     let window = term.get_dimensions()?;
@@ -316,7 +315,8 @@ pub async fn run_tui(
         ui,
         codemode::CodemodePrefs::from_config(&config.codemode),
         theme,
-        theme_choices,
+        theme_set,
+        detected,
         config.registries.clone(),
         connections,
         core.cmd_tx.clone(),
@@ -701,8 +701,9 @@ fn arm_peak_wake(
 
 /// Apply a mapped message, recording a quit request on `AppEffect::Quit`,
 /// writing `AppEffect::CopyToClipboard` as OSC 52 (the render loop owns the
-/// terminal), and launching the browser for `AppEffect::OpenBrowser`. The
-/// queued notifications are drained afterwards.
+/// terminal), re-querying the background color for
+/// `AppEffect::QueryBackground`, and launching the browser for
+/// `AppEffect::OpenBrowser`. The queued notifications are drained afterwards.
 /// Applies a mapped message and returns whether the app changed.
 ///
 /// Effects the App can carry out are handled here, because the loop owns the
@@ -723,6 +724,10 @@ fn apply_msg(
                 let _ = terminal.flush();
             }
             Some(AppEffect::OpenBrowser(url)) => auth::open_in_browser(&url),
+            Some(AppEffect::QueryBackground) => {
+                let _ = write!(terminal, "{}", escape::query_background_color());
+                let _ = terminal.flush();
+            }
             Some(effect @ (AppEffect::SpawnTab { .. } | AppEffect::CloseTab { .. })) => {
                 deferred.push(effect)
             }
@@ -767,12 +772,13 @@ fn sync_window_title<W: io::Write>(
 fn init_terminal(terminal: &mut PlatformTerminal) -> io::Result<()> {
     write!(
         terminal,
-        "{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}",
         escape::ENTER_ALTERNATE_SCREEN,
         escape::ENABLE_MOUSE,
         escape::ENABLE_SGR_MOUSE,
         escape::ENABLE_KITTY_KEYBOARD,
         escape::ENABLE_BRACKETED_PASTE,
+        escape::ENABLE_THEME_NOTIFICATIONS,
         escape::push_window_title()
     )?;
     terminal.flush()?;
@@ -785,7 +791,7 @@ fn deinit_terminal(
 ) -> io::Result<()> {
     write!(
         terminal,
-        "{}{}{}{}{}{}{}",
+        "{}{}{}{}{}{}{}{}",
         escape::DISABLE_KITTY_KEYBOARD,
         if reset_modify_other_keys {
             escape::RESET_MODIFY_OTHER_KEYS
@@ -795,6 +801,7 @@ fn deinit_terminal(
         escape::DISABLE_SGR_MOUSE,
         escape::DISABLE_MOUSE,
         escape::DISABLE_BRACKETED_PASTE,
+        escape::DISABLE_THEME_NOTIFICATIONS,
         escape::EXIT_ALTERNATE_SCREEN,
         escape::pop_window_title()
     )?;
@@ -1058,6 +1065,18 @@ mod tests {
         );
         assert_eq!(escape::RESET_MODIFY_OTHER_KEYS, "\x1b[>4n");
         assert_eq!(escape::QUERY_CELL_SIZE_PX.to_string(), "\x1b[16t");
+    }
+
+    #[test]
+    fn theme_notifications_toggle_the_contour_mode() {
+        assert_eq!(
+            escape::ENABLE_THEME_NOTIFICATIONS.to_string(),
+            "\x1b[?2031h"
+        );
+        assert_eq!(
+            escape::DISABLE_THEME_NOTIFICATIONS.to_string(),
+            "\x1b[?2031l"
+        );
     }
 
     #[test]

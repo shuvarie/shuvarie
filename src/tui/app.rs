@@ -7,8 +7,10 @@ use ratatui::prelude::*;
 use shuvarie_core::catalog::RegistrySource;
 use shuvarie_core::{
     Connections, DEFAULT_NOTIFY_ERROR_SOUNDS, DEFAULT_NOTIFY_SOUNDS, DetectedProvider,
-    Event as CoreEvent, Model, NotifyPrefs, RegistriesConfig, UiPrefs,
+    Event as CoreEvent, Model, NotifyPrefs, RegistriesConfig, ThemeSet, ThemeVariant, UiPrefs,
 };
+use termina::escape::csi::{Csi, Mode, ThemeMode};
+use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
 use termina::event::{KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use termina::{Event as TermEvent, PlatformTerminal};
 use tokio::sync::mpsc::Sender;
@@ -295,6 +297,10 @@ pub enum AppMessage {
     /// label.
     BranchChanged,
     PickerRefresh,
+    /// The terminal reported its color scheme: a theme mode report (mode 2031
+    /// notification) or an OSC 11 background color report. Auto-resolved
+    /// themes repaint for a new mode and the session cover follows the tone.
+    TerminalScheme(theme::SchemeReport),
 }
 
 impl AppMessage {
@@ -334,6 +340,10 @@ pub enum AppEffect {
         body: Option<String>,
         sounds: Vec<PathBuf>,
     },
+    /// Ask the terminal for its background color (OSC 11): sent after a theme
+    /// mode report, which names only dark or light, so the session cover mixes
+    /// against the terminal's exact new tone.
+    QueryBackground,
 }
 
 pub struct App {
@@ -413,6 +423,10 @@ pub struct App {
     current_scene: Option<String>,
     /// Every selectable theme for the picker (the unset default first).
     theme_choices: Vec<shuvarie_core::ThemeChoice>,
+    /// The merged theme definitions (built-ins plus `themes { … }` and
+    /// `themes.d`), kept so auto-resolved themes can be re-resolved when the
+    /// terminal's color scheme changes.
+    theme_set: ThemeSet,
     /// The current `ui.theme` pref (`None` = the unset default).
     current_theme_pref: Option<String>,
     /// The palette painted before the picker opened, restored on cancel.
@@ -657,13 +671,15 @@ impl App {
         ui: UiPrefs,
         codemode_prefs: CodemodePrefs,
         theme: shuvarie_core::ResolvedTheme,
-        theme_choices: Vec<shuvarie_core::ThemeChoice>,
+        theme_set: ThemeSet,
+        detected: ThemeVariant,
         registries: RegistriesConfig,
         connections: Connections,
         cmd_tx: Sender<shuvarie_core::Command>,
         viewport_cols: u16,
         workspace: WorkspaceInfo,
     ) -> Self {
+        let theme_choices = theme_set.choices(detected);
         let mut welcome = Welcome::new();
         if !shuvarie_core::catalog::has_connected_providers(&connections) {
             welcome.open();
@@ -773,6 +789,7 @@ impl App {
             media_view: MediaViewer::new(image_cell, image_protocol),
             screensaver: Screensaver::new(),
             theme_choices,
+            theme_set,
             current_theme_pref,
             theme_backup: None,
             warning,
@@ -1572,6 +1589,24 @@ impl App {
 
                     self.session.map_event(&key).map(AppMessage::Session)
                 }
+                // A theme report (mode 2031 notification) or an OSC 11
+                // background color report: the terminal's color scheme changed
+                // under the run. `update` decides whether it means a repaint.
+                TermEvent::Csi(Csi::Mode(Mode::ReportTheme(mode))) => Some(
+                    AppMessage::TerminalScheme(theme::SchemeReport::Mode(match mode {
+                        ThemeMode::Dark => ThemeVariant::Dark,
+                        ThemeMode::Light => ThemeVariant::Light,
+                    })),
+                ),
+                TermEvent::Osc(Osc::ChangeDynamicColors(
+                    DynamicColorNumber::TextBackgroundColor,
+                    colors,
+                )) => colors.iter().find_map(|color| match color {
+                    ColorOrQuery::Color(rgb) => Some(AppMessage::TerminalScheme(
+                        theme::SchemeReport::Background((rgb.red, rgb.green, rgb.blue)),
+                    )),
+                    ColorOrQuery::Query => None,
+                }),
                 _ => None,
             },
             Event::Core { tab, event } => self.map_core_event(tab, event),
@@ -2661,6 +2696,16 @@ impl App {
                     .update(SidebarMessage::SetWidth { cols });
                 self.set_viewport(Rect::new(0, 0, cols, rows));
             }
+            AppMessage::TerminalScheme(report) => {
+                if let Some(variant) = theme::record_scheme(report) {
+                    self.apply_terminal_mode(variant);
+                }
+                if matches!(report, theme::SchemeReport::Mode(_)) {
+                    // A mode report names only dark or light; ask for the
+                    // exact background so the session cover follows the tone.
+                    return Some(AppEffect::QueryBackground);
+                }
+            }
             AppMessage::ConfigSaved => {
                 self.reload_config();
             }
@@ -3305,6 +3350,43 @@ impl App {
         self.session.update(SessionMessage::ThemeChanged);
         self.current_theme_pref = pref.clone();
         self.send_all(shuvarie_core::Command::SetUiTheme { pref });
+    }
+
+    /// Repaints for the terminal's newly reported color scheme: auto themes
+    /// (the unset default, or a family without an explicit variant) re-resolve
+    /// for the new mode, while explicit variants keep their palette. The
+    /// picker's rows and cancel target follow the mode too, so its swatches
+    /// and previews stay accurate.
+    fn apply_terminal_mode(&mut self, variant: ThemeVariant) {
+        let choices = self.theme_set.choices(variant);
+        let base = self
+            .theme_set
+            .resolve(self.current_theme_pref.as_deref(), variant)
+            .colors;
+        if self.theme_picker.open {
+            self.theme_picker.refresh(&choices);
+        }
+        self.theme_choices = choices;
+        let active = match self.theme_backup {
+            // The picker is open: what cancel restores follows the terminal,
+            // and a preview on screen re-resolves its highlighted row.
+            Some(previous_base) => {
+                self.theme_backup = Some(base);
+                if theme::current() == previous_base {
+                    base
+                } else {
+                    self.theme_picker
+                        .selected()
+                        .map(|choice| choice.colors)
+                        .unwrap_or(base)
+                }
+            }
+            None => base,
+        };
+        if theme::current() != active {
+            theme::set(active);
+            self.session.update(SessionMessage::ThemeChanged);
+        }
     }
 
     /// The spinners currently animating, so the render loop can wake at the
@@ -4325,7 +4407,8 @@ mod tests {
             UiPrefs::default(),
             CodemodePrefs::default(),
             shuvarie_core::ResolvedTheme::faerun(),
-            shuvarie_core::ThemeSet::default().choices(shuvarie_core::ThemeVariant::Dark),
+            ThemeSet::default(),
+            ThemeVariant::Dark,
             RegistriesConfig::default(),
             connections,
             tx,
@@ -4342,7 +4425,8 @@ mod tests {
             UiPrefs::default(),
             CodemodePrefs::default(),
             shuvarie_core::ResolvedTheme::faerun(),
-            shuvarie_core::ThemeSet::default().choices(shuvarie_core::ThemeVariant::Dark),
+            ThemeSet::default(),
+            ThemeVariant::Dark,
             RegistriesConfig::default(),
             connections,
             tx,
@@ -4350,6 +4434,31 @@ mod tests {
             WorkspaceInfo::default(),
         );
         (app, rx)
+    }
+
+    /// An app whose `ui.theme` pref is `pref` (`None` = the unset default),
+    /// resolved for a dark terminal like `app_with`.
+    fn app_with_theme_pref(pref: Option<&str>) -> App {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let ui = UiPrefs {
+            theme: pref.map(str::to_string),
+            ..UiPrefs::default()
+        };
+        let theme_set = ThemeSet::default();
+        let detected = ThemeVariant::Dark;
+        let theme = theme_set.resolve(ui.theme.as_deref(), detected);
+        App::new(
+            ui,
+            CodemodePrefs::default(),
+            theme,
+            theme_set,
+            detected,
+            RegistriesConfig::default(),
+            Connections::default(),
+            tx,
+            120,
+            WorkspaceInfo::default(),
+        )
     }
 
     /// Drain every command the app has sent so far (the dialogs queue more than
@@ -6999,6 +7108,103 @@ mod tests {
         );
         assert_eq!(theme::current(), original, "the palette is untouched");
         assert!(rx.try_recv().is_err(), "no command is sent");
+    }
+
+    #[test]
+    fn terminal_scheme_report_repaints_the_auto_theme_for_the_new_mode() {
+        let _page = theme::TestPage::new(shuvarie_core::ThemeColors::faerun(), (12, 12, 14));
+        let mut app = app_with_theme_pref(None);
+        // A mode 2031 theme report from a light terminal.
+        let report = TermEvent::Csi(Csi::Mode(Mode::ReportTheme(ThemeMode::Light)));
+        let msg = app
+            .map_event(Event::Terminal(report))
+            .expect("the report maps to a message");
+        let effect = app.update(msg);
+        assert!(
+            matches!(effect, Some(AppEffect::QueryBackground)),
+            "the exact background is re-queried after a mode report"
+        );
+        assert_eq!(
+            theme::current(),
+            shuvarie_core::ThemeColors::faerun_light(),
+            "the unset default follows the terminal's mode"
+        );
+        assert_eq!(
+            app.theme_choices[0].colors,
+            shuvarie_core::ThemeColors::faerun_light(),
+            "the picker's default row follows the mode"
+        );
+
+        // The OSC 11 answer refreshes the stored tone and needs no re-query.
+        let answer = TermEvent::Osc(Osc::ChangeDynamicColors(
+            DynamicColorNumber::TextBackgroundColor,
+            vec![ColorOrQuery::Color(termina::style::RgbColor::new(
+                248, 244, 235,
+            ))],
+        ));
+        let msg = app.map_event(Event::Terminal(answer)).expect("mapped");
+        assert!(
+            app.update(msg).is_none(),
+            "a background color report sends no query of its own"
+        );
+        assert_eq!(theme::current(), shuvarie_core::ThemeColors::faerun_light());
+    }
+
+    #[test]
+    fn terminal_scheme_report_leaves_an_explicit_variant_alone() {
+        let _page = theme::TestPage::new(shuvarie_core::ThemeColors::faerun(), (12, 12, 14));
+        let mut app = app_with_theme_pref(Some("Faerun:dark"));
+        let report = TermEvent::Csi(Csi::Mode(Mode::ReportTheme(ThemeMode::Light)));
+        let msg = app
+            .map_event(Event::Terminal(report))
+            .expect("the report maps to a message");
+        assert!(matches!(app.update(msg), Some(AppEffect::QueryBackground)));
+        assert_eq!(
+            theme::current(),
+            shuvarie_core::ThemeColors::faerun(),
+            "an explicit variant keeps its palette"
+        );
+        assert_eq!(
+            app.theme_choices[0].colors,
+            shuvarie_core::ThemeColors::faerun_light(),
+            "the auto rows still follow the terminal"
+        );
+    }
+
+    #[test]
+    fn terminal_scheme_report_refreshes_an_open_theme_picker() {
+        let _page = theme::TestPage::new(shuvarie_core::ThemeColors::faerun(), (12, 12, 14));
+        let mut app = app_with_theme_pref(None);
+        app.welcome.close();
+        app.run_command(CommandAction::OpenThemePicker, None);
+        assert!(app.theme_picker.open);
+
+        let report = TermEvent::Csi(Csi::Mode(Mode::ReportTheme(ThemeMode::Light)));
+        let msg = app
+            .map_event(Event::Terminal(report))
+            .expect("the report maps to a message");
+        app.update(msg);
+        assert_eq!(
+            theme::current(),
+            shuvarie_core::ThemeColors::faerun_light(),
+            "the auto default repaints to the light palette"
+        );
+        assert_eq!(
+            app.theme_backup,
+            Some(shuvarie_core::ThemeColors::faerun_light()),
+            "cancel restores the re-resolved palette"
+        );
+        assert_eq!(
+            app.theme_picker.selected().map(|choice| choice.colors),
+            Some(shuvarie_core::ThemeColors::faerun_light()),
+            "the highlighted default row's swatch follows the mode"
+        );
+
+        // Walking previews a row from the refreshed list, and cancel restores
+        // the re-resolved palette.
+        app.update(AppMessage::Theme(ThemePickerMessage::Next));
+        app.update(AppMessage::Theme(ThemePickerMessage::Close));
+        assert_eq!(theme::current(), shuvarie_core::ThemeColors::faerun_light());
     }
 
     struct PaletteRestore(shuvarie_core::ThemeColors);

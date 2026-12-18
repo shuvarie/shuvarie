@@ -71,6 +71,26 @@ impl ThemePicker {
         self.open = false;
     }
 
+    /// Rebuilds the rows from a fresh choice list — the terminal's color
+    /// scheme changed under an open picker, so the auto-resolved rows paint
+    /// new palettes — keeping the highlighted row selected by its pref.
+    pub fn refresh(&mut self, choices: &[ThemeChoice]) {
+        if !self.open {
+            return;
+        }
+        let selected_pref = self.selected().map(|choice| choice.pref.clone());
+        self.entries = choices.to_vec();
+        if let Some(pref) = selected_pref
+            && let Some(index) = self.entries.iter().position(|choice| choice.pref == pref)
+        {
+            self.selected = index;
+        }
+        let last = self.entries.len().saturating_sub(1);
+        self.selected = self.selected.min(last);
+        self.offset = self.offset.min(last);
+        self.recompute_offset();
+    }
+
     /// The highlighted choice, for the live preview.
     pub fn selected(&self) -> Option<&ThemeChoice> {
         self.entries.get(self.selected)
@@ -308,6 +328,33 @@ mod tests {
         let mut picker = ThemePicker::new();
         assert!(picker.update(ThemePickerMessage::Next).is_none());
         assert!(picker.update(ThemePickerMessage::Select).is_none());
+    }
+
+    #[test]
+    fn refresh_keeps_the_highlighted_pref_and_takes_the_new_palettes() {
+        let mut picker = ThemePicker::new();
+        picker.open(&choices(), Some("Tokyo Night:storm"));
+        let selected = picker.selected().expect("a selected row");
+        assert_eq!(selected.pref.as_deref(), Some("Tokyo Night:storm"));
+        // The terminal flipped to light: the auto rows resolve to the light
+        // palettes, while the explicit rows keep their own.
+        let light = ThemeSet::default().choices(ThemeVariant::Light);
+        picker.refresh(&light);
+        let selected = &picker.entries[picker.selected];
+        assert_eq!(
+            selected.pref.as_deref(),
+            Some("Tokyo Night:storm"),
+            "the highlighted row stays selected by its pref"
+        );
+        assert_eq!(selected.colors, ThemeColors::tokyo_night_storm());
+        assert_eq!(picker.entries[0].pref, None);
+        assert_eq!(picker.entries[0].colors, ThemeColors::faerun_light());
+        let tokyo = picker
+            .entries
+            .iter()
+            .find(|choice| choice.pref.as_deref() == Some("Tokyo Night"))
+            .expect("the family row");
+        assert_eq!(tokyo.colors, ThemeColors::tokyo_night_day());
     }
 
     #[test]

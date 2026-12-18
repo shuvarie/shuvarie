@@ -176,3 +176,17 @@ pub fn query_background_color() -> Osc<'static> {
         vec![ColorOrQuery::Query],
     )
 }
+
+// Mode 2031: theme notification mode from Contour's color-palette
+// notifications. While set, a terminal that supports it reports its color
+// scheme whenever the theme changes — `CSI ?997;1n` for dark, `CSI ?997;2n`
+// for light — which termina parses into `Mode::ReportTheme`. Terminals that
+// don't know the mode ignore the sequence, so enabling it everywhere costs
+// nothing; the reset on exit leaves the terminal as we found it.
+pub const ENABLE_THEME_NOTIFICATIONS: Csi = Csi::Mode(Mode::SetDecPrivateMode(
+    DecPrivateMode::Code(DecPrivateModeCode::Theme),
+));
+
+pub const DISABLE_THEME_NOTIFICATIONS: Csi = Csi::Mode(Mode::ResetDecPrivateMode(
+    DecPrivateMode::Code(DecPrivateModeCode::Theme),
+));
