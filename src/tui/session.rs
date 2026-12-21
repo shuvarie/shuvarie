@@ -1824,12 +1824,8 @@ impl SessionScreen {
         };
 
         let title = match &self.session_title {
-            Some(t) if !t.is_empty() => format!("Shuvarie · {t}"),
-            _ => format!(
-                "Shuvarie · {}:{}",
-                self.provider.as_deref().unwrap_or("?"),
-                self.model.as_deref().unwrap_or("?")
-            ),
+            Some(t) if !t.is_empty() => t.clone(),
+            _ => "New Session".to_string(),
         };
         let bash_mode = self.is_bash_mode();
         let input_height = if self.permission.open {
@@ -2882,7 +2878,7 @@ mod tests {
             "Chapter 1 (0/1 done)\n  #1 [~] refactor the parser",
         ));
         let buf = draw(&screen, 80, 24);
-        assert!(row_text(&buf, 0).contains("Shuvarie · T"), "title row");
+        assert_eq!(row_text(&buf, 0).trim(), "T", "title row");
         let strip = row_text(&buf, 1);
         assert!(strip.contains("~ #1"), "strip row 1: {strip:?}");
         assert!(
