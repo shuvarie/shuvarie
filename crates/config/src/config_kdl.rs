@@ -474,10 +474,10 @@ fn cell_size_value(input: &str, node: &KdlNode) -> Result<Option<(u16, u16)>> {
 }
 
 /// `title { … }` — how a new session's title is drafted. The optional
-/// `max-chars` property caps the provisional first-prompt title; the
-/// `auto-gen` switch opts into LLM drafting; `llm { … }` carries the
-/// settings for those calls. An absent (or empty) `title` keeps the default:
-/// first-prompt titling with no LLM involved.
+/// `max-chars` property caps the built-in generated title; the `auto-gen`
+/// switch opts into LLM drafting; `llm { … }` carries the settings for those
+/// calls. An absent (or empty) `title` keeps the default: built-in titling
+/// with no LLM involved.
 fn parse_title(node: &KdlNode, input: &str) -> Result<Option<TitleConfig>> {
     if node.entries().iter().any(|entry| entry.name().is_none()) {
         return Err(node_error(
@@ -532,7 +532,7 @@ fn parse_title(node: &KdlNode, input: &str) -> Result<Option<TitleConfig>> {
         return Ok(None);
     }
     Ok(Some(TitleConfig {
-        max_chars: max_chars.unwrap_or(DEFAULT_TITLE_PROMPT_CHARS),
+        max_chars: max_chars.unwrap_or(DEFAULT_TITLE_MAX_CHARS),
         auto_gen: auto_gen.unwrap_or(false),
         ..llm.unwrap_or_default()
     }))

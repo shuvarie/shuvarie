@@ -2463,18 +2463,6 @@ async fn restart_promoted_clock(
     }
 }
 
-/// The provisional title for a new session: a trimmed prefix of the first
-/// user prompt, capped at `max_chars` (the `ui.title` `max-chars` property),
-/// or "Untitled session" for an empty prompt.
-fn title_for(content: &str, max_chars: usize) -> String {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        "Untitled session".to_string()
-    } else {
-        trimmed.chars().take(max_chars).collect()
-    }
-}
-
 /// Spawn the fire-and-forget LLM title draft for session `id`: ask the
 /// model configured under `ui.title` `llm` (defaults: the active provider's
 /// catalog small model) to title the session from `prompt`, then
@@ -3148,7 +3136,7 @@ impl CoreCtx {
             let mut guard = s.lock().await;
             if guard.id.is_none() {
                 let title_cfg = self.config.ui.title.clone();
-                let title = title_for(&content, title_cfg.max_chars);
+                let title = crate::title::builtin(title_cfg.max_chars);
                 let scene = guard.scene.take().or_else(|| self.scenes.default.clone());
                 match self
                     .store
@@ -3189,12 +3177,12 @@ impl CoreCtx {
                             })
                             .await;
                         // Draft the session title in the background when
-                        // `ui.title` enables `auto-gen`: the provisional
-                        // `title_for` heuristic stands until the generated
-                        // title arrives, and the compare-and-swap write
+                        // `ui.title` enables `auto-gen`: the built-in title
+                        // stands until the generated title arrives, and the
+                        // compare-and-swap write
                         // upgrades it only while no manual rename has
                         // landed meanwhile. Fire-and-forget — a failed or
-                        // empty generation keeps the provisional title.
+                        // empty generation keeps the built-in title.
                         if title_cfg.auto_gen && !self.headless {
                             let _ = spawn_title_draft(
                                 &mut self.clients,

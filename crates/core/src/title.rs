@@ -1,19 +1,242 @@
-//! Session title drafting. By default (`ui.title` without `auto-gen`) the
-//! title is (part of) the session's first user prompt, with no LLM involved.
-//! `auto-gen` opts into the LLM drafting described here — right after a
-//! session's first user prompt creates the session, the configured (or
-//! active) provider's default small model drafts a title for it in a
-//! fire-and-forget side call (no tools, one turn). The same call is
-//! available on demand through the `gen-title` command. The provisional
-//! heuristic title (`core_task::title_for`) stands until the generated
-//! title arrives; the compare-and-swap store write upgrades it without
-//! clobbering a manual rename that landed meanwhile. `llm { … }` only
-//! carries the settings for the call.
+//! Session title drafting. By default (`ui.title` without `auto-gen`) a new
+//! session gets a built-in title: a random "Adjective Noun" pair of
+//! medieval-fantasy words ([`builtin`]), with no LLM involved. `auto-gen` opts
+//! into the LLM drafting described here — right after a session's first user
+//! prompt creates the session, the configured (or active) provider's default
+//! small model drafts a title for it in a fire-and-forget side call (no tools,
+//! one turn). The same call is available on demand through the `gen-title`
+//! command. The built-in title stands until the generated title arrives; the
+//! compare-and-swap store write upgrades it without clobbering a manual rename
+//! that landed meanwhile. `llm { … }` only carries the settings for the call.
 
 use std::sync::{Arc, Mutex};
 
 use shuvarie_config::Connections;
 use shuvarie_llm::{ProviderClient, StreamItem, TokenUsage, WorkerRequest};
+use uuid::Uuid;
+
+/// Adjectives for the built-in session titles: medieval-fantasy words in the
+/// spirit of D&D and Divinity.
+pub const BUILTIN_ADJECTIVES: &[&str] = &[
+    "Abyssal",
+    "Ancient",
+    "Arcane",
+    "Ascendant",
+    "Astral",
+    "Battleworn",
+    "Bewitched",
+    "Blessed",
+    "Blighted",
+    "Brimstone",
+    "Celestial",
+    "Crimson",
+    "Cunning",
+    "Cursed",
+    "Dawnlit",
+    "Deathless",
+    "Divine",
+    "Dread",
+    "Duskborn",
+    "Echoing",
+    "Eldritch",
+    "Emberlit",
+    "Emerald",
+    "Enchanted",
+    "Erudite",
+    "Exalted",
+    "Exiled",
+    "Fabled",
+    "Fallen",
+    "Fey",
+    "Flickering",
+    "Forbidden",
+    "Forsaken",
+    "Frostbound",
+    "Gilded",
+    "Gleaming",
+    "Glimmering",
+    "Golden",
+    "Graveborn",
+    "Grim",
+    "Hallowed",
+    "Hidden",
+    "Hollow",
+    "Howling",
+    "Infernal",
+    "Kindled",
+    "Misty",
+    "Moonlit",
+    "Obsidian",
+    "Otherworldly",
+    "Primordial",
+    "Profane",
+    "Radiant",
+    "Riven",
+    "Ruby",
+    "Runed",
+    "Runic",
+    "Sacred",
+    "Sanctified",
+    "Sapphire",
+    "Shattered",
+    "Shimmering",
+    "Shrouded",
+    "Silent",
+    "Silver",
+    "Sorcerous",
+    "Sovereign",
+    "Stalwart",
+    "Starry",
+    "Stormborn",
+    "Sundered",
+    "Sunforged",
+    "Tempered",
+    "Thaumic",
+    "Thorned",
+    "Umbral",
+    "Unhallowed",
+    "Unseen",
+    "Unwritten",
+    "Valiant",
+    "Veiled",
+    "Venerated",
+    "Verdant",
+    "Wandering",
+    "Warded",
+    "Wayward",
+    "Whispering",
+    "Wicked",
+    "Wild",
+    "Wizened",
+];
+
+/// Nouns for the built-in session titles: fantasy creatures, classes, places
+/// and relics in the spirit of D&D and Divinity.
+pub const BUILTIN_NOUNS: &[&str] = &[
+    "Amulet",
+    "Archmage",
+    "Arcanist",
+    "Banshee",
+    "Barbarian",
+    "Bard",
+    "Basilisk",
+    "Bastion",
+    "Battlemage",
+    "Beholder",
+    "Blade",
+    "Cauldron",
+    "Chalice",
+    "Chimera",
+    "Chronicle",
+    "Citadel",
+    "Cleric",
+    "Covenant",
+    "Crown",
+    "Crypt",
+    "Cryomancer",
+    "Djinn",
+    "Drake",
+    "Dragon",
+    "Druid",
+    "Dwarf",
+    "Elemental",
+    "Elf",
+    "Grimoire",
+    "Godwoken",
+    "Golem",
+    "Griffin",
+    "Herald",
+    "Hippogriff",
+    "Hydra",
+    "Knight",
+    "Kraken",
+    "Lantern",
+    "Leviathan",
+    "Lich",
+    "Lizard",
+    "Manticore",
+    "Monk",
+    "Necromancer",
+    "Oath",
+    "Oracle",
+    "Owlbear",
+    "Paladin",
+    "Pegasus",
+    "Phoenix",
+    "Pilgrim",
+    "Portal",
+    "Prophecy",
+    "Pyromancer",
+    "Ranger",
+    "Relic",
+    "Rogue",
+    "Rune",
+    "Runecaster",
+    "Sanctum",
+    "Scroll",
+    "Seeker",
+    "Sentinel",
+    "Shrine",
+    "Sigil",
+    "Sorcerer",
+    "Sourcerer",
+    "Specter",
+    "Spellblade",
+    "Sphinx",
+    "Spire",
+    "Squire",
+    "Staff",
+    "Swordmaster",
+    "Talisman",
+    "Tome",
+    "Unicorn",
+    "Voidwoken",
+    "Warden",
+    "Warlock",
+    "Wizard",
+    "Wraith",
+    "Wyvern",
+];
+
+/// A built-in session title: a random "Adjective Noun" pair from
+/// [`BUILTIN_ADJECTIVES`] and [`BUILTIN_NOUNS`], capped at `max_chars` (the
+/// `ui.title` `max-chars` property). Pairs that fit the cap are preferred; if
+/// none fit, the shortest pair is truncated to `max_chars`.
+pub fn builtin(max_chars: usize) -> String {
+    let pairs: Vec<(&str, &str)> = BUILTIN_ADJECTIVES
+        .iter()
+        .flat_map(|adjective| BUILTIN_NOUNS.iter().map(move |noun| (*adjective, *noun)))
+        .collect();
+    let fitting: Vec<(&str, &str)> = pairs
+        .iter()
+        .copied()
+        .filter(|(adjective, noun)| pair_len(adjective, noun) <= max_chars)
+        .collect();
+    if fitting.is_empty() {
+        // `max-chars` is too small for any pair: truncate the shortest one.
+        let (adjective, noun) = pairs
+            .iter()
+            .copied()
+            .min_by_key(|(adjective, noun)| pair_len(adjective, noun))
+            .expect("built-in title word lists are not empty");
+        return format!("{adjective} {noun}")
+            .chars()
+            .take(max_chars)
+            .collect();
+    }
+    let (adjective, noun) = fitting[random_index(fitting.len())];
+    format!("{adjective} {noun}")
+}
+
+/// Characters in the "Adjective Noun" title `adjective` and `noun` spell.
+fn pair_len(adjective: &str, noun: &str) -> usize {
+    adjective.chars().count() + 1 + noun.chars().count()
+}
+
+/// A random index in `0..len` (`len > 0`), taken from a v4 UUID's random bits.
+fn random_index(len: usize) -> usize {
+    (Uuid::new_v4().as_u128() % len as u128) as usize
+}
 
 const DEFAULT_TITLE_PREAMBLE: &str = "\
 You write session titles for an agentic coding assistant. You will be given \
@@ -155,6 +378,45 @@ mod tests {
         assert_eq!(clean(""), None);
         assert_eq!(clean("   \n  \"\"  "), None);
         assert_eq!(clean("..."), None);
+    }
+
+    #[test]
+    fn builtin_title_is_an_adjective_noun_pair() {
+        for _ in 0..50 {
+            let title = builtin(usize::MAX);
+            let (adjective, noun) = title.split_once(' ').expect("an adjective and a noun");
+            assert!(
+                BUILTIN_ADJECTIVES.contains(&adjective),
+                "unknown adjective in {title:?}"
+            );
+            assert!(BUILTIN_NOUNS.contains(&noun), "unknown noun in {title:?}");
+        }
+    }
+
+    #[test]
+    fn builtin_title_respects_max_chars() {
+        for _ in 0..100 {
+            assert!(builtin(20).chars().count() <= 20);
+            assert!(builtin(30).chars().count() <= 30);
+        }
+        // Smaller than any pair: the shortest pair is truncated to the cap.
+        assert!(builtin(5).chars().count() <= 5);
+        assert!(builtin(0).is_empty());
+    }
+
+    #[test]
+    fn builtin_title_varies_between_calls() {
+        let titles: std::collections::HashSet<String> =
+            (0..50).map(|_| builtin(usize::MAX)).collect();
+        assert!(titles.len() > 1, "every title was identical: {titles:?}");
+    }
+
+    #[test]
+    fn builtin_word_lists_have_no_duplicates() {
+        let adjectives: std::collections::HashSet<_> = BUILTIN_ADJECTIVES.iter().collect();
+        assert_eq!(adjectives.len(), BUILTIN_ADJECTIVES.len());
+        let nouns: std::collections::HashSet<_> = BUILTIN_NOUNS.iter().collect();
+        assert_eq!(nouns.len(), BUILTIN_NOUNS.len());
     }
 
     fn connections_with(provider: &str, catalog_id: &str) -> Connections {

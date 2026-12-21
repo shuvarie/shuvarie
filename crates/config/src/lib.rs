@@ -2940,22 +2940,22 @@ pub enum SidebarPref {
     Collapsed,
 }
 
-/// Cap on the characters taken from the first user prompt for a new
-/// session's provisional title (`ui.title` `max-chars`).
-pub(crate) const DEFAULT_TITLE_PROMPT_CHARS: usize = 30;
+/// Cap on the characters of a new session's built-in title
+/// (`ui.title` `max-chars`).
+pub(crate) const DEFAULT_TITLE_MAX_CHARS: usize = 30;
 
 /// How a new session's title is drafted (`ui.title`). By default the title
-/// is (part of) the session's first user prompt and no LLM is involved.
-/// `auto-gen` opts into LLM drafting — right after the first user prompt
-/// creates the session, and on demand through the `gen-title` command —
-/// while `llm { … }` only carries the settings for those calls: each field
-/// defaults, `provider` to the active provider connection, `model` to that
-/// provider's catalog default small model, and `system_prompt` to the
-/// built-in title prompt.
+/// is built in — a random "Adjective Noun" pair of medieval-fantasy words —
+/// and no LLM is involved. `auto-gen` opts into LLM drafting — right after
+/// the first user prompt creates the session, and on demand through the
+/// `gen-title` command — while `llm { … }` only carries the settings for
+/// those calls: each field defaults, `provider` to the active provider
+/// connection, `model` to that provider's catalog default small model, and
+/// `system_prompt` to the built-in title prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleConfig {
-    /// Cap on the characters taken from the first user prompt for the
-    /// provisional title (the `max-chars` property).
+    /// Cap on the characters of the built-in title (the `max-chars`
+    /// property).
     pub max_chars: usize,
     /// Draft the title with an LLM once the first user prompt creates the
     /// session (the `auto-gen` switch).
@@ -2972,7 +2972,7 @@ pub struct TitleConfig {
 impl Default for TitleConfig {
     fn default() -> Self {
         Self {
-            max_chars: DEFAULT_TITLE_PROMPT_CHARS,
+            max_chars: DEFAULT_TITLE_MAX_CHARS,
             auto_gen: false,
             provider: None,
             model: None,
@@ -3107,8 +3107,8 @@ pub struct UiPrefs {
     /// name warns and keeps Faerun.
     pub theme: Option<String>,
 
-    /// How a new session's title is drafted. Defaults to deriving it from
-    /// part of the first user prompt; see [`TitleConfig`].
+    /// How a new session's title is drafted. Defaults to a built-in generated
+    /// name; see [`TitleConfig`].
     pub title: TitleConfig,
 
     /// Attachment-image display prefs for the chat pane.
@@ -4699,7 +4699,7 @@ mod tests {
     }
 
     #[test]
-    fn ui_title_defaults_to_first_user_prompt() {
+    fn ui_title_defaults_to_builtin_names() {
         for text in [
             "",
             "ui { title }",

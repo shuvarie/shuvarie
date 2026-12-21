@@ -101,6 +101,26 @@ async fn recv_skills_loaded(
     }
 }
 
+/// A title the built-in generator could have produced: an adjective and a
+/// noun from its word lists, fitting the default `max-chars` cap.
+fn assert_builtin_title(title: &str) {
+    let (adjective, noun) = title
+        .split_once(' ')
+        .unwrap_or_else(|| panic!("not an adjective/noun title: {title:?}"));
+    assert!(
+        shuvarie_core::title::BUILTIN_ADJECTIVES.contains(&adjective),
+        "unexpected adjective in {title:?}"
+    );
+    assert!(
+        shuvarie_core::title::BUILTIN_NOUNS.contains(&noun),
+        "unexpected noun in {title:?}"
+    );
+    assert!(
+        title.chars().count() <= TitleConfig::default().max_chars,
+        "title exceeds max-chars: {title:?}"
+    );
+}
+
 #[tokio::test]
 async fn scenes_loaded_carries_conflict_warnings() {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
@@ -508,9 +528,9 @@ fn spawn_mock_openai_recording(
     addr
 }
 
-/// The `ui.title` `auto-gen` switch: the session is created with the
-/// provisional first-prompt title, and the configured provider's model drafts
-/// the real title in a background call once the first prompt is in.
+/// The `ui.title` `auto-gen` switch: the session is created with a built-in
+/// title, and the configured provider's model drafts the real title in a
+/// background call once the first prompt is in.
 #[tokio::test]
 async fn auto_gen_drafts_the_session_title_after_the_first_user_prompt() {
     let addr = spawn_mock_openai("Mocked title");
@@ -565,8 +585,8 @@ async fn auto_gen_drafts_the_session_title_after_the_first_user_prompt() {
         .await
         .unwrap();
 
-    // The session is created with the provisional first-prompt title, and a
-    // later `SessionTitleChanged` upgrades it to the model's reply.
+    // The session is created with a built-in title, and a later
+    // `SessionTitleChanged` upgrades it to the model's reply.
     let mut provisional: Option<String> = None;
     let mut generated: Option<String> = None;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -581,7 +601,7 @@ async fn auto_gen_drafts_the_session_title_after_the_first_user_prompt() {
             _ => {}
         }
     }
-    assert_eq!(provisional.as_deref(), Some("hello world"));
+    assert_builtin_title(provisional.as_deref().expect("provisional title"));
     assert_eq!(generated.as_deref(), Some("Mocked title"));
 
     drop(cmd_tx);
@@ -589,7 +609,7 @@ async fn auto_gen_drafts_the_session_title_after_the_first_user_prompt() {
 }
 
 /// The default policy (no `auto-gen`) never spawns a title generation:
-/// the provisional title stands and no `SessionTitleChanged` is ever sent.
+/// the built-in title stands and no `SessionTitleChanged` is ever sent.
 #[tokio::test]
 async fn default_title_policy_never_triggers_generation() {
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
@@ -625,7 +645,7 @@ async fn default_title_policy_never_triggers_generation() {
     while !saw_created {
         let ev = event_rx.recv().await.expect("core task ended");
         if let Event::SessionCreated { title, .. } = ev {
-            assert_eq!(title, "hello world");
+            assert_builtin_title(&title);
             saw_created = true;
         }
     }
@@ -706,7 +726,7 @@ async fn gen_title_command_drafts_the_title_from_the_first_prompt() {
     while !saw_created {
         let ev = event_rx.recv().await.expect("core task ended");
         if let Event::SessionCreated { title, .. } = ev {
-            assert_eq!(title, "hello world");
+            assert_builtin_title(&title);
             saw_created = true;
         }
     }
@@ -1516,7 +1536,7 @@ async fn send_message_persists_session_and_messages() {
     let mut store = store;
     let sessions = store.list_sessions().await.unwrap();
     assert_eq!(sessions.len(), 1, "session row created on first message");
-    assert_eq!(sessions[0].title, "hello world");
+    assert_builtin_title(&sessions[0].title);
     assert_eq!(sessions[0].message_count, 1, "user message persisted");
     let loaded = store.load_session(sessions[0].id).await.unwrap();
     assert_eq!(loaded.messages.len(), 1);
