@@ -296,10 +296,20 @@ pub struct TurnCache {
     pub segs: Vec<TurnSeg>,
     pub height: u32,
     pub hits: Vec<HitRegion>,
+    /// Row span of every block within the turn, in block-index order. Focus
+    /// navigation and the focused-block bar read the span of one block.
+    pub block_spans: Vec<BlockSpan>,
     /// Segments whose content animates per spinner frame (a thinking header,
     /// a running tool header, the working placeholder): re-rendered in place
     /// by [`TurnData::refresh_spinners`] without invalidating the cache.
     pub spinners: Vec<SpinnerSlot>,
+}
+
+/// A block's content-space row range within its turn: `start..end`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlockSpan {
+    pub start: u32,
+    pub end: u32,
 }
 
 /// Where a spinner-bearing segment's content comes from at repaint time.
@@ -679,6 +689,7 @@ pub fn render_turn_cache(
     let mut segs: Vec<TurnSeg> = Vec::new();
     let mut hits: Vec<HitRegion> = Vec::new();
     let mut spinners: Vec<SpinnerSlot> = Vec::new();
+    let mut block_spans: Vec<BlockSpan> = Vec::with_capacity(blocks.len());
     let mut y = 0u32;
     let mut prev_bg = false;
     for (block_idx, block) in blocks.iter().enumerate() {
@@ -686,6 +697,7 @@ pub fn render_turn_cache(
             y = push_measured(&mut segs, Segment::spacer(), y, width);
             prev_bg = false;
         }
+        let block_start = y;
         let addr = BlockAddr {
             turn: turn_idx,
             block: block_idx,
@@ -694,8 +706,8 @@ pub fn render_turn_cache(
         let first_seg = segs.len();
         for (i, mut segment) in block.view(width, env).into_iter().enumerate() {
             match block {
-                Block::Tool(_) => segment.hit = Some(addr.clone()),
-                Block::Reasoning(_) if i == 0 => segment.hit = Some(addr.clone()),
+                Block::Tool(_) => segment.hit = Some(addr),
+                Block::Reasoning(_) if i == 0 => segment.hit = Some(addr),
                 _ => {}
             }
             let height = segment.measure(width);
@@ -709,7 +721,7 @@ pub fn render_turn_cache(
                 hits.push(HitRegion {
                     start: y + pad,
                     end: y + pad + rows,
-                    addr: addr.clone(),
+                    addr,
                     kind: HitKind::Title,
                 });
             }
@@ -730,7 +742,7 @@ pub fn render_turn_cache(
                 hits.push(HitRegion {
                     start: y + pad + header_rows,
                     end: y + pad + header_rows + code_rows,
-                    addr: addr.clone(),
+                    addr,
                     kind: HitKind::Code,
                 });
             }
@@ -738,7 +750,7 @@ pub fn render_turn_cache(
                 hits.push(HitRegion {
                     start: y,
                     end: y + height,
-                    addr: addr.clone(),
+                    addr,
                     kind: HitKind::Body,
                 });
             }
@@ -751,7 +763,7 @@ pub fn render_turn_cache(
                     hits.push(HitRegion {
                         start: y + pad + media.from,
                         end: y + pad + media.to,
-                        addr: addr.clone(),
+                        addr,
                         kind: HitKind::Media(media.slot),
                     });
                 }
@@ -766,6 +778,10 @@ pub fn render_turn_cache(
                 source: SpinnerSource::Block(block_idx),
             });
         }
+        block_spans.push(BlockSpan {
+            start: block_start,
+            end: y,
+        });
     }
     let has_text = blocks.iter().any(Block::is_text);
     let thinking_now = flags.in_flight && blocks.last().is_some_and(Block::is_thinking);
@@ -805,6 +821,7 @@ pub fn render_turn_cache(
         segs,
         height: y,
         hits,
+        block_spans,
         spinners,
     })
 }

@@ -12,7 +12,6 @@ use shuvarie_db::{ReasoningSegment, StoredScroll, TextSegment};
 use shuvarie_llm::{AttachmentKind, FileChange, ShellStreams};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::MouseKind;
 use super::blocks::{
     Block, BlockMessage, ChatEnv, ContextBlock, MediaBlock, ReasoningBlock, SteeredPrompt,
     SystemText, TextBlock, ToolBlock, ToolMessage, UserPrompt,
@@ -20,6 +19,7 @@ use super::blocks::{
 use super::media::{CHIP_ROWS, MediaBytes, MediaStore, MediaWrite};
 use super::segment::{BlockAddr, HitKind, ResolvedRow, Segment, slice_visual, visual_row_text};
 use super::virtualizer::{TurnData, TurnEst, TurnFlags, locate, paint_turn};
+use super::{FOCUS_BAR, MouseKind};
 use crate::tui::theme;
 
 /// Selection column bounds of one wrapped row.
@@ -424,6 +424,10 @@ pub enum ChatMessage {
     /// Emacs `M-v`: move the viewport half a screen back toward the start
     /// (the text scrolls down).
     ScrollHalfPageUp,
+    /// Page one screen toward the end of the history.
+    ScrollPageDown,
+    /// Page one screen back toward the start of the history.
+    ScrollPageUp,
     /// Left-button mouse activity at a terminal cell inside the history
     /// pane: down starts a selection, drag extends it, up finalizes — or
     /// toggles the block under a click (movement under the drag slop).
@@ -689,6 +693,9 @@ pub struct Chat {
     /// A media click waiting for the session to drain: the turn index and
     /// the image slot — opens the media viewer at that image.
     pending_media_open: Cell<Option<(usize, u16)>>,
+    /// Set by a click on a chat block so the session can shift keyboard focus
+    /// to the block the click landed on.
+    pending_focus: Cell<Option<BlockAddr>>,
 }
 
 impl Chat {
@@ -776,6 +783,7 @@ impl Chat {
             media: MediaStore::new(FontSize::new(8, 16)),
             pending_media: RefCell::new(BTreeSet::new()),
             pending_media_open: Cell::new(None),
+            pending_focus: Cell::new(None),
         }
     }
 
@@ -843,6 +851,12 @@ impl Chat {
     /// floored at one row so a scroll before the first frame still moves.
     fn half_page(&self) -> u32 {
         (self.viewport.get() / 2).max(1)
+    }
+
+    /// The rows a full-page scroll moves: the last painted viewport minus one
+    /// row of overlap, floored at one.
+    fn page(&self) -> u32 {
+        self.viewport.get().saturating_sub(1).max(1)
     }
 
     pub fn update(&mut self, msg: ChatMessage) {
@@ -1111,6 +1125,19 @@ impl Chat {
                 scroll.offset = scroll.offset.saturating_add(half);
                 scroll.touch();
             }
+            ChatMessage::ScrollPageUp => {
+                let page = self.page();
+                let mut scroll = self.scroll.borrow_mut();
+                scroll.offset = scroll.offset.saturating_sub(page);
+                scroll.sticky_bottom = false;
+                scroll.touch();
+            }
+            ChatMessage::ScrollPageDown => {
+                let page = self.page();
+                let mut scroll = self.scroll.borrow_mut();
+                scroll.offset = scroll.offset.saturating_add(page);
+                scroll.touch();
+            }
             ChatMessage::Mouse { kind, column, row } => {
                 self.handle_mouse(kind, column, row);
             }
@@ -1203,7 +1230,7 @@ impl Chat {
         }
     }
 
-    pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
+    pub fn view(&self, frame: &mut Frame<'_>, area: Rect, focused: Option<BlockAddr>) {
         self.history_rect.set(area);
         let content_width = area.width.saturating_sub(1);
         if content_width == 0 || area.height == 0 {
@@ -1469,6 +1496,27 @@ impl Chat {
                     content_width,
                     buf,
                 );
+            }
+
+            if let Some(addr) = focused
+                && area.x > 0
+                && let Some(span) =
+                    self.focused_block_span(&turns, &in_flight, &steered, &heights, turns_len, addr)
+            {
+                let top = span.0.max(scroll_y);
+                let bottom = span.1.min(scroll_y + viewport);
+                if top < bottom {
+                    let x = area.x - 1;
+                    let visible_top = area.y + u16::try_from(top - scroll_y).unwrap_or(u16::MAX);
+                    let visible_bottom =
+                        area.y + u16::try_from(bottom - scroll_y).unwrap_or(u16::MAX);
+                    for y in visible_top..visible_bottom.min(area.bottom()) {
+                        if let Some(cell) = buf.cell_mut((x, y)) {
+                            cell.set_symbol(FOCUS_BAR);
+                            cell.set_style(Style::new().fg(theme::accent()));
+                        }
+                    }
+                }
             }
         }
 
@@ -2477,6 +2525,386 @@ impl Chat {
             && row < rect.y + rect.height
     }
 
+    /// The block span of the focused block in content-space rows (turn offset
+    /// plus the block's span inside the turn), if the turn is rendered and the
+    /// block exists.
+    fn focused_block_span(
+        &self,
+        turns: &[TurnData],
+        in_flight: &Option<TurnData>,
+        steered: &[TurnData],
+        heights: &[u32],
+        turns_len: usize,
+        addr: BlockAddr,
+    ) -> Option<(u32, u32)> {
+        let cache = if addr.turn < turns_len {
+            turns.get(addr.turn).and_then(|slot| slot.cache())
+        } else if addr.turn == turns_len {
+            in_flight.as_ref().and_then(|slot| slot.cache())
+        } else {
+            steered
+                .get(addr.turn.checked_sub(turns_len + 1)?)
+                .and_then(|slot| slot.cache())
+        }?;
+        let span = cache.block_spans.get(addr.block)?;
+        let turn_y: u32 = heights.iter().take(addr.turn).sum();
+        Some((turn_y + span.start, turn_y + span.end))
+    }
+
+    /// Take the block a mouse click landed on, so the session can shift focus
+    /// to it.
+    pub fn take_pending_focus(&self) -> Option<BlockAddr> {
+        self.pending_focus.take()
+    }
+
+    /// Turn indices in content order: committed turns, the in-flight turn,
+    /// then the steered queue — the same addressing as [`Chat::with_turn`].
+    fn ordered_turn_indices(&self) -> Vec<usize> {
+        let turns_len = self.turns.borrow().len();
+        let in_flight = self.in_flight.borrow().is_some();
+        let steered_len = self.steered.borrow().len();
+        let mut indices: Vec<usize> = (0..turns_len).collect();
+        if in_flight {
+            indices.push(turns_len);
+        }
+        indices.extend((0..steered_len).map(|i| turns_len + 1 + i));
+        indices
+    }
+
+    /// How many blocks the addressed turn holds; lazy committed turns are
+    /// materialized on demand.
+    fn block_count_at(&mut self, turn_idx: usize) -> usize {
+        let turns_len = self.turns.borrow().len();
+        if turn_idx < turns_len {
+            if self
+                .turns
+                .borrow()
+                .get(turn_idx)
+                .is_some_and(|slot| slot.blocks.is_none())
+            {
+                self.ensure_materialized(turn_idx);
+            }
+            return self
+                .turns
+                .borrow()
+                .get(turn_idx)
+                .and_then(|turn| turn.blocks.as_ref())
+                .map_or(0, Vec::len);
+        }
+        if turn_idx == turns_len {
+            return self
+                .in_flight
+                .borrow()
+                .as_ref()
+                .and_then(|turn| turn.blocks.as_ref())
+                .map_or(0, Vec::len);
+        }
+        let Some(idx) = turn_idx.checked_sub(turns_len + 1) else {
+            return 0;
+        };
+        self.steered
+            .borrow()
+            .get(idx)
+            .and_then(|turn| turn.blocks.as_ref())
+            .map_or(0, Vec::len)
+    }
+
+    /// The last block of the newest turn, for shifting focus from the prompt
+    /// input into the chat. `None` when the chat holds no blocks.
+    pub fn focus_last_block(&mut self) -> Option<BlockAddr> {
+        for turn in self.ordered_turn_indices().into_iter().rev() {
+            let count = self.block_count_at(turn);
+            if count > 0 {
+                return Some(BlockAddr {
+                    turn,
+                    block: count - 1,
+                });
+            }
+        }
+        None
+    }
+
+    /// The first block of the oldest turn, for jumping to the top of the chat
+    /// (`g`). `None` when the chat holds no blocks.
+    pub fn focus_first_block(&mut self) -> Option<BlockAddr> {
+        for turn in self.ordered_turn_indices() {
+            if self.block_count_at(turn) > 0 {
+                return Some(BlockAddr { turn, block: 0 });
+            }
+        }
+        None
+    }
+
+    /// The block before `addr` in content order, crossing turn boundaries.
+    pub fn focus_prev_block(&mut self, addr: BlockAddr) -> Option<BlockAddr> {
+        let count = self.block_count_at(addr.turn);
+        if count > 0 && addr.block > 0 {
+            return Some(BlockAddr {
+                turn: addr.turn,
+                block: addr.block.min(count) - 1,
+            });
+        }
+        for turn in self.ordered_turn_indices().into_iter().rev() {
+            if turn >= addr.turn {
+                continue;
+            }
+            let count = self.block_count_at(turn);
+            if count > 0 {
+                return Some(BlockAddr {
+                    turn,
+                    block: count - 1,
+                });
+            }
+        }
+        None
+    }
+
+    /// The block after `addr` in content order, crossing turn boundaries.
+    pub fn focus_next_block(&mut self, addr: BlockAddr) -> Option<BlockAddr> {
+        let count = self.block_count_at(addr.turn);
+        if addr.block + 1 < count {
+            return Some(BlockAddr {
+                turn: addr.turn,
+                block: addr.block + 1,
+            });
+        }
+        for turn in self.ordered_turn_indices() {
+            if turn <= addr.turn {
+                continue;
+            }
+            if self.block_count_at(turn) > 0 {
+                return Some(BlockAddr { turn, block: 0 });
+            }
+        }
+        None
+    }
+
+    /// Whether the addressed block still exists. A lazy committed turn is
+    /// treated as holding it (its blocks are not materialized yet), so a
+    /// focus pointing into one is kept rather than dropped on a transient.
+    pub fn has_block(&self, addr: BlockAddr) -> bool {
+        let turns_len = self.turns.borrow().len();
+        if addr.turn < turns_len {
+            let turns = self.turns.borrow();
+            return turns
+                .get(addr.turn)
+                .is_some_and(|turn| match turn.blocks.as_ref() {
+                    Some(blocks) => addr.block < blocks.len(),
+                    None => true,
+                });
+        }
+        if addr.turn == turns_len {
+            return self.in_flight.borrow().as_ref().is_some_and(|turn| {
+                turn.blocks
+                    .as_ref()
+                    .is_some_and(|blocks| addr.block < blocks.len())
+            });
+        }
+        let Some(idx) = addr.turn.checked_sub(turns_len + 1) else {
+            return false;
+        };
+        self.steered.borrow().get(idx).is_some_and(|turn| {
+            turn.blocks
+                .as_ref()
+                .is_some_and(|blocks| addr.block < blocks.len())
+        })
+    }
+
+    /// Scroll the chat just enough to bring the focused block fully into the
+    /// viewport, keeping the current viewport when it is already visible.
+    /// The current content heights of every turn slot (committed, in-flight,
+    /// then steered), matching how [`Chat::view`] lays them out.
+    fn content_heights(&self, width: u16, env_rev: u64) -> Vec<u32> {
+        let turns = self.turns.borrow();
+        let mut heights: Vec<u32> = turns
+            .iter()
+            .map(|slot| slot.height(width, env_rev))
+            .collect();
+        heights.push(
+            self.in_flight
+                .borrow()
+                .as_ref()
+                .map_or(0, |slot| slot.height(width, env_rev)),
+        );
+        for slot in self.steered.borrow().iter() {
+            heights.push(slot.height(width, env_rev));
+        }
+        heights
+    }
+
+    /// The content-space row range of a block with the given turn heights, if
+    /// its turn is cached.
+    fn block_content_span(&self, heights: &[u32], addr: BlockAddr) -> Option<(u32, u32)> {
+        let turns_len = self.turns.borrow().len();
+        let span = if addr.turn < turns_len {
+            let turns = self.turns.borrow();
+            turns
+                .get(addr.turn)
+                .and_then(|turn| turn.cache())
+                .and_then(|cache| cache.block_spans.get(addr.block))
+                .copied()?
+        } else if addr.turn == turns_len {
+            let in_flight = self.in_flight.borrow();
+            in_flight
+                .as_ref()
+                .and_then(|turn| turn.cache())
+                .and_then(|cache| cache.block_spans.get(addr.block))
+                .copied()?
+        } else {
+            let steered = self.steered.borrow();
+            steered
+                .get(addr.turn.checked_sub(turns_len + 1)?)
+                .and_then(|turn| turn.cache())
+                .and_then(|cache| cache.block_spans.get(addr.block))
+                .copied()?
+        };
+        let turn_y: u32 = heights.iter().take(addr.turn).sum();
+        Some((turn_y + span.start, turn_y + span.end))
+    }
+
+    /// Ensure the render cache of one turn slot is fresh at `width`.
+    fn ensure_cache_at(&self, turn_idx: usize, width: u16, env: &ChatEnv, env_rev: u64) {
+        let turns_len = self.turns.borrow().len();
+        if turn_idx < turns_len {
+            let mut turns = self.turns.borrow_mut();
+            if let Some(slot) = turns.get_mut(turn_idx) {
+                slot.ensure_cache(
+                    turn_idx,
+                    width,
+                    env,
+                    env_rev,
+                    TurnFlags {
+                        in_flight: false,
+                        interrupted_marker: self.interrupted
+                            && !self.streaming
+                            && turn_idx + 1 == turns_len,
+                    },
+                );
+            }
+        } else if turn_idx == turns_len {
+            if let Some(slot) = self.in_flight.borrow_mut().as_mut() {
+                slot.ensure_cache(
+                    turn_idx,
+                    width,
+                    env,
+                    env_rev,
+                    TurnFlags {
+                        in_flight: true,
+                        interrupted_marker: false,
+                    },
+                );
+            }
+        } else if let Some(idx) = turn_idx.checked_sub(turns_len + 1)
+            && let Some(slot) = self.steered.borrow_mut().get_mut(idx)
+        {
+            slot.ensure_cache(
+                turn_idx,
+                width,
+                env,
+                env_rev,
+                TurnFlags {
+                    in_flight: false,
+                    interrupted_marker: false,
+                },
+            );
+        }
+    }
+
+    /// Scroll the chat just enough to bring the focused block fully into the
+    /// viewport, keeping the current viewport when it is already visible.
+    pub fn scroll_to_block(&mut self, addr: BlockAddr) {
+        let width = self.width.get();
+        if width == 0 {
+            return;
+        }
+        let turns_len = self.turns.borrow().len();
+        if addr.turn < turns_len {
+            self.ensure_materialized(addr.turn);
+        }
+        let env_rev = self.env_rev;
+        {
+            let env = ChatEnv {
+                lsp_diagnostics: &self.lsp_diagnostics,
+                rev: self.env_rev,
+                media: &self.media,
+            };
+            self.ensure_cache_at(addr.turn, width, &env, env_rev);
+        }
+        let viewport = self.viewport.get().max(1);
+        let current = self.scroll.borrow().offset;
+        // The view re-anchors its top row when materializing the overscan band
+        // changes a turn's measured height. Measure the band around the target
+        // first — iterating as the measured heights settle — so the anchor
+        // restore lands on the offset we asked for instead of drifting the
+        // focused block back out of view.
+        for _ in 0..3 {
+            let heights = self.content_heights(width, env_rev);
+            let total: u32 = heights.iter().sum();
+            let max_scroll = total.saturating_sub(viewport);
+            let Some((start, end)) = self.block_content_span(&heights, addr) else {
+                return;
+            };
+            let desired = if start < current {
+                start.min(max_scroll)
+            } else if end > current + viewport {
+                end.saturating_sub(viewport).min(max_scroll)
+            } else {
+                current.min(max_scroll)
+            };
+            let lo = desired.saturating_sub(viewport);
+            let hi = desired.saturating_add(viewport.saturating_mul(2));
+            let mut y = 0u32;
+            let mut window = Vec::new();
+            for (i, h) in heights.iter().enumerate() {
+                if y.saturating_add(*h) > lo && y < hi {
+                    window.push(i);
+                }
+                y = y.saturating_add(*h);
+            }
+            for &i in &window {
+                if i < turns_len
+                    && self
+                        .turns
+                        .borrow()
+                        .get(i)
+                        .is_some_and(|slot| slot.blocks.is_none())
+                {
+                    self.ensure_materialized(i);
+                }
+            }
+            {
+                let env = ChatEnv {
+                    lsp_diagnostics: &self.lsp_diagnostics,
+                    rev: self.env_rev,
+                    media: &self.media,
+                };
+                for &i in &window {
+                    self.ensure_cache_at(i, width, &env, env_rev);
+                }
+            }
+        }
+        let heights = self.content_heights(width, env_rev);
+        let total: u32 = heights.iter().sum();
+        let max_scroll = total.saturating_sub(viewport);
+        let Some((start, end)) = self.block_content_span(&heights, addr) else {
+            return;
+        };
+        let desired = if start < current {
+            start.min(max_scroll)
+        } else if end > current + viewport {
+            end.saturating_sub(viewport).min(max_scroll)
+        } else {
+            current.min(max_scroll)
+        };
+        let mut scroll = self.scroll.borrow_mut();
+        let before = scroll.offset;
+        scroll.offset = desired;
+        if scroll.offset != before {
+            scroll.touch();
+        }
+        scroll.sticky_bottom = scroll.offset >= max_scroll;
+    }
+
     fn handle_click(&mut self, column: u16, row: u16) {
         if !self.in_history(column, row) {
             return;
@@ -2485,11 +2913,13 @@ impl Chat {
         let content_y = self.scroll.borrow().offset + u32::from(row - rect.y);
         let width = self.width.get();
         let env_rev = self.env_rev;
+        let turns_len = self.turns.borrow().len();
         let mut start = 0u32;
         let mut target: Option<(BlockAddr, HitKind)> = None;
+        let mut focus_target: Option<BlockAddr> = None;
         {
             let turns = self.turns.borrow();
-            for slot in turns.iter() {
+            for (i, slot) in turns.iter().enumerate() {
                 let h = slot.height(width, env_rev);
                 if content_y < start + h {
                     if let Some(cache) = slot.cache() {
@@ -2498,14 +2928,19 @@ impl Chat {
                             .hits
                             .iter()
                             .find(|region| local >= region.start && local < region.end)
-                            .map(|region| (region.addr.clone(), region.kind));
+                            .map(|region| (region.addr, region.kind));
+                        focus_target = cache
+                            .block_spans
+                            .iter()
+                            .position(|span| local >= span.start && local < span.end)
+                            .map(|block| BlockAddr { turn: i, block });
                     }
                     break;
                 }
                 start += h;
             }
         }
-        if target.is_none() {
+        if target.is_none() && focus_target.is_none() {
             let in_flight = self.in_flight.borrow();
             if let Some(turn) = in_flight.as_ref() {
                 let h = turn.height(width, env_rev);
@@ -2517,11 +2952,19 @@ impl Chat {
                         .hits
                         .iter()
                         .find(|region| local >= region.start && local < region.end)
-                        .map(|region| (region.addr.clone(), region.kind));
+                        .map(|region| (region.addr, region.kind));
+                    focus_target = cache
+                        .block_spans
+                        .iter()
+                        .position(|span| local >= span.start && local < span.end)
+                        .map(|block| BlockAddr {
+                            turn: turns_len,
+                            block,
+                        });
                 }
             }
         }
-        if target.is_none() {
+        if target.is_none() && focus_target.is_none() {
             let in_flight_h = self
                 .in_flight
                 .borrow()
@@ -2529,7 +2972,7 @@ impl Chat {
                 .map_or(0, |turn| turn.height(width, env_rev));
             start += in_flight_h;
             let steered = self.steered.borrow();
-            for turn in steered.iter() {
+            for (i, turn) in steered.iter().enumerate() {
                 let h = turn.height(width, env_rev);
                 if content_y < start + h {
                     if let Some(cache) = turn.cache() {
@@ -2538,12 +2981,23 @@ impl Chat {
                             .hits
                             .iter()
                             .find(|region| local >= region.start && local < region.end)
-                            .map(|region| (region.addr.clone(), region.kind));
+                            .map(|region| (region.addr, region.kind));
+                        focus_target = cache
+                            .block_spans
+                            .iter()
+                            .position(|span| local >= span.start && local < span.end)
+                            .map(|block| BlockAddr {
+                                turn: turns_len + 1 + i,
+                                block,
+                            });
                     }
                     break;
                 }
                 start += h;
             }
+        }
+        if let Some(addr) = focus_target.or_else(|| target.as_ref().map(|(addr, _)| *addr)) {
+            self.pending_focus.set(Some(addr));
         }
         if let Some((addr, kind)) = target {
             match kind {
@@ -2562,6 +3016,12 @@ impl Chat {
 
     fn toggle_block(&mut self, addr: BlockAddr) {
         self.toggle_at(addr, BlockMessage::Toggle);
+    }
+
+    /// Toggle the body rows of the block keyboard focus sits on (Enter on a
+    /// focused chat block).
+    pub fn toggle_focused(&mut self, addr: BlockAddr) {
+        self.toggle_block(addr);
     }
 
     /// Toggle a tool header's title lines (its own control, for a `run_shell`
@@ -2956,12 +3416,22 @@ pub(crate) mod tests {
     }
 
     fn draw_at(chat: &Chat, area: Rect) -> ratatui::buffer::Buffer {
+        draw_focused_at(chat, area, None)
+    }
+
+    fn draw_focused_at(
+        chat: &Chat,
+        area: Rect,
+        focused: Option<BlockAddr>,
+    ) -> ratatui::buffer::Buffer {
         let backend = TestBackend::new(
             area.x.saturating_add(area.width),
             area.y.saturating_add(area.height),
         );
         let mut terminal = Terminal::new(backend).unwrap();
-        terminal.draw(|frame| chat.view(frame, area)).unwrap();
+        terminal
+            .draw(|frame| chat.view(frame, area, focused))
+            .unwrap();
         terminal.backend().buffer().clone()
     }
 
@@ -5308,6 +5778,122 @@ pub(crate) mod tests {
             .last()
             .map(Block::is_expanded);
         assert_eq!(expanded, Some(true));
+    }
+
+    #[test]
+    fn focus_navigation_walks_blocks_across_turns() {
+        let mut chat = Chat::new();
+        assert_eq!(chat.focus_last_block(), None);
+        chat.update(ChatMessage::BeginUserTurn {
+            content: "first".into(),
+            attachments: Vec::new(),
+        });
+        chat.update(ChatMessage::BeginUserTurn {
+            content: "second".into(),
+            attachments: Vec::new(),
+        });
+        let first = BlockAddr { turn: 0, block: 0 };
+        let second = BlockAddr { turn: 1, block: 0 };
+        assert_eq!(chat.focus_last_block(), Some(second));
+        assert_eq!(chat.focus_prev_block(second), Some(first));
+        assert_eq!(chat.focus_prev_block(first), None);
+        assert_eq!(chat.focus_next_block(first), Some(second));
+        assert_eq!(chat.focus_next_block(second), None);
+        assert!(chat.has_block(first));
+        assert!(!chat.has_block(BlockAddr { turn: 2, block: 0 }));
+    }
+
+    #[test]
+    fn toggle_focused_flips_the_focused_blocks_body() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::BeginUserTurn {
+            content: "check".into(),
+            attachments: Vec::new(),
+        });
+        chat.update(ChatMessage::ToolStarted {
+            name: "read_file".into(),
+            args: serde_json::json!({}),
+            worker: None,
+            spawn: None,
+            call_id: None,
+            waiting: false,
+        });
+        chat.update(ChatMessage::ToolFinished {
+            name: "read_file".into(),
+            ok: true,
+            output: String::new(),
+            worker: None,
+            spawn: None,
+            file_change: None,
+            streams: None,
+            duration_ms: 0,
+            call_id: None,
+        });
+        let addr = BlockAddr { turn: 1, block: 0 };
+        assert_eq!(in_flight_tool_state(&chat), (false, false));
+        chat.toggle_focused(addr);
+        assert_eq!(in_flight_tool_state(&chat), (true, false));
+        chat.toggle_focused(addr);
+        assert_eq!(in_flight_tool_state(&chat), (false, false));
+    }
+
+    #[test]
+    fn scroll_to_block_brings_off_screen_blocks_into_view() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load {
+            session: session_with_user_turns(30),
+        });
+        let _ = draw(&chat, 80, 10);
+        chat.scroll.borrow_mut().sticky_bottom = true;
+        let _ = draw(&chat, 80, 10);
+        let max_scroll = chat.total_height.get().saturating_sub(10);
+        assert_eq!(chat.scroll.borrow().offset, max_scroll);
+        let first = BlockAddr { turn: 0, block: 0 };
+        chat.scroll_to_block(first);
+        let _ = draw(&chat, 80, 10);
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            0,
+            "focusing the top block scrolls it into view"
+        );
+        // A block already fully in view leaves the viewport alone.
+        let second = BlockAddr { turn: 1, block: 0 };
+        let before = chat.scroll.borrow().offset;
+        chat.scroll_to_block(second);
+        assert_eq!(chat.scroll.borrow().offset, before);
+        // Focusing a block below the viewport scrolls down to it.
+        let last = BlockAddr { turn: 59, block: 0 };
+        chat.scroll_to_block(last);
+        let _ = draw(&chat, 80, 10);
+        let offset = chat.scroll.borrow().offset;
+        assert!(offset > 0);
+        let total = chat.total_height.get();
+        let width = chat.width.get();
+        let turns = chat.turns.borrow();
+        let last_turn = &turns[59];
+        let cache = last_turn.cache().expect("last turn rendered");
+        let turn_y = total - last_turn.height(width, chat.env_rev);
+        let span = cache.block_spans[0];
+        assert!(offset <= turn_y + span.start);
+        assert!(offset + 10 >= turn_y + span.end);
+    }
+
+    #[test]
+    fn focused_block_paints_the_accent_bar_in_the_left_margin() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::BeginUserTurn {
+            content: "hello".into(),
+            attachments: Vec::new(),
+        });
+        let area = Rect::new(1, 0, 79, 12);
+        let addr = BlockAddr { turn: 0, block: 0 };
+        let buf = draw_focused_at(&chat, area, Some(addr));
+        let painted: Vec<u16> = (0..12)
+            .filter(|y| buf[(0, *y)].symbol() == "│" && buf[(0, *y)].fg == theme::accent())
+            .collect();
+        assert!(!painted.is_empty(), "focused block paints the accent bar");
+        let unfocused = draw_focused_at(&chat, area, None);
+        assert!((0..12).all(|y| unfocused[(0, y)].symbol() != "│"));
     }
 
     /// Press and release inside the history pane: the click path the mouse

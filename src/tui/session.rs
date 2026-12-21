@@ -39,6 +39,54 @@ pub mod virtualizer;
 pub use bash::BashMessage;
 pub use chat::ChatMessage;
 pub use search::{SearchMessage, SearchPrompt};
+use segment::BlockAddr;
+
+/// The glyph painted in the vertical bar marking the focused item: a thin
+/// centred rule so it reads as a marker beside the content, not as text.
+const FOCUS_BAR: &str = "│";
+
+/// The width of the left column reserved for the focus bar.
+const FOCUS_BAR_WIDTH: u16 = 1;
+
+/// Paint the focused-item vertical bar over the left margin column `x` for
+/// rows `top..bottom`.
+fn paint_focus_bar(buf: &mut Buffer, x: u16, top: u16, bottom: u16) {
+    for y in top..bottom {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(FOCUS_BAR);
+            cell.set_style(Style::new().fg(theme::accent()));
+        }
+    }
+}
+
+/// Which surface keyboard focus currently belongs to: the prompt composer, or
+/// one block of the chat history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Focus {
+    #[default]
+    Input,
+    Chat(BlockAddr),
+}
+
+/// Focus-shift requests from the key map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusMessage {
+    /// Return focus to the prompt composer.
+    Input,
+    /// Move focus into the chat, on its newest block.
+    Chat,
+    /// Move focus to the previous chat block.
+    PrevBlock,
+    /// Move focus to the next chat block, leaving for the composer past the
+    /// last one.
+    NextBlock,
+    /// Move focus to the chat's first block (`g`).
+    FirstBlock,
+    /// Move focus to the chat's last block (`G`).
+    LastBlock,
+    /// Toggle expand/collapse of the focused chat block.
+    ToggleFocused,
+}
 
 /// Status shown while a sent turn waits for the model's first output (no
 /// token, reasoning chunk, or tool call has arrived yet).
@@ -60,6 +108,7 @@ pub enum MouseKind {
 pub enum SessionMessage {
     Text(TextAreaMessage),
     Chat(ChatMessage),
+    Focus(FocusMessage),
     /// A tool call paused on an `ask` permission rule; `id` routes the
     /// decision back through [`SessionEffect::PermissionDecide`].
     PermissionRequested {
@@ -416,6 +465,8 @@ pub struct SessionScreen {
     history_area: Cell<Rect>,
     /// Copy the chat selection on mouse-up (`[ui] copy-on-select`).
     copy_on_select: bool,
+    /// Which item currently holds keyboard focus (input by default).
+    focus: Focus,
     /// The session's deduped per-model usage (first-use ordered), rebuilt on
     /// load and extended live; the `/assisted-by` popup reads it at open.
     pub models_used: Vec<shuvarie_core::ModelUsage>,
@@ -461,6 +512,7 @@ impl SessionScreen {
             input_area: Cell::new(Rect::default()),
             history_area: Cell::new(Rect::default()),
             copy_on_select: false,
+            focus: Focus::Input,
             models_used: Vec::new(),
             pending_token: 0,
             requested_probes: Vec::new(),
@@ -721,11 +773,13 @@ impl SessionScreen {
         if let Some(m) = self.bash.map_event(key) {
             return Some(SessionMessage::Bash(m));
         }
-        if self.slash.active()
+        if matches!(self.focus, Focus::Input)
+            && self.slash.active()
             && let Some(m) = self.slash.map_event(key)
         {
             return Some(SessionMessage::Slash(m));
         }
+        let chat_focused = matches!(self.focus, Focus::Chat(_));
         if ctrl(key) {
             if let Some(m) = self.sidebar.map_event(key) {
                 return Some(SessionMessage::Sidebar(m));
@@ -735,14 +789,14 @@ impl SessionScreen {
                 // Ctrl+V stays the half-page scroll below.
                 KeyCode::Char('v') if ctrl_shift(key) => Some(SessionMessage::AttachClipboard),
                 KeyCode::Char('n') => {
-                    if self.input.wants_recall_down() {
+                    if !chat_focused && self.input.wants_recall_down() {
                         Some(SessionMessage::Text(TextAreaMessage::CursorDown))
                     } else {
                         Some(SessionMessage::Chat(ChatMessage::ScrollDown))
                     }
                 }
                 KeyCode::Char('p') => {
-                    if self.input.wants_recall_up() {
+                    if !chat_focused && self.input.wants_recall_up() {
                         Some(SessionMessage::Text(TextAreaMessage::CursorUp))
                     } else {
                         Some(SessionMessage::Chat(ChatMessage::ScrollUp))
@@ -751,6 +805,21 @@ impl SessionScreen {
                 KeyCode::Char('o') => Some(SessionMessage::Chat(ChatMessage::ToggleLastTool)),
                 // Emacs `C-v`: half a screen toward the end of the history.
                 KeyCode::Char('v') => Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown)),
+                // Vim-style scrolling while the chat holds focus: `C-d`/`C-u`
+                // half a page, `C-f`/`C-b` a full page.
+                KeyCode::Char('d') if chat_focused => {
+                    Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown))
+                }
+                KeyCode::Char('u') if chat_focused => {
+                    Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageUp))
+                }
+                KeyCode::Char('f') if chat_focused => {
+                    Some(SessionMessage::Chat(ChatMessage::ScrollPageDown))
+                }
+                KeyCode::Char('b') if chat_focused => {
+                    Some(SessionMessage::Chat(ChatMessage::ScrollPageUp))
+                }
+                _ if chat_focused => None,
                 _ => self.input.map_event(key).map(SessionMessage::Text),
             };
         }
@@ -764,7 +833,30 @@ impl SessionScreen {
                 KeyCode::Char('v') if alt_shift(key) => Some(SessionMessage::AttachClipboard),
                 // Emacs `M-v`: half a screen back toward the start.
                 KeyCode::Char('v') => Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageUp)),
+                _ if chat_focused => None,
                 _ => self.input.map_event(key).map(SessionMessage::Text),
+            };
+        }
+        if chat_focused {
+            if key.kind != KeyEventKind::Press {
+                return None;
+            }
+            return match key.code {
+                KeyCode::Up => Some(SessionMessage::Focus(FocusMessage::PrevBlock)),
+                KeyCode::Down => Some(SessionMessage::Focus(FocusMessage::NextBlock)),
+                // Vim-style motion: j/k step blocks like Down/Up, g/G jump to
+                // the ends of the chat.
+                KeyCode::Char('j') => Some(SessionMessage::Focus(FocusMessage::NextBlock)),
+                KeyCode::Char('k') => Some(SessionMessage::Focus(FocusMessage::PrevBlock)),
+                KeyCode::Char('g') => Some(SessionMessage::Focus(FocusMessage::FirstBlock)),
+                KeyCode::Char('G') => Some(SessionMessage::Focus(FocusMessage::LastBlock)),
+                KeyCode::PageDown => Some(SessionMessage::Chat(ChatMessage::ScrollPageDown)),
+                KeyCode::PageUp => Some(SessionMessage::Chat(ChatMessage::ScrollPageUp)),
+                KeyCode::Enter => Some(SessionMessage::Focus(FocusMessage::ToggleFocused)),
+                KeyCode::Escape | KeyCode::Tab | KeyCode::BackTab => {
+                    Some(SessionMessage::Focus(FocusMessage::Input))
+                }
+                _ => None,
             };
         }
         match key.code {
@@ -776,6 +868,9 @@ impl SessionScreen {
             }
             KeyCode::Up => Some(SessionMessage::Chat(ChatMessage::ScrollUp)),
             KeyCode::Down => Some(SessionMessage::Chat(ChatMessage::ScrollDown)),
+            KeyCode::Tab | KeyCode::BackTab if key.kind == KeyEventKind::Press => {
+                Some(SessionMessage::Focus(FocusMessage::Chat))
+            }
             KeyCode::Escape if key.kind == KeyEventKind::Press => {
                 if self.chat.is_streaming()
                     && self
@@ -1085,15 +1180,29 @@ impl SessionScreen {
     fn update_effect(&mut self, msg: SessionMessage) -> Option<SessionEffect> {
         match msg {
             SessionMessage::Text(m) => {
+                self.focus = Focus::Input;
                 if let Some(TextAreaEffect::Submit { content }) = self.input.update(m) {
                     return self.submit_prompt(content, false);
                 }
                 self.sync_slash();
                 None
             }
+            SessionMessage::Focus(msg) => {
+                self.handle_focus(msg);
+                None
+            }
             SessionMessage::Chat(msg) => {
                 self.observe_chat(&msg);
+                let reset_focus = matches!(
+                    &msg,
+                    ChatMessage::Load { .. } | ChatMessage::Forked { .. } | ChatMessage::Reset
+                );
                 self.chat.update(msg);
+                if reset_focus
+                    || matches!(self.focus, Focus::Chat(addr) if !self.chat.has_block(addr))
+                {
+                    self.focus = Focus::Input;
+                }
                 if let Some((turn, slot)) = self.chat.take_media_open()
                     && let Some((_, item)) = self.chat.image_hit_item(turn, slot)
                 {
@@ -1653,6 +1762,68 @@ impl SessionScreen {
         }
     }
 
+    /// Apply a focus-shift request from the key map. Moving focus to a block
+    /// also scrolls the chat until the block is fully in the viewport.
+    fn handle_focus(&mut self, msg: FocusMessage) {
+        match msg {
+            FocusMessage::Input => self.focus = Focus::Input,
+            FocusMessage::Chat => {
+                if let Some(addr) = self.chat.focus_last_block() {
+                    self.focus = Focus::Chat(addr);
+                    self.chat.scroll_to_block(addr);
+                }
+            }
+            FocusMessage::PrevBlock => {
+                if let Focus::Chat(addr) = self.focus
+                    && let Some(prev) = self.chat.focus_prev_block(addr)
+                {
+                    self.focus = Focus::Chat(prev);
+                    self.chat.scroll_to_block(prev);
+                }
+            }
+            FocusMessage::NextBlock => {
+                if let Focus::Chat(addr) = self.focus {
+                    match self.chat.focus_next_block(addr) {
+                        Some(next) => {
+                            self.focus = Focus::Chat(next);
+                            self.chat.scroll_to_block(next);
+                        }
+                        None => self.focus = Focus::Input,
+                    }
+                }
+            }
+            FocusMessage::FirstBlock => {
+                if let Focus::Chat(_) = self.focus
+                    && let Some(first) = self.chat.focus_first_block()
+                {
+                    self.focus = Focus::Chat(first);
+                    self.chat.scroll_to_block(first);
+                }
+            }
+            FocusMessage::LastBlock => {
+                if let Focus::Chat(_) = self.focus
+                    && let Some(last) = self.chat.focus_last_block()
+                {
+                    self.focus = Focus::Chat(last);
+                    self.chat.scroll_to_block(last);
+                }
+            }
+            FocusMessage::ToggleFocused => {
+                if let Focus::Chat(addr) = self.focus {
+                    self.chat.toggle_focused(addr);
+                    self.chat.scroll_to_block(addr);
+                }
+            }
+        }
+    }
+
+    fn focused_block(&self) -> Option<BlockAddr> {
+        match self.focus {
+            Focus::Chat(addr) => Some(addr),
+            Focus::Input => None,
+        }
+    }
+
     /// Mirror the streaming lifecycle onto the screen's busy/status row while
     /// the chat model owns the rendering-side state.
     fn observe_chat(&mut self, msg: &ChatMessage) {
@@ -1779,6 +1950,9 @@ impl SessionScreen {
         let input_area = self.input_area.get();
         if input_area.contains(ratatui::layout::Position::new(column, row)) {
             if !self.question.open && !self.permission.open && !self.passphrase.open {
+                if matches!(kind, MouseKind::Down) {
+                    self.focus = Focus::Input;
+                }
                 let msg = match kind {
                     MouseKind::Down => TextAreaMessage::MouseDown { column, row },
                     MouseKind::Drag => TextAreaMessage::MouseDrag { column, row },
@@ -1803,6 +1977,9 @@ impl SessionScreen {
             return None;
         }
         self.chat.update(ChatMessage::Mouse { kind, column, row });
+        if let Some(addr) = self.chat.take_pending_focus() {
+            self.focus = Focus::Chat(addr);
+        }
         if self.copy_on_select
             && let Some(text) = self.chat.take_pending_copy()
         {
@@ -1828,6 +2005,9 @@ impl SessionScreen {
             _ => "New Session".to_string(),
         };
         let bash_mode = self.is_bash_mode();
+        // The composer's focus bar column sits outside the text input; the
+        // input wraps against the width that remains.
+        let prompt_width = content_area.width.saturating_sub(FOCUS_BAR_WIDTH);
         let input_height = if self.permission.open {
             self.permission.desired_height(content_area.width as usize)
         } else if self.question.open {
@@ -1837,7 +2017,7 @@ impl SessionScreen {
         } else if self.slash_guard.active() {
             self.slash_guard.desired_height(content_area.width as usize)
         } else {
-            self.input.desired_height(content_area.width as usize)
+            self.input.desired_height(prompt_width as usize)
         };
         let working_rows = working_rows(&self.working_todos);
         let strip_rows = if self.permission.open
@@ -1894,7 +2074,7 @@ impl SessionScreen {
         let history_block = Block::new().padding(Padding::horizontal(2));
         let history_inner = history_block.inner(history_area);
         frame.render_widget(history_block, history_area);
-        self.chat.view(frame, history_inner);
+        self.chat.view(frame, history_inner, self.focused_block());
 
         // The pending-attachment strip sits directly above the composer,
         // aligned with the content column's left padding so the chips line
@@ -1920,7 +2100,19 @@ impl SessionScreen {
             } else {
                 theme::text()
             };
-            self.input.view(frame, input_area, text_color);
+            let [bar_area, text_area] =
+                Layout::horizontal([Length(FOCUS_BAR_WIDTH), Min(0)]).areas(input_area);
+            self.input.view(frame, text_area, text_color);
+            if matches!(self.focus, Focus::Input) {
+                // The reserved column outside the text input; left blank while
+                // the composer is not focused.
+                paint_focus_bar(
+                    frame.buffer_mut(),
+                    bar_area.x,
+                    bar_area.y,
+                    bar_area.bottom(),
+                );
+            }
         }
 
         if !self.question.open && !self.passphrase.open && self.slash.active() {
@@ -4414,6 +4606,171 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn focus_shifts_between_the_composer_and_chat_blocks() {
+        let mut screen = streaming_screen();
+        assert_eq!(screen.focus, Focus::Input);
+        let msg = screen
+            .map_event(&KeyCode::Tab.into())
+            .expect("Tab maps to focus shift");
+        assert!(matches!(msg, SessionMessage::Focus(FocusMessage::Chat)));
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 1, block: 0 }));
+        // Up walks the chat blocks; Down past the newest block returns to the
+        // composer.
+        let msg = screen.map_event(&KeyCode::Up.into()).unwrap();
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 0, block: 0 }));
+        let msg = screen.map_event(&KeyCode::Down.into()).unwrap();
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 1, block: 0 }));
+        let msg = screen.map_event(&KeyCode::Down.into()).unwrap();
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Input);
+        // Enter on a focused block requests its expand/collapse; Escape hands
+        // focus back to the composer.
+        screen.update(SessionMessage::Focus(FocusMessage::Chat));
+        assert!(matches!(
+            screen.map_event(&KeyCode::Enter.into()),
+            Some(SessionMessage::Focus(FocusMessage::ToggleFocused))
+        ));
+        assert!(matches!(
+            screen.map_event(&KeyCode::Escape.into()),
+            Some(SessionMessage::Focus(FocusMessage::Input))
+        ));
+    }
+
+    #[test]
+    fn vim_keys_navigate_the_chat_blocks() {
+        let mut screen = streaming_screen();
+        screen.update(SessionMessage::Focus(FocusMessage::Chat));
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 1, block: 0 }));
+        // `k` steps back a block, `j` forward.
+        let msg = screen.map_event(&KeyCode::Char('k').into()).unwrap();
+        assert!(matches!(
+            msg,
+            SessionMessage::Focus(FocusMessage::PrevBlock)
+        ));
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 0, block: 0 }));
+        let msg = screen.map_event(&KeyCode::Char('j').into()).unwrap();
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 1, block: 0 }));
+        // `g` jumps to the first block, `G` back to the last.
+        let msg = screen.map_event(&KeyCode::Char('g').into()).unwrap();
+        assert!(matches!(
+            msg,
+            SessionMessage::Focus(FocusMessage::FirstBlock)
+        ));
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 0, block: 0 }));
+        let msg = screen.map_event(&KeyCode::Char('G').into()).unwrap();
+        assert!(matches!(
+            msg,
+            SessionMessage::Focus(FocusMessage::LastBlock)
+        ));
+        screen.update(msg);
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 1, block: 0 }));
+    }
+
+    #[test]
+    fn vim_page_scroll_keys_scroll_the_chat_while_focused() {
+        let mut screen = streaming_screen();
+        screen.update(SessionMessage::Focus(FocusMessage::Chat));
+        let ctrl = |code| termina::event::KeyEvent::new(code, termina::event::Modifiers::CONTROL);
+        assert!(matches!(
+            screen.map_event(&ctrl(KeyCode::Char('d'))),
+            Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown))
+        ));
+        assert!(matches!(
+            screen.map_event(&ctrl(KeyCode::Char('u'))),
+            Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageUp))
+        ));
+        assert!(matches!(
+            screen.map_event(&ctrl(KeyCode::Char('f'))),
+            Some(SessionMessage::Chat(ChatMessage::ScrollPageDown))
+        ));
+        assert!(matches!(
+            screen.map_event(&ctrl(KeyCode::Char('b'))),
+            Some(SessionMessage::Chat(ChatMessage::ScrollPageUp))
+        ));
+        assert!(matches!(
+            screen.map_event(&KeyCode::PageDown.into()),
+            Some(SessionMessage::Chat(ChatMessage::ScrollPageDown))
+        ));
+        assert!(matches!(
+            screen.map_event(&KeyCode::PageUp.into()),
+            Some(SessionMessage::Chat(ChatMessage::ScrollPageUp))
+        ));
+    }
+
+    #[test]
+    fn mouse_clicks_shift_focus_between_chat_blocks_and_input() {
+        let mut screen = SessionScreen::new();
+        screen.update(SessionMessage::Chat(ChatMessage::BeginUserTurn {
+            content: "focus me".into(),
+            attachments: Vec::new(),
+        }));
+        let buf = draw(&screen, 80, 24);
+        let history = screen.history_area.get();
+        let row = (history.y..history.bottom())
+            .find(|y| {
+                (history.x..history.right())
+                    .map(|x| buf[(x, *y)].symbol().to_string())
+                    .collect::<String>()
+                    .contains("focus me")
+            })
+            .expect("the prompt row is painted");
+        let column = history.x + 3;
+        for kind in [MouseKind::Down, MouseKind::Up] {
+            screen.update(SessionMessage::Mouse { kind, column, row });
+        }
+        assert_eq!(screen.focus, Focus::Chat(BlockAddr { turn: 0, block: 0 }));
+        let input = screen.input_area.get();
+        screen.update(SessionMessage::Mouse {
+            kind: MouseKind::Down,
+            column: input.x + 3,
+            row: input.y,
+        });
+        assert_eq!(screen.focus, Focus::Input);
+    }
+
+    #[test]
+    fn focused_items_paint_a_left_bar() {
+        let mut screen = SessionScreen::new();
+        let buf = draw(&screen, 80, 24);
+        let input = screen.input_area.get();
+        assert_eq!(buf[(input.x, input.y)].symbol(), "│");
+        assert_eq!(buf[(input.x, input.y)].fg, theme::accent());
+        // The bar's column is reserved outside the text input: the composer
+        // box starts one column in.
+        assert_eq!(buf[(input.x + 1, input.y)].bg, theme::surface());
+        assert_ne!(buf[(input.x, input.y)].bg, theme::surface());
+
+        // Focusing the chat moves the bar from the composer to the block.
+        screen.update(SessionMessage::Chat(ChatMessage::BeginUserTurn {
+            content: "hello".into(),
+            attachments: Vec::new(),
+        }));
+        screen.update(SessionMessage::Focus(FocusMessage::Chat));
+        let buf = draw(&screen, 80, 24);
+        let input = screen.input_area.get();
+        assert_eq!(
+            buf[(input.x, input.y)].symbol(),
+            " ",
+            "bar hidden when unfocused"
+        );
+        assert_eq!(buf[(input.x + 1, input.y)].bg, theme::surface());
+        let history = screen.history_area.get();
+        let bar_col = history.x + 1;
+        assert!(
+            (history.y..history.bottom())
+                .any(|y| buf[(bar_col, y)].symbol() == "│"
+                    && buf[(bar_col, y)].fg == theme::accent()),
+            "the focused chat block paints the accent bar"
+        );
+    }
+
     fn screen_with_question(streaming: bool) -> SessionScreen {
         let mut screen = if streaming {
             streaming_screen()
@@ -5263,8 +5620,11 @@ mod compose_tests {
         let mut screen = SessionScreen::new();
         screen.input.width.set(40);
         // Tab with an empty composer no longer opens the viewer: the command
-        // owns that entry point.
-        assert!(key(&screen, KeyCode::Tab).is_none());
+        // owns that entry point, and Tab now shifts focus into the chat.
+        assert!(matches!(
+            key(&screen, KeyCode::Tab),
+            Some(SessionMessage::Focus(FocusMessage::Chat))
+        ));
         // The command routes to the viewer through the builtin action.
         screen.input.buffer.set("/images");
         assert!(matches!(

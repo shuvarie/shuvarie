@@ -35,7 +35,7 @@ pub(crate) const CHUNK_ROWS: u32 = 48;
 /// Address of a block inside the chat: the turn index and the block index
 /// within that turn. Turn indices past the committed turns address the
 /// in-flight turn.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockAddr {
     pub turn: usize,
     pub block: usize,
