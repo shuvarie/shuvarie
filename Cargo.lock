@@ -880,7 +880,7 @@ dependencies = [
  "encoding_rs",
  "fast-float2",
  "log",
- "quick-xml",
+ "quick-xml 0.42.0",
  "serde",
  "zip",
 ]
@@ -6032,6 +6032,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6609,7 +6618,9 @@ dependencies = [
 
 [[package]]
 name = "riglite"
-version = "0.48.0"
+version = "0.48.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a720e75db021529388955ede9103514cd97d8b37bc7792f1be628f85b10ee193"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -7368,7 +7379,7 @@ dependencies = [
  "csv",
  "html-to-markdown-rs",
  "pdf-extract",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rtf-parser",
  "zip",
 ]

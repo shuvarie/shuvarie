@@ -13,7 +13,7 @@ calamine = "0.40"
 csv = "1"
 html-to-markdown-rs = { version = "4", default-features = false }
 pdf-extract = "0.12.1"
-quick-xml = "0.42"
+quick-xml = "0.43"
 rtf-parser = { version = "0.5", default-features = false }
 zip = { version = "9.0", default-features = false, features = [
     "deflate-flate2-zlib-rs",
