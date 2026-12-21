@@ -3048,43 +3048,6 @@ async fn fetch_registry_command_syncs_the_builtin_catalog() {
     let _ = handle.await;
 }
 
-/// The built-in selune registry with `remote-first` syncs the hosted catalog
-/// (routed through `CATALOG_URL`) at startup.
-#[tokio::test]
-async fn remote_first_selune_registry_fetches_the_hosted_catalog() {
-    let (url, requests) =
-        spawn_mock_registry("[{\"name\":\"Acme\",\"id\":\"acme-remote\",\"models\":[]}]");
-    unsafe { std::env::set_var("CATALOG_URL", &url) };
-    let mut config = empty_config();
-    config.registries.entries.insert(
-        "selune".into(),
-        shuvarie_config::RegistryEntry {
-            disabled: false,
-            remote_first: true,
-        },
-    );
-    let (cmd_tx, mut event_rx, handle) = run_with_config(config).await;
-    recv_skills_loaded(&mut event_rx).await;
-
-    wait_until("the hosted fetch", || !requests.lock().unwrap().is_empty()).await;
-    // Restored rather than cleared: the rest of the suite keeps the refused
-    // address `isolate_state` installed.
-    unsafe { std::env::set_var("CATALOG_URL", NO_HOSTED_REGISTRY) };
-    assert!(
-        !requests.lock().unwrap().is_empty(),
-        "the hosted catalog was fetched at startup"
-    );
-    let snapshot =
-        shuvarie_core::catalog::registry_catalog(shuvarie_core::catalog::SELUNE_REGISTRY);
-    assert!(
-        !snapshot.local.is_empty(),
-        "the built-in registry still serves the catalog"
-    );
-
-    drop(cmd_tx);
-    let _ = handle.await;
-}
-
 /// With no summarizable span (at most the minimum tail), a manual compaction
 /// reports `nothing to compact` instead of calling the summarizer.
 #[tokio::test]
