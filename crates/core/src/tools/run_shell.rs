@@ -4,7 +4,7 @@ use shuvarie_llm::{ShellStreams, Tool, ToolContext, ToolExecutionError, ToolOutp
 use std::path::Path;
 
 use super::{DEFAULT_TIMEOUT_SECS, arg_value};
-use crate::passphrase::PassphraseGate;
+use crate::passphrase::{MAX_PASSPHRASE_ATTEMPTS, PassphraseGate};
 use crate::permissions::{Access, OutputInterrupt};
 use crate::shell::Shell;
 
@@ -136,8 +136,57 @@ pub(crate) struct ShellRun {
 /// Spawns `command` through `shell` in `cwd`, streaming live output through
 /// `shell_tx` as it arrives (the stream tail in tail mode, the full capture in
 /// raw mode). `timeout_secs: None` runs unbounded; a timeout kills the process
-/// group and reports the partial capture.
+/// group and reports the partial capture. When `passphrase` is present and
+/// gpg rejects the supplied passphrase, the command is re-run with a fresh
+/// prompt, up to [`MAX_PASSPHRASE_ATTEMPTS`] attempts.
 pub(crate) async fn run_shell_command(
+    shell: &Shell,
+    command: &str,
+    cwd: &Path,
+    timeout_secs: Option<u64>,
+    shell_tx: &ShellOutputTx,
+    interrupt: Option<&OutputInterrupt>,
+    passphrase: Option<&PassphraseGate>,
+) -> Result<ShellRun, String> {
+    let mut attempt = 1;
+    loop {
+        // Loopback pinentry never re-prompts after a wrong passphrase: gpg
+        // exits instead. Tag the prompts with the attempt number and re-run
+        // the command while the passphrase keeps getting rejected.
+        let gate = passphrase.map(|gate| gate.for_attempt(attempt, MAX_PASSPHRASE_ATTEMPTS));
+        let run = run_shell_command_once(
+            shell,
+            command,
+            cwd,
+            timeout_secs,
+            shell_tx,
+            interrupt,
+            gate.as_ref(),
+        )
+        .await?;
+        let answered = gate.as_ref().is_some_and(|gate| gate.answers() > 0);
+        if attempt >= MAX_PASSPHRASE_ATTEMPTS || !answered || !passphrase_rejected(&run) {
+            return Ok(run);
+        }
+        attempt += 1;
+    }
+}
+
+/// Whether a finished run failed because gpg rejected the passphrase it was
+/// given. Under loopback pinentry a wrong passphrase makes gpg exit with a
+/// `Bad passphrase` (secret keys) or `Bad session key` (symmetric) message
+/// rather than prompting again, so the runner re-runs the command.
+fn passphrase_rejected(run: &ShellRun) -> bool {
+    if run.status.success() || run.timed_out || run.interrupted.is_some() {
+        return false;
+    }
+    let captured = run.captured.to_lowercase();
+    captured.contains("bad passphrase") || captured.contains("bad session key")
+}
+
+/// One attempt of [`run_shell_command`]: spawns the child, streams its output,
+/// and enforces the timeout and output interrupt.
+async fn run_shell_command_once(
     shell: &Shell,
     command: &str,
     cwd: &Path,
@@ -1226,6 +1275,217 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_retries_a_rejected_passphrase() {
+        use tokio::sync::mpsc;
+
+        let (dir, _guard) = tempdir();
+        let shell = crate::shell::resolve(None).shell;
+        let (tx, mut rx) = mpsc::channel::<crate::passphrase::PassphraseRequest>(4);
+        let gate = PassphraseGate::new(tx);
+        // Mirrors gpg's loopback behaviour: a wrong passphrase makes the
+        // command exit with a `Bad passphrase` error instead of prompting
+        // again.
+        let command = "printf 'Enter passphrase: ' > /dev/tty; IFS= read -r p < /dev/tty; if [ \"$p\" = right ]; then printf 'signed\\n'; else printf 'gpg: signing failed: Bad passphrase\\n' >&2; exit 2; fi";
+        let run = tokio::spawn({
+            let shell = shell.clone();
+            let gate = gate.clone();
+            let dir = dir.path().to_path_buf();
+            async move {
+                run_shell_command(
+                    &shell,
+                    command,
+                    &dir,
+                    Some(5),
+                    &ShellOutputTx::new(mpsc::channel(64).0),
+                    None,
+                    Some(&gate),
+                )
+                .await
+            }
+        });
+        drop(gate);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("first prompt")
+            .expect("gate channel open");
+        assert_eq!(
+            (first.attempt, first.max_attempts),
+            (1, MAX_PASSPHRASE_ATTEMPTS)
+        );
+        first.respond.send(Some("wrong".into())).unwrap();
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("retry prompt")
+            .expect("gate channel open");
+        assert_eq!(
+            (second.attempt, second.max_attempts),
+            (2, MAX_PASSPHRASE_ATTEMPTS)
+        );
+        assert_eq!(second.command, command);
+        second.respond.send(Some("right".into())).unwrap();
+
+        let run = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("command should finish")
+            .unwrap()
+            .unwrap();
+        assert!(run.status.success(), "out={} err={}", run.out, run.err);
+        assert!(run.out.contains("signed"), "{}", run.out);
+        assert!(
+            rx.recv().await.is_none(),
+            "no prompt after the passphrase was accepted"
+        );
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_stops_after_three_rejected_passphrases() {
+        use tokio::sync::mpsc;
+
+        let (dir, _guard) = tempdir();
+        let shell = crate::shell::resolve(None).shell;
+        let (tx, mut rx) = mpsc::channel::<crate::passphrase::PassphraseRequest>(4);
+        let gate = PassphraseGate::new(tx);
+        let command = "printf 'Enter passphrase: ' > /dev/tty; IFS= read -r p < /dev/tty; printf 'gpg: signing failed: Bad passphrase\\n' >&2; exit 2";
+        let run = tokio::spawn({
+            let shell = shell.clone();
+            let gate = gate.clone();
+            let dir = dir.path().to_path_buf();
+            async move {
+                run_shell_command(
+                    &shell,
+                    command,
+                    &dir,
+                    Some(5),
+                    &ShellOutputTx::new(mpsc::channel(64).0),
+                    None,
+                    Some(&gate),
+                )
+                .await
+            }
+        });
+        drop(gate);
+        for attempt in 1..=MAX_PASSPHRASE_ATTEMPTS {
+            let request = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("prompt for attempt {attempt}"))
+                .expect("gate channel open");
+            assert_eq!(
+                (request.attempt, request.max_attempts),
+                (attempt, MAX_PASSPHRASE_ATTEMPTS)
+            );
+            request.respond.send(Some("wrong".into())).unwrap();
+        }
+        let run = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("command should give up")
+            .unwrap()
+            .unwrap();
+        assert!(!run.status.success());
+        assert!(run.captured.contains("Bad passphrase"), "{}", run.captured);
+        assert!(rx.recv().await.is_none(), "no fourth attempt");
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_does_not_retry_an_unrelated_failure() {
+        use tokio::sync::mpsc;
+
+        let (dir, _guard) = tempdir();
+        let shell = crate::shell::resolve(None).shell;
+        let (tx, mut rx) = mpsc::channel::<crate::passphrase::PassphraseRequest>(4);
+        let gate = PassphraseGate::new(tx);
+        let command = "printf 'Enter passphrase: ' > /dev/tty; IFS= read -r p < /dev/tty; printf 'gpg: decryption failed: No secret key\\n' >&2; exit 2";
+        let run = tokio::spawn({
+            let shell = shell.clone();
+            let gate = gate.clone();
+            let dir = dir.path().to_path_buf();
+            async move {
+                run_shell_command(
+                    &shell,
+                    command,
+                    &dir,
+                    Some(5),
+                    &ShellOutputTx::new(mpsc::channel(64).0),
+                    None,
+                    Some(&gate),
+                )
+                .await
+            }
+        });
+        drop(gate);
+        let request = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the prompt should arrive")
+            .expect("gate channel open");
+        request.respond.send(Some("whatever".into())).unwrap();
+        let run = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("command should finish")
+            .unwrap()
+            .unwrap();
+        assert!(!run.status.success());
+        assert!(rx.recv().await.is_none(), "the command is not re-run");
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_shell_cancelling_a_retry_stops_the_command() {
+        use tokio::sync::mpsc;
+
+        let (dir, _guard) = tempdir();
+        let shell = crate::shell::resolve(None).shell;
+        let (tx, mut rx) = mpsc::channel::<crate::passphrase::PassphraseRequest>(4);
+        let gate = PassphraseGate::new(tx);
+        let command = "printf 'Enter passphrase: ' > /dev/tty; IFS= read -r p < /dev/tty; printf 'gpg: signing failed: Bad passphrase\\n' >&2; exit 2";
+        let run = tokio::spawn({
+            let shell = shell.clone();
+            let gate = gate.clone();
+            let dir = dir.path().to_path_buf();
+            async move {
+                run_shell_command(
+                    &shell,
+                    command,
+                    &dir,
+                    Some(5),
+                    &ShellOutputTx::new(mpsc::channel(64).0),
+                    None,
+                    Some(&gate),
+                )
+                .await
+            }
+        });
+        drop(gate);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("first prompt")
+            .expect("gate channel open");
+        first.respond.send(Some("wrong".into())).unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("retry prompt")
+            .expect("gate channel open");
+        assert_eq!(second.attempt, 2);
+        second.respond.send(None).unwrap();
+        let run = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("cancelling the retry should end the command")
+            .unwrap()
+            .unwrap();
+        assert!(!run.status.success());
+        assert!(
+            rx.recv().await.is_none(),
+            "cancelling stops further retries"
+        );
+        drop(dir);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn extracts_a_loopback_passphrase_prompt_and_ignores_other_tty_text() {
         let mut pending = b"Enter pass".to_vec();
@@ -1322,16 +1582,29 @@ mod tests {
                 .await
             }
         });
-        let request = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
             .await
             .expect("gpg prompt")
             .expect("gate open");
         assert!(
-            request.prompt.to_lowercase().contains("passphrase"),
+            first.prompt.to_lowercase().contains("passphrase"),
             "{}",
-            request.prompt
+            first.prompt
         );
-        request.respond.send(Some("testpass".into())).unwrap();
+        assert_eq!(
+            (first.attempt, first.max_attempts),
+            (1, MAX_PASSPHRASE_ATTEMPTS)
+        );
+        first.respond.send(Some("wrongpass".into())).unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("gpg retry prompt")
+            .expect("gate open");
+        assert_eq!(
+            (second.attempt, second.max_attempts),
+            (2, MAX_PASSPHRASE_ATTEMPTS)
+        );
+        second.respond.send(Some("testpass".into())).unwrap();
         let run = tokio::time::timeout(std::time::Duration::from_secs(15), run)
             .await
             .expect("commit finish")

@@ -120,10 +120,14 @@ pub enum SessionMessage {
     Permission(PermissionMessage),
     /// A shell command paused on a GPG loopback passphrase prompt; `id` routes
     /// the answer back through [`SessionEffect::PassphraseAnswer`].
+    /// `attempt`/`max_attempts` drive the retry indicator: a rejected
+    /// passphrase re-runs the command and asks again with the attempt bumped.
     PassphraseRequested {
         id: u64,
         prompt: String,
         command: String,
+        attempt: usize,
+        max_attempts: usize,
     },
     Passphrase(PassphraseMessage),
     /// Left-button mouse activity at a terminal cell. Routed by zone: the
@@ -1500,8 +1504,11 @@ impl SessionScreen {
                 id,
                 prompt,
                 command,
+                attempt,
+                max_attempts,
             } => {
-                self.passphrase.open(id, prompt, command);
+                self.passphrase
+                    .open(id, prompt, command, attempt, max_attempts);
                 // A tool call inside a turn leaves the turn busy; a bash-mode
                 // command runs while the screen is idle, and must not leave a
                 // spinner behind once the prompt is answered.
@@ -4830,6 +4837,8 @@ mod tests {
             id: 9,
             prompt: "Enter passphrase:".into(),
             command: "git commit -m test".into(),
+            attempt: 1,
+            max_attempts: 3,
         });
         assert!(screen.passphrase.open);
         assert_eq!(screen.busy_kind, BusyKind::Idle, "bash mode stays idle");
@@ -4856,6 +4865,8 @@ mod tests {
             id: 11,
             prompt: "Enter passphrase:".into(),
             command: "git commit -m test".into(),
+            attempt: 1,
+            max_attempts: 3,
         });
         assert_eq!(screen.busy_kind, BusyKind::Waiting);
         assert_eq!(
@@ -4878,6 +4889,8 @@ mod tests {
             id: 10,
             prompt: "Enter passphrase:".into(),
             command: "gpg --detach-sign".into(),
+            attempt: 1,
+            max_attempts: 3,
         });
         assert!(matches!(
             screen.map_event(&KeyCode::Escape.into()),

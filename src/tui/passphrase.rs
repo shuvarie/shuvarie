@@ -4,7 +4,9 @@
 //! GnuPG's loopback pinentry is enabled, gpg asks for the passphrase on its
 //! controlling terminal instead of launching a pinentry program. The core
 //! captures that prompt and raises this dialog; the answer is fed back to gpg
-//! and never shown in the transcript.
+//! and never shown in the transcript. Loopback pinentry exits on a wrong
+//! passphrase, so the core re-runs the command and opens this dialog again
+//! with the attempt bumped (up to three attempts).
 
 use std::collections::VecDeque;
 
@@ -48,6 +50,10 @@ struct Prompt {
     id: u64,
     prompt: String,
     command: String,
+    /// 1-based attempt number for the command run.
+    attempt: usize,
+    /// The attempt count the core gives up at.
+    max_attempts: usize,
 }
 
 /// The passphrase dialog. Modal while open: it owns typing and editing keys
@@ -72,11 +78,20 @@ impl PassphraseUI {
         }
     }
 
-    pub fn open(&mut self, id: u64, prompt: String, command: String) {
+    pub fn open(
+        &mut self,
+        id: u64,
+        prompt: String,
+        command: String,
+        attempt: usize,
+        max_attempts: usize,
+    ) {
         let prompt = Prompt {
             id,
             prompt,
             command,
+            attempt,
+            max_attempts,
         };
         if self.open {
             self.pending.push_back(prompt);
@@ -241,13 +256,20 @@ impl PassphraseUI {
             return Vec::new();
         };
         let width = width.max(10) as usize;
-        let mut lines = vec![
-            Line::from(vec![
-                Span::raw("▸ ").fg(theme::accent()),
-                Span::raw("GPG passphrase").fg(theme::accent()).bold(),
-            ]),
-            Line::from(""),
+        let mut header = vec![
+            Span::raw("▸ ").fg(theme::accent()),
+            Span::raw("GPG passphrase").fg(theme::accent()).bold(),
         ];
+        if current.max_attempts > 1 {
+            header.push(
+                Span::raw(format!(
+                    " · attempt {}/{}",
+                    current.attempt, current.max_attempts
+                ))
+                .fg(theme::text_dim()),
+            );
+        }
+        let mut lines = vec![Line::from(header), Line::from("")];
 
         let prompt = current.prompt.trim();
         let mut prompt_rows = wrap_text(prompt, width);
@@ -273,6 +295,12 @@ impl PassphraseUI {
                 row
             };
             lines.push(Line::from(Span::raw(row).fg(theme::text_dim())));
+        }
+
+        if current.attempt > 1 {
+            lines.push(Line::from(
+                Span::raw("Wrong passphrase, try again").fg(theme::error()),
+            ));
         }
 
         lines.push(Line::from(""));
@@ -323,6 +351,8 @@ mod tests {
             1,
             "Enter passphrase: ".into(),
             "git commit -m \"sign\"".into(),
+            1,
+            3,
         );
         ui
     }
@@ -385,7 +415,13 @@ mod tests {
     #[test]
     fn queued_prompts_open_after_the_current_one() {
         let mut ui = opened();
-        ui.open(2, "Repeat passphrase:".into(), "gpg --symmetric".into());
+        ui.open(
+            2,
+            "Repeat passphrase:".into(),
+            "gpg --symmetric".into(),
+            1,
+            3,
+        );
         assert_eq!(ui.pending.len(), 1);
         let first = ui.update(PassphraseMessage::Submit).unwrap();
         let PassphraseEffect::Answer { id, .. } = first;
@@ -411,10 +447,48 @@ mod tests {
                     .collect()
             })
             .collect();
-        assert_eq!(rendered[0], "▸ GPG passphrase");
+        assert_eq!(rendered[0], "▸ GPG passphrase · attempt 1/3");
         assert_eq!(rendered[2], "Enter passphrase:");
         assert_eq!(rendered[3], "for `git commit -m \"sign\"`");
+        assert!(
+            !rendered
+                .iter()
+                .any(|line| line.contains("Wrong passphrase")),
+            "the first attempt is not flagged as rejected: {rendered:?}"
+        );
         assert!(rendered.last().unwrap().contains("Enter submit"));
         assert!(rendered.last().unwrap().contains("Esc cancel"));
+    }
+
+    #[test]
+    fn retry_prompt_shows_the_attempt_and_the_rejection() {
+        let mut ui = PassphraseUI::new();
+        ui.open(
+            2,
+            "Enter passphrase:".into(),
+            "git commit -m \"sign\"".into(),
+            2,
+            3,
+        );
+        let rendered: String = ui
+            .build_lines(60)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("▸ GPG passphrase · attempt 2/3"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains("Wrong passphrase, try again"),
+            "{rendered:?}"
+        );
+        assert!(ui.chars.is_empty(), "the retry starts with an empty input");
     }
 }

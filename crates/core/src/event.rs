@@ -362,12 +362,18 @@ pub enum Event {
     /// A command running in a shell tool wrote a GPG passphrase prompt to its
     /// controlling terminal (pinentry loopback mode) and is paused until the
     /// user answers. `prompt` is the text GPG printed, `command` the shell
-    /// command that triggered it; the TUI replies with
-    /// [`Command::PassphraseAnswer`].
+    /// command that triggered it, and `attempt`/`max_attempts` the retry
+    /// position (loopback pinentry exits on a wrong passphrase, so the command
+    /// is re-run and asks again with the attempt bumped); the TUI replies
+    /// with [`Command::PassphraseAnswer`].
     PassphraseRequested {
         id: u64,
         prompt: String,
         command: String,
+        /// 1-based attempt number for the command run.
+        attempt: usize,
+        /// The attempt count the run gives up at.
+        max_attempts: usize,
     },
     LspStatus {
         servers: Vec<shuvarie_lsp::LspStatus>,

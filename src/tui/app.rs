@@ -1999,10 +1999,14 @@ impl App {
                 id,
                 prompt,
                 command,
+                attempt,
+                max_attempts,
             } => Some(AppMessage::Session(SessionMessage::PassphraseRequested {
                 id,
                 prompt,
                 command,
+                attempt,
+                max_attempts,
             })),
             CoreEvent::LspStatus { servers } => Some(AppMessage::LspStatus { servers }),
             CoreEvent::LspDiagnostics { path, diagnostics } => {
@@ -5494,6 +5498,8 @@ mod tests {
             id: 8,
             prompt: "Enter passphrase:".into(),
             command: "git commit -m \"sign the release\"".into(),
+            attempt: 1,
+            max_attempts: 3,
         }));
         let (body, sounds) = sole_notice(&mut app);
         assert_eq!(

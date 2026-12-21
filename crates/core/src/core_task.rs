@@ -1957,6 +1957,8 @@ pub async fn run(
                         id,
                         prompt: req.prompt,
                         command: req.command,
+                        attempt: req.attempt,
+                        max_attempts: req.max_attempts,
                     })
                     .await;
             }
