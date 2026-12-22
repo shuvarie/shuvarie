@@ -388,10 +388,12 @@ fn next_connection_retry_caps_at_max() {
 #[test]
 fn progress_is_content_not_bookkeeping() {
     assert!(!shows_progress(&StreamItem::Delta {
-        text: String::new()
+        text: String::new(),
+        parent: None,
     }));
     assert!(!shows_progress(&StreamItem::Reasoning {
-        text: String::new()
+        text: String::new(),
+        parent: None,
     }));
     assert!(!shows_progress(&StreamItem::Overflow));
     assert!(!shows_progress(&StreamItem::Error {
@@ -399,17 +401,19 @@ fn progress_is_content_not_bookkeeping() {
         reason: "Turn error".into(),
     }));
     assert!(shows_progress(&StreamItem::Delta {
-        text: "half ".into()
+        text: "half ".into(),
+        parent: None,
     }));
     assert!(shows_progress(&StreamItem::Reasoning {
-        text: "thinking".into()
+        text: "thinking".into(),
+        parent: None,
     }));
     assert!(shows_progress(&main_tool_start("grep", "c1")));
     assert!(shows_progress(&main_tool_result("grep", "c1")));
     assert!(
         shows_progress(&StreamItem::Usage {
             usage: TokenUsage::default(),
-            worker: None,
+            parent: None,
         }),
         "a request that completed is progress, streamed text or not"
     );
@@ -425,16 +429,18 @@ async fn stream_events_forward_and_accumulate_usage() {
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
         StreamItem::Delta {
             text: "hello ".into(),
+            parent: None,
         },
         StreamItem::Usage {
             usage: TokenUsage::new()
                 .input_tokens(Some(10))
                 .output_tokens(Some(20))
                 .total_tokens(Some(30)),
-            worker: None,
+            parent: None,
         },
         StreamItem::Delta {
             text: "world".into(),
+            parent: None,
         },
         StreamItem::Done {
             text: "hello world".into(),
@@ -624,11 +630,11 @@ async fn committed_turn_persists_the_last_main_request_usage() {
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
         StreamItem::Usage {
             usage: call_one,
-            worker: None,
+            parent: None,
         },
         StreamItem::Usage {
             usage: call_two,
-            worker: None,
+            parent: None,
         },
         StreamItem::Done {
             text: "done".into(),
@@ -698,6 +704,7 @@ async fn stream_error_schedules_turn_retry_and_leaves_session_clean() {
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
         StreamItem::Delta {
             text: "partial".into(),
+            parent: None,
         },
         StreamItem::Error {
             message: "boom".into(),
@@ -774,22 +781,13 @@ async fn stream_done_waits_for_queued_worker_items_to_drain() {
             .output_tokens(Some(20))
             .total_tokens(Some(30)),
     };
-    let worker_result = StreamItem::ToolResult {
-        name: "grep".into(),
-        output: "found".into(),
-        ok: true,
-        worker: Some("explore_workspace".into()),
-        file_change: None,
-        streams: None,
-        spawn: Some(1),
-        call_id: "w1".into(),
-    };
+    let worker_result = subagent_tool_result("spawn-1", "w1");
     let worker_request_usage = StreamItem::Usage {
         usage: TokenUsage::new()
             .input_tokens(Some(5))
             .output_tokens(Some(7))
             .total_tokens(Some(12)),
-        worker: Some("explore_workspace".into()),
+        parent: Some("spawn-1".into()),
     };
     let (worker_tx, worker_rx) = tokio::sync::mpsc::channel::<StreamItem>(8);
     let _ = worker_tx.send(worker_request_usage).await;
@@ -896,41 +894,16 @@ async fn worker_events_forward_and_usage_accumulates() {
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(16);
 
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
-        StreamItem::WorkerStart {
-            name: "explore_workspace".into(),
-            args: serde_json::json!({ "task": "find the bug" }),
-            call_id: "w1".into(),
-        },
-        StreamItem::ToolStart {
-            name: "grep".into(),
-            args: serde_json::json!({ "pattern": "bug" }),
-            worker: Some("explore_workspace".into()),
-            spawn: Some(1),
-            call_id: "t1".into(),
-        },
-        StreamItem::ToolResult {
-            name: "grep".into(),
-            output: "found".into(),
-            ok: true,
-            worker: Some("explore_workspace".into()),
-            file_change: None,
-            streams: None,
-            spawn: Some(1),
-            call_id: "t1".into(),
-        },
-        StreamItem::WorkerResult {
-            name: "explore_workspace".into(),
-            output: "summary".into(),
-            ok: true,
-            spawn: Some(1),
-            call_id: "w1".into(),
-        },
+        subagent_start("w1"),
+        subagent_tool_start("w1", "t1"),
+        subagent_tool_result("w1", "t1"),
+        subagent_result("w1"),
         StreamItem::Usage {
             usage: TokenUsage::new()
                 .input_tokens(Some(10))
                 .output_tokens(Some(20))
                 .total_tokens(Some(30)),
-            worker: None,
+            parent: None,
         },
         StreamItem::Done {
             text: "done".into(),
@@ -981,15 +954,13 @@ async fn worker_events_forward_and_usage_accumulates() {
     let mut saw_snapshot = false;
     loop {
         match event_rx.recv().await {
-            Some(Event::WorkerStarted { name, .. }) if name == "explore_workspace" => {
+            Some(Event::SubagentStarted { call_id, .. }) if call_id == "w1" => {
                 saw_worker_start = true;
             }
-            Some(Event::ToolStarted { worker, .. })
-                if worker.as_deref() == Some("explore_workspace") =>
-            {
+            Some(Event::ToolStarted { parent, .. }) if parent.as_deref() == Some("w1") => {
                 saw_worker_tool = true;
             }
-            Some(Event::WorkerFinished { name, ok, .. }) if name == "explore_workspace" => {
+            Some(Event::SubagentFinished { call_id, ok, .. }) if call_id == "w1" => {
                 saw_worker_finish = ok;
             }
             Some(Event::UsageUpdate {
@@ -1020,9 +991,9 @@ async fn worker_events_forward_and_usage_accumulates() {
             None => break,
         }
     }
-    assert!(saw_worker_start, "expected WorkerStarted");
+    assert!(saw_worker_start, "expected SubagentStarted");
     assert!(saw_worker_tool, "expected nested tool event");
-    assert!(saw_worker_finish, "expected WorkerFinished");
+    assert!(saw_worker_finish, "expected SubagentFinished");
     assert!(saw_live_usage, "expected live UsageUpdate");
     assert!(saw_snapshot, "expected turn-end UsageSnapshot");
     let guard = session.lock().await;
@@ -1175,8 +1146,7 @@ fn main_tool_start(name: &str, call_id: &str) -> StreamItem {
     StreamItem::ToolStart {
         name: name.into(),
         args: serde_json::json!({}),
-        worker: None,
-        spawn: Some(1),
+        parent: None,
         call_id: call_id.into(),
     }
 }
@@ -1186,23 +1156,55 @@ fn main_tool_result(name: &str, call_id: &str) -> StreamItem {
         name: name.into(),
         output: "ok".into(),
         ok: true,
-        worker: None,
+        parent: None,
         file_change: None,
         streams: None,
-        spawn: Some(1),
         call_id: call_id.into(),
     }
 }
 
-fn worker_tool_result(call_id: &str) -> StreamItem {
+/// A `subagent` spawn opened by the main agent under `call_id`.
+fn subagent_start(call_id: &str) -> StreamItem {
+    StreamItem::SubagentStart {
+        instruction: "look around".into(),
+        call_id: call_id.into(),
+    }
+}
+
+/// The `subagent` spawn's own result: the tool result of the `subagent` call,
+/// carrying the spawn's final report.
+fn subagent_result(call_id: &str) -> StreamItem {
+    StreamItem::ToolResult {
+        name: shuvarie_llm::SUBAGENT_TOOL_NAME.into(),
+        output: "summary".into(),
+        ok: true,
+        parent: None,
+        file_change: None,
+        streams: None,
+        call_id: call_id.into(),
+    }
+}
+
+/// One of a subagent spawn's own tool calls returning, tagged with the spawn
+/// it ran inside.
+fn subagent_tool_result(parent: &str, call_id: &str) -> StreamItem {
     StreamItem::ToolResult {
         name: "grep".into(),
         output: "found".into(),
         ok: true,
-        worker: Some("explore_workspace".into()),
+        parent: Some(parent.into()),
         file_change: None,
         streams: None,
-        spawn: Some(1),
+        call_id: call_id.into(),
+    }
+}
+
+/// One of a subagent spawn's own tool calls starting, tagged with the spawn.
+fn subagent_tool_start(parent: &str, call_id: &str) -> StreamItem {
+    StreamItem::ToolStart {
+        name: "grep".into(),
+        args: serde_json::json!({}),
+        parent: Some(parent.into()),
         call_id: call_id.into(),
     }
 }
@@ -1214,6 +1216,7 @@ async fn steered_prompt_cuts_after_text_segment_before_tools_run() {
         vec![
             StreamItem::Delta {
                 text: "plan".into(),
+                parent: None,
             },
             main_tool_start("read_file", "c1"),
             main_tool_result("read_file", "c1"),
@@ -1263,9 +1266,11 @@ async fn steered_prompt_cuts_after_thinking_segment() {
         vec![
             StreamItem::Reasoning {
                 text: "thinking it through".into(),
+                parent: None,
             },
             StreamItem::Delta {
                 text: "the answer".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "the answer".into(),
@@ -1311,7 +1316,10 @@ async fn steered_prompt_waits_for_full_turn_without_boundary() {
     steer.arm();
     let (session, mut event_rx, mut stream_done_rx) = spawn_preempt_stream(
         vec![
-            StreamItem::Delta { text: "hi".into() },
+            StreamItem::Delta {
+                text: "hi".into(),
+                parent: None,
+            },
             StreamItem::Done {
                 text: "hi".into(),
                 usage: TokenUsage::default(),
@@ -1345,21 +1353,12 @@ async fn steered_prompt_ignores_worker_activity() {
     steer.arm();
     let (session, mut event_rx, mut stream_done_rx) = spawn_preempt_stream(
         vec![
-            StreamItem::WorkerStart {
-                name: "explore_workspace".into(),
-                args: serde_json::json!({}),
-                call_id: "w1".into(),
-            },
-            StreamItem::ToolStart {
-                name: "grep".into(),
-                args: serde_json::json!({}),
-                worker: Some("explore_workspace".into()),
-                spawn: Some(1),
-                call_id: "t1".into(),
-            },
-            worker_tool_result("t1"),
+            subagent_start("w1"),
+            subagent_tool_start("w1", "t1"),
+            subagent_tool_result("w1", "t1"),
             StreamItem::Delta {
                 text: "straggler-era delta".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "x".into(),
@@ -1399,28 +1398,13 @@ async fn steered_prompt_cuts_when_worker_batch_settles() {
     steer.arm();
     let (session, mut event_rx, mut stream_done_rx) = spawn_preempt_stream(
         vec![
-            StreamItem::WorkerStart {
-                name: "explore_workspace".into(),
-                args: serde_json::json!({}),
-                call_id: "w1".into(),
-            },
-            StreamItem::ToolStart {
-                name: "grep".into(),
-                args: serde_json::json!({}),
-                worker: Some("explore_workspace".into()),
-                spawn: Some(1),
-                call_id: "t1".into(),
-            },
-            worker_tool_result("t1"),
-            StreamItem::WorkerResult {
-                name: "explore_workspace".into(),
-                output: "summary".into(),
-                ok: true,
-                spawn: Some(1),
-                call_id: "w1".into(),
-            },
+            subagent_start("w1"),
+            subagent_tool_start("w1", "t1"),
+            subagent_tool_result("w1", "t1"),
+            subagent_result("w1"),
             StreamItem::Delta {
                 text: "next round".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "next round".into(),
@@ -1433,11 +1417,11 @@ async fn steered_prompt_cuts_when_worker_batch_settles() {
     )
     .await;
 
-    let mut saw_worker_finish = false;
+    let mut saw_subagent_finish = false;
     let mut saw_cancel = false;
     while let Some(event) = event_rx.recv().await {
         match event {
-            Event::WorkerFinished { .. } => saw_worker_finish = true,
+            Event::SubagentFinished { .. } => saw_subagent_finish = true,
             Event::StreamCancelled => {
                 saw_cancel = true;
                 break;
@@ -1445,18 +1429,23 @@ async fn steered_prompt_cuts_when_worker_batch_settles() {
             _ => {}
         }
     }
-    assert!(saw_worker_finish);
-    assert!(saw_cancel, "cut fires after the worker batch settles");
+    assert!(saw_subagent_finish);
+    assert!(saw_cancel, "cut fires after the spawn settles");
     assert_eq!(stream_done_rx.recv().await, Some(StreamOutcome::Preempted));
     let guard = session.lock().await;
     assert_eq!(
         guard.tool_records.len(),
         1,
-        "the worker's internal tool call stays persisted"
+        "the spawn is the one persisted call: its inner tools live in the transcript"
     );
-    assert_eq!(
-        guard.tool_records[0].worker.as_deref(),
-        Some("explore_workspace")
+    assert_eq!(guard.tool_records[0].name, "subagent");
+    assert!(
+        matches!(
+            guard.tool_records[0].transcript.as_slice(),
+            [crate::tool_record::SubagentItem::Tool { name, ok: true, .. }] if name == "grep"
+        ),
+        "the spawn's inner chat rode along: {:?}",
+        guard.tool_records[0].transcript
     );
 }
 
@@ -1472,6 +1461,7 @@ async fn steered_prompt_cuts_only_after_whole_multi_tool_batch() {
             main_tool_result("read_file", "c2"),
             StreamItem::Delta {
                 text: "next round".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "next round".into(),
@@ -1516,10 +1506,9 @@ async fn permission_deny_cuts_the_turn_after_the_denied_result() {
                 name: "read_file".into(),
                 output: "permission denied: paths: deny \".env\"".into(),
                 ok: false,
-                worker: None,
+                parent: None,
                 file_change: None,
                 streams: None,
-                spawn: Some(1),
                 call_id: "c1".into(),
             },
             StreamItem::Done {
@@ -1656,12 +1645,15 @@ async fn steered_prompt_waits_for_thinking_to_complete() {
         vec![
             StreamItem::Reasoning {
                 text: "first burst".into(),
+                parent: None,
             },
             StreamItem::Reasoning {
                 text: " — second burst".into(),
+                parent: None,
             },
             StreamItem::Delta {
                 text: "the answer".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "the answer".into(),
@@ -1706,9 +1698,13 @@ async fn steered_prompt_waits_for_text_to_complete() {
     steer.arm();
     let (session, mut event_rx, mut stream_done_rx) = spawn_preempt_stream(
         vec![
-            StreamItem::Delta { text: "one".into() },
+            StreamItem::Delta {
+                text: "one".into(),
+                parent: None,
+            },
             StreamItem::Delta {
                 text: " two".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "one two".into(),
@@ -1735,35 +1731,20 @@ async fn steered_prompt_waits_for_text_to_complete() {
 
 #[tokio::test]
 async fn steered_prompt_cuts_when_worker_straggler_result_lags() {
-    // A worker's internal tool result may straggle past its
-    // `WorkerResult` on the merged stream; the lagging pair must not
-    // keep the main batch from settling, so the cut still fires.
+    // A subagent's inner tool result may straggle past the spawn's result
+    // on the merged stream; the lagging pair must not keep the main batch
+    // from settling, so the cut still fires.
     let steer = SteerSignal::default();
     steer.arm();
     let (session, mut event_rx, mut stream_done_rx) = spawn_preempt_stream(
         vec![
-            StreamItem::WorkerStart {
-                name: "explore_workspace".into(),
-                args: serde_json::json!({}),
-                call_id: "w1".into(),
-            },
-            StreamItem::ToolStart {
-                name: "grep".into(),
-                args: serde_json::json!({}),
-                worker: Some("explore_workspace".into()),
-                spawn: Some(1),
-                call_id: "t1".into(),
-            },
-            StreamItem::WorkerResult {
-                name: "explore_workspace".into(),
-                output: "summary".into(),
-                ok: true,
-                spawn: Some(1),
-                call_id: "w1".into(),
-            },
-            worker_tool_result("t1"),
+            subagent_start("w1"),
+            subagent_tool_start("w1", "t1"),
+            subagent_result("w1"),
+            subagent_tool_result("w1", "t1"),
             StreamItem::Delta {
                 text: "next round".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "next round".into(),
@@ -1800,7 +1781,10 @@ async fn unarmed_signal_never_cuts() {
     let steer = SteerSignal::default();
     let (session, mut event_rx, mut stream_done_rx) = spawn_preempt_stream(
         vec![
-            StreamItem::Delta { text: "a".into() },
+            StreamItem::Delta {
+                text: "a".into(),
+                parent: None,
+            },
             main_tool_start("read_file", "c1"),
             main_tool_result("read_file", "c1"),
             StreamItem::Done {
@@ -1878,6 +1862,7 @@ async fn steered_prompt_cuts_mid_stream_when_armed_between_actions() {
     let _ = item_tx
         .send(StreamItem::Delta {
             text: "working".into(),
+            parent: None,
         })
         .await;
     match event_rx.recv().await {
@@ -1900,6 +1885,7 @@ async fn steered_prompt_cuts_mid_stream_when_armed_between_actions() {
     let _ = item_tx
         .send(StreamItem::Delta {
             text: "should never stream".into(),
+            parent: None,
         })
         .await;
     // The interrupted-turn persist broadcasts the model use before the
@@ -1966,12 +1952,12 @@ async fn interrupted_turn_persists_pending_tools_as_killed() {
             original_content: None,
             new_content: None,
             duration_ms: 5,
+            transcript: Vec::new(),
         }],
         pending_tools: vec![PendingToolCall {
             call_id: "c2".into(),
             name: "run_shell".into(),
             args_json: r#"{"command":"sleep 30"}"#.into(),
-            worker: None,
             started: std::time::Instant::now(),
         }],
         attribution: shuvarie_db::Attribution {
@@ -2094,8 +2080,7 @@ fn gate_call(call_id: &str) -> QueuedCall {
     QueuedCall {
         call_id: call_id.into(),
         name: "read_file".into(),
-        worker: None,
-        spawn: None,
+        parent: None,
     }
 }
 
@@ -2147,18 +2132,21 @@ fn the_gate_settles_a_call_that_never_ran() {
     assert!(gate.batches.is_empty(), "the drained batch is forgotten");
 }
 
-/// Worker-internal calls form their own batch (rig runs them sequentially), and
-/// a worker-tool call of the manager spends from the manager batch's slots.
+/// A subagent's inner calls form their own batch (rig runs them sequentially),
+/// and a `subagent` spawn of the manager spends from the manager batch's slots.
 #[test]
 fn the_gate_keeps_batches_apart() {
     let mut gate = ToolGate::new(1);
     assert!(gate.start(ToolBatch::Manager, gate_call("m1")));
     assert!(!gate.start(ToolBatch::Manager, gate_call("m2")));
-    // The worker run's own batch is unaffected by the manager's full slot.
+    // The subagent's own batch is unaffected by the manager's full slot, and
+    // sequential whatever the scene's concurrency: its second call waits.
     let mut inner = gate_call("w1");
-    inner.worker = Some("explore_workspace".into());
-    inner.spawn = Some(7);
-    assert!(gate.start(ToolBatch::Worker(7), inner));
+    inner.parent = Some("spawn-7".into());
+    let mut inner2 = gate_call("w2");
+    inner2.parent = Some("spawn-7".into());
+    assert!(gate.start(ToolBatch::Subagent("spawn-7".into()), inner));
+    assert!(!gate.start(ToolBatch::Subagent("spawn-7".into()), inner2));
     // And the manager's queued call takes the manager's freed slot.
     let promoted = gate.settle(ToolBatch::Manager, "m1").expect("m2 waits");
     assert_eq!(promoted.call_id, "m2");
@@ -2216,27 +2204,17 @@ async fn batched_calls_are_announced_waiting_and_start_in_call_order() {
     assert!(done_rx.try_recv().is_ok(), "the turn still settles");
 }
 
-/// A spawned worker is a dynamic tool of the manager's batch: with one slot free
-/// it is announced waiting like any other call, and the promotion names it with
-/// the empty worker name the UI's worker-tool blocks carry.
+/// A `subagent` spawn is a dynamic tool of the manager's batch: with the slot
+/// taken it is announced waiting like any other call, and the promotion names
+/// it plainly, so the UI's subagent block leaves its queued state.
 #[tokio::test]
-async fn a_queued_worker_call_is_promoted_with_its_worker_marker() {
+async fn a_queued_subagent_spawn_is_promoted_plainly() {
     let (_session, mut event_rx, mut done_rx) = spawn_preempt_stream(
         vec![
             main_tool_start("read_file", "c1"),
-            StreamItem::WorkerStart {
-                name: "explore_workspace".into(),
-                args: serde_json::json!({"task": "find it"}),
-                call_id: "w1".into(),
-            },
+            subagent_start("w1"),
             main_tool_result("read_file", "c1"),
-            StreamItem::WorkerResult {
-                name: "explore_workspace".into(),
-                output: "found".into(),
-                ok: true,
-                spawn: Some(1),
-                call_id: "w1".into(),
-            },
+            subagent_result("w1"),
             StreamItem::Done {
                 text: "done".into(),
                 usage: TokenUsage::default(),
@@ -2252,14 +2230,14 @@ async fn a_queued_worker_call_is_promoted_with_its_worker_marker() {
     let mut promoted = None;
     while let Some(event) = event_rx.recv().await {
         match event {
-            Event::WorkerStarted {
+            Event::SubagentStarted {
                 call_id,
                 waiting: queued,
                 ..
             } => waiting = Some((call_id, queued)),
             Event::ToolRunning {
-                call_id, worker, ..
-            } => promoted = Some((call_id, worker)),
+                call_id, parent, ..
+            } => promoted = Some((call_id, parent)),
             Event::StreamDone { .. } => break,
             _ => {}
         }
@@ -2267,12 +2245,12 @@ async fn a_queued_worker_call_is_promoted_with_its_worker_marker() {
     assert_eq!(
         waiting,
         Some(("w1".to_string(), true)),
-        "the worker call waits behind the running tool"
+        "the spawn waits behind the running tool"
     );
     assert_eq!(
         promoted,
-        Some(("w1".to_string(), Some(String::new()))),
-        "the promotion matches the UI's worker-tool block"
+        Some(("w1".to_string(), None)),
+        "the promotion names the spawn's own call"
     );
     assert!(done_rx.try_recv().is_ok());
 }
@@ -2306,6 +2284,7 @@ async fn committed_turn_reports_and_persists_its_meta() {
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
         StreamItem::Delta {
             text: "done".into(),
+            parent: None,
         },
         StreamItem::Done {
             text: "done".into(),
@@ -2422,11 +2401,13 @@ async fn text_runs_seal_at_tool_gaps() {
     let stream: shuvarie_llm::StreamStream = Box::pin(futures_util::stream::iter(vec![
         StreamItem::Delta {
             text: "start".into(),
+            parent: None,
         },
         main_tool_start("read_file", "c1"),
         main_tool_result("read_file", "c1"),
         StreamItem::Delta {
             text: "\n\nresumed".into(),
+            parent: None,
         },
         StreamItem::Done {
             text: "start\n\nresumed".into(),
@@ -2576,6 +2557,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
             None,
             None,
             5,
+            "",
         )
         .await
         .unwrap();
@@ -2599,6 +2581,7 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
         vec![
             StreamItem::Delta {
                 text: "first".into(),
+                parent: None,
             },
             StreamItem::Error {
                 message: "dropped again".into(),
@@ -2641,11 +2624,13 @@ async fn resumed_attempt_finishes_the_interrupted_reply_row() {
         vec![
             StreamItem::Delta {
                 text: "second".into(),
+                parent: None,
             },
             main_tool_start("grep", "c2"),
             main_tool_result("grep", "c2"),
             StreamItem::Delta {
                 text: "\n\ndone".into(),
+                parent: None,
             },
             StreamItem::Done {
                 text: "second\n\ndone".into(),
@@ -2902,6 +2887,7 @@ async fn fork_session_after_a_turn_walks_to_the_reply() {
             None,
             None,
             0,
+            "",
         )
         .await
         .unwrap();
@@ -3093,38 +3079,32 @@ async fn delete_branch_of_an_unknown_node_is_a_no_op() {
 
 #[tokio::test]
 async fn shell_chunks_resolve_to_their_own_concurrent_calls() {
-    // One worker runs two `run_shell` calls concurrently: each streamed
-    // chunk resolves against the pending calls' args and must carry its
-    // own call id. A chunk arriving after its call settled (no pending
-    // candidate left) resolves to `None`.
+    // One subagent runs two `run_shell` calls: each streamed chunk resolves
+    // against the pending calls' args and must carry its own call id. A
+    // chunk arriving after its call settled (no pending candidate left)
+    // resolves to `None`.
     let items = vec![
-        StreamItem::WorkerStart {
-            name: "run_tests".into(),
-            args: serde_json::json!({ "task": "verify" }),
-            call_id: "w1".into(),
-        },
+        subagent_start("w1"),
         StreamItem::ToolStart {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo test" }),
-            worker: Some("run_tests".into()),
-            spawn: Some(1),
+            parent: Some("w1".into()),
             call_id: "s1".into(),
         },
         StreamItem::ToolStart {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo clippy" }),
-            worker: Some("run_tests".into()),
-            spawn: Some(1),
+            parent: Some("w1".into()),
             call_id: "s2".into(),
         },
         StreamItem::ShellOutput {
-            worker: Some("run_tests".into()),
+            parent: Some("w1".into()),
             command: "cargo clippy".into(),
             stdout: "clippy tail".into(),
             stderr: String::new(),
         },
         StreamItem::ShellOutput {
-            worker: Some("run_tests".into()),
+            parent: Some("w1".into()),
             command: "cargo test".into(),
             stdout: "test tail".into(),
             stderr: String::new(),
@@ -3133,25 +3113,18 @@ async fn shell_chunks_resolve_to_their_own_concurrent_calls() {
             name: "run_shell".into(),
             output: "exit 0\ntest tail".into(),
             ok: true,
-            worker: Some("run_tests".into()),
+            parent: Some("w1".into()),
             file_change: None,
             streams: None,
-            spawn: Some(1),
             call_id: "s1".into(),
         },
         StreamItem::ShellOutput {
-            worker: Some("run_tests".into()),
+            parent: Some("w1".into()),
             command: "cargo test".into(),
             stdout: "straggler".into(),
             stderr: String::new(),
         },
-        StreamItem::WorkerResult {
-            name: "run_tests".into(),
-            output: "done".into(),
-            ok: true,
-            spawn: Some(1),
-            call_id: "w1".into(),
-        },
+        subagent_result("w1"),
         StreamItem::Done {
             text: "done".into(),
             usage: TokenUsage::default(),
@@ -3163,13 +3136,13 @@ async fn shell_chunks_resolve_to_their_own_concurrent_calls() {
     let mut chunks: Vec<(Option<String>, Option<String>, String)> = Vec::new();
     while let Some(event) = event_rx.recv().await {
         if let Event::ToolOutput {
-            worker,
+            parent,
             call_id,
             stdout,
             ..
         } = event
         {
-            chunks.push((worker, call_id, stdout));
+            chunks.push((parent, call_id, stdout));
         }
     }
     assert_eq!(
@@ -3180,17 +3153,9 @@ async fn shell_chunks_resolve_to_their_own_concurrent_calls() {
     assert_eq!(
         chunks,
         vec![
-            (
-                Some("run_tests".into()),
-                Some("s2".into()),
-                "clippy tail".into()
-            ),
-            (
-                Some("run_tests".into()),
-                Some("s1".into()),
-                "test tail".into()
-            ),
-            (Some("run_tests".into()), None, "straggler".into()),
+            (Some("w1".into()), Some("s2".into()), "clippy tail".into()),
+            (Some("w1".into()), Some("s1".into()), "test tail".into()),
+            (Some("w1".into()), None, "straggler".into()),
         ],
         "each chunk routes to its own call; the settled call's chunk is unresolved"
     );
@@ -3201,27 +3166,21 @@ async fn ambiguous_shell_chunk_stays_unresolved() {
     // Two concurrent calls running the identical command cannot be told
     // apart: the chunk resolves to `None` instead of guessing.
     let items = vec![
-        StreamItem::WorkerStart {
-            name: "run_tests".into(),
-            args: serde_json::json!({ "task": "verify" }),
-            call_id: "w1".into(),
-        },
+        subagent_start("w1"),
         StreamItem::ToolStart {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo test" }),
-            worker: Some("run_tests".into()),
-            spawn: Some(1),
+            parent: Some("w1".into()),
             call_id: "s1".into(),
         },
         StreamItem::ToolStart {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo test" }),
-            worker: Some("run_tests".into()),
-            spawn: Some(1),
+            parent: Some("w1".into()),
             call_id: "s2".into(),
         },
         StreamItem::ShellOutput {
-            worker: Some("run_tests".into()),
+            parent: Some("w1".into()),
             command: "cargo test".into(),
             stdout: "tail".into(),
             stderr: String::new(),
@@ -3249,7 +3208,7 @@ async fn merged_turn_channels_follow_their_tool_start() {
     let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<crate::tools::ShellChunk>(4);
     let _ = chunk_tx
         .send(crate::tools::ShellChunk {
-            worker: Some("run_tests".into()),
+            parent: Some("w1".into()),
             command: "cargo test".into(),
             stdout: "tail".into(),
             stderr: String::new(),
@@ -3260,8 +3219,7 @@ async fn merged_turn_channels_follow_their_tool_start() {
         Box::pin(futures_util::stream::iter(vec![StreamItem::ToolStart {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo test" }),
-            worker: Some("run_tests".into()),
-            spawn: Some(1),
+            parent: Some("w1".into()),
             call_id: "s1".into(),
         }]));
     let merged = merge_turn_channels(llm, chunk_rx);
@@ -3393,6 +3351,7 @@ async fn failed_turn_state() -> (Store, uuid::Uuid, shuvarie_db::StoredMessage) 
             None,
             None,
             0,
+            "",
         )
         .await
         .unwrap();
@@ -3669,6 +3628,7 @@ async fn a_cooperative_cancel_persists_the_partial_as_interrupted() {
         vec![
             StreamItem::Delta {
                 text: "partial".into(),
+                parent: None,
             },
             StreamItem::Cancelled {
                 reason: "cancelled by the user".into(),
@@ -3688,9 +3648,9 @@ async fn a_cooperative_cancel_persists_the_partial_as_interrupted() {
 
 #[tokio::test]
 async fn a_cut_worker_call_is_persisted_as_killed() {
-    // A worker spawned from the manager's batch is a call like any other: cut
+    // A `subagent` spawn from the manager's batch is a call like any other: cut
     // off mid-run it leaves a killed record, so the reloaded turn keeps the
-    // worker block the live pane showed instead of losing it.
+    // subagent block the live pane showed instead of losing it.
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store
         .create_session("worker", None, None, None)
@@ -3708,11 +3668,7 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
         &store,
         &session,
         vec![
-            StreamItem::WorkerStart {
-                name: "explore_workspace".into(),
-                args: serde_json::json!({"task": "look around"}),
-                call_id: "w1".into(),
-            },
+            subagent_start("w1"),
             StreamItem::Cancelled {
                 reason: "cancelled by the user".into(),
             },
@@ -3731,13 +3687,8 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
         .iter()
         .find(|tc| tc.message_id == reply_id)
         .expect("the cut worker call is recorded");
-    assert_eq!(call.name, "explore_workspace");
-    assert!(call.killed, "the worker never returned");
-    assert_eq!(
-        call.worker.as_deref(),
-        Some(""),
-        "the empty worker name is the TUI's worker-call marker"
-    );
+    assert_eq!(call.name, "subagent");
+    assert!(call.killed, "the spawn never returned");
     assert!(
         call.args_json.contains("look around"),
         "the record keeps the call's arguments: {}",
@@ -3747,7 +3698,7 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
 
 #[tokio::test]
 async fn a_completed_worker_call_leaves_no_killed_record() {
-    // The complement of the test above: a worker that returned before the cut
+    // The complement of the test above: a subagent that returned before the cut
     // is a completed call, so the interrupted row must not carry a phantom
     // killed record for it.
     let mut store = Store::open_in_memory().await.unwrap();
@@ -3767,20 +3718,11 @@ async fn a_completed_worker_call_leaves_no_killed_record() {
         &store,
         &session,
         vec![
-            StreamItem::WorkerStart {
-                name: "explore_workspace".into(),
-                args: serde_json::json!({"task": "look around"}),
-                call_id: "w1".into(),
-            },
-            StreamItem::WorkerResult {
-                name: "explore_workspace".into(),
-                output: "summary".into(),
-                ok: true,
-                spawn: Some(1),
-                call_id: "w1".into(),
-            },
+            subagent_start("w1"),
+            subagent_result("w1"),
             StreamItem::Delta {
                 text: "partial".into(),
+                parent: None,
             },
             StreamItem::Cancelled {
                 reason: "cancelled by the user".into(),
@@ -3794,10 +3736,128 @@ async fn a_completed_worker_call_leaves_no_killed_record() {
     let stored = store.load_session(id).await.unwrap();
     assert_eq!(stored.messages.len(), 2, "the partial reply was committed");
     let reply_id = stored.messages[1].id;
+    let calls: Vec<_> = stored
+        .tool_calls
+        .iter()
+        .filter(|tc| tc.message_id == reply_id)
+        .collect();
+    assert_eq!(calls.len(), 1, "the returned spawn is persisted once");
+    assert_eq!(calls[0].name, "subagent");
     assert!(
-        stored.tool_calls.iter().all(|tc| tc.message_id != reply_id),
-        "the returned worker call is not persisted as killed: {:?}",
+        !calls[0].killed,
+        "the returned subagent call is not persisted as killed: {:?}",
         stored.tool_calls
+    );
+}
+
+/// A subagent spawn's whole conversation rides the merged turn stream: its
+/// inner text, reasoning and tool calls forward as events tagged with the
+/// spawn's call id (never joining the main reply), and its record persists
+/// with the transcript in order — one main-chat call, one tool_calls row.
+#[tokio::test]
+async fn subagent_inner_chat_forwards_and_persists_as_one_transcript() {
+    let items = vec![
+        subagent_start("w1"),
+        StreamItem::Delta {
+            text: "looking".into(),
+            parent: Some("w1".into()),
+        },
+        StreamItem::Reasoning {
+            text: "let me think".into(),
+            parent: Some("w1".into()),
+        },
+        subagent_tool_start("w1", "t1"),
+        subagent_tool_result("w1", "t1"),
+        StreamItem::Delta {
+            text: "found it".into(),
+            parent: Some("w1".into()),
+        },
+        StreamItem::ToolResult {
+            name: shuvarie_llm::SUBAGENT_TOOL_NAME.into(),
+            output: "final report".into(),
+            ok: true,
+            parent: None,
+            file_change: None,
+            streams: None,
+            call_id: "w1".into(),
+        },
+        StreamItem::Done {
+            text: "done".into(),
+            usage: TokenUsage::default(),
+        },
+    ];
+    let (session, mut event_rx, mut done_rx) =
+        spawn_preempt_stream(items, SteerSignal::default(), DenyCut::default(), 1).await;
+
+    let mut inner_text = Vec::new();
+    let mut inner_reasoning = Vec::new();
+    let mut inner_tool_started = false;
+    let mut inner_tool_finished = false;
+    let mut subagent_finished = None;
+    while let Some(event) = event_rx.recv().await {
+        match event {
+            Event::SubagentText { parent, text } if parent == "w1" => inner_text.push(text),
+            Event::SubagentReasoning { parent, text } if parent == "w1" => {
+                inner_reasoning.push(text)
+            }
+            Event::ToolStarted { parent, name, .. }
+                if parent.as_deref() == Some("w1") && name == "grep" =>
+            {
+                inner_tool_started = true;
+            }
+            Event::ToolFinished { parent, name, .. }
+                if parent.as_deref() == Some("w1") && name == "grep" =>
+            {
+                inner_tool_finished = true;
+            }
+            Event::SubagentFinished { ok, call_id, .. } if call_id == "w1" => {
+                subagent_finished = Some(ok);
+            }
+            Event::StreamDone { .. } => {}
+            _ => {}
+        }
+    }
+    assert_eq!(
+        inner_text,
+        vec!["looking".to_string(), "found it".to_string()]
+    );
+    assert_eq!(inner_reasoning, vec!["let me think".to_string()]);
+    assert!(inner_tool_started, "the inner tool call announced");
+    assert!(inner_tool_finished, "the inner tool result arrived");
+    assert_eq!(subagent_finished, Some(true));
+    assert_eq!(
+        done_rx.recv().await,
+        Some(StreamOutcome::Finished),
+        "the turn completes"
+    );
+
+    let guard = session.lock().await;
+    assert_eq!(guard.messages.len(), 1, "one assistant reply");
+    assert_eq!(
+        guard.messages[0].content, "done",
+        "the subagent's text never joins the main reply"
+    );
+    assert_eq!(guard.tool_records.len(), 1, "one main-chat call");
+    let record = &guard.tool_records[0];
+    assert_eq!(record.name, "subagent");
+    assert_eq!(record.output, "final report");
+    assert!(record.ok);
+    assert!(
+        matches!(
+            record.transcript.as_slice(),
+            [
+                crate::tool_record::SubagentItem::Text { text: first },
+                crate::tool_record::SubagentItem::Reasoning { text: thought, .. },
+                crate::tool_record::SubagentItem::Tool { name, ok: true, output, .. },
+                crate::tool_record::SubagentItem::Text { text: second },
+            ] if first == "looking"
+                && thought == "let me think"
+                && name == "grep"
+                && output == "found"
+                && second == "found it"
+        ),
+        "the transcript keeps the inner chat in order: {:?}",
+        record.transcript
     );
 }
 

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use ratatui::prelude::*;
-use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use ratatui_image::FontSize;
 use serde_json::Value;
 use shuvarie_core::tool_record::ToolRecord;
@@ -14,7 +14,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::blocks::{
     Block, BlockMessage, ChatEnv, ContextBlock, MediaBlock, ReasoningBlock, SteeredPrompt,
-    SystemText, TextBlock, ToolBlock, ToolMessage, UserPrompt,
+    SubagentBlock, SubagentMessage, SubagentStatus, SystemText, TextBlock, ToolBlock, ToolMessage,
+    UserPrompt,
 };
 use super::media::{CHIP_ROWS, MediaBytes, MediaStore, MediaWrite};
 use super::segment::{BlockAddr, HitKind, ResolvedRow, Segment, slice_visual, visual_row_text};
@@ -316,12 +317,10 @@ pub enum ChatMessage {
     ToolStarted {
         name: String,
         args: Value,
-        worker: Option<String>,
-        /// The spawn id of the worker run the call happened inside: with one
-        /// worker spawned several times in parallel, its runs' blocks each
-        /// carry their own id (badged in the header; the fallback match keys
-        /// on it).
-        spawn: Option<u64>,
+        /// The subagent spawn the call happened inside (`None` for the main
+        /// agent's own calls): a subagent's inner tool calls land in its own
+        /// chat, never in the main one.
+        parent: Option<String>,
         call_id: Option<String>,
         /// The call is queued behind its batch's tool-concurrency limit: the
         /// block opens in the waiting state (a still `◇` instead of the
@@ -330,21 +329,19 @@ pub enum ChatMessage {
         waiting: bool,
     },
     /// A queued call's turn came: rig freed a concurrency slot for it and it is
-    /// running now. Resolves to its block by call id (the name+worker fallback
-    /// for events without one) and only moves a block that was waiting.
+    /// running now. Resolves to its block by call id (the name fallback for
+    /// events without one) and only moves a block that was waiting. A
+    /// `subagent` call names its spawn block instead of a tool block.
     ToolRunning {
         name: String,
-        worker: Option<String>,
-        spawn: Option<u64>,
+        parent: Option<String>,
         call_id: Option<String>,
     },
     ToolFinished {
         name: String,
         ok: bool,
         output: String,
-        worker: Option<String>,
-        /// The spawn id of the worker run the call happened inside.
-        spawn: Option<u64>,
+        parent: Option<String>,
         file_change: Option<FileChange>,
         streams: Option<ShellStreams>,
         duration_ms: u64,
@@ -352,30 +349,48 @@ pub enum ChatMessage {
     },
     ToolOutput {
         tool: String,
-        worker: Option<String>,
+        parent: Option<String>,
         /// The call id the core resolved for this streamed chunk (the shell
         /// call it was produced by); `None` when ambiguous, in which case the
-        /// name+worker fallback routes it.
+        /// name fallback routes it.
         call_id: Option<String>,
         stdout: String,
         stderr: String,
     },
-    WorkerStarted {
-        name: String,
-        args: Value,
+    /// A `subagent` spawn opened: the main chat shows its block; its inner
+    /// activity (text, reasoning, tool calls) carries the spawn's call id as
+    /// its `parent`.
+    SubagentStarted {
+        instruction: String,
         call_id: Option<String>,
-        /// The spawned worker call is queued behind the same concurrency limit
-        /// as [`ChatMessage::ToolStarted`]'s `waiting`: worker-tool calls spend
-        /// from the main agent batch's slots too.
+        /// The spawn is queued behind the batch's concurrency limit, like a
+        /// queued tool call: the block opens in the waiting state.
         waiting: bool,
     },
-    WorkerFinished {
-        name: String,
+    /// The spawn answered: `ok` with the report the main agent's model gets as
+    /// the tool result.
+    SubagentFinished {
         ok: bool,
-        output: String,
         duration_ms: u64,
         call_id: Option<String>,
     },
+    /// A fragment of one spawn's own reply text, for the drawer's inner chat.
+    SubagentText {
+        parent: String,
+        text: String,
+    },
+    /// A fragment of one spawn's own reasoning.
+    SubagentReasoning {
+        parent: String,
+        text: String,
+    },
+    /// Open the drawer on the subagent block at this address (Ctrl+O with the
+    /// block focused).
+    OpenSubagent {
+        addr: BlockAddr,
+    },
+    /// Scroll the subagent drawer, or close it.
+    Drawer(DrawerMove),
     StreamDone,
     /// The turn's display metadata (model, scene, wall-clock duration), which
     /// the core sends just before the turn's terminal event: it lands on the
@@ -624,6 +639,35 @@ enum Axis {
     Code,
 }
 
+/// How the subagent drawer's viewport moves (or closes). The drawer is a
+/// modal right-hand overlay showing one subagent spawn's inner chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerMove {
+    Up,
+    Down,
+    WheelUp,
+    WheelDown,
+    HalfUp,
+    HalfDown,
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+    Close,
+    /// Swallow the key: the drawer is open and the key does nothing here.
+    Swallow,
+}
+
+/// The open subagent drawer: which block it shows and where its viewport is.
+#[derive(Debug, Clone, Copy)]
+struct DrawerState {
+    target: BlockAddr,
+    offset: u32,
+    /// Follow the bottom while the inner chat streams; released by scrolling
+    /// up and re-engaged at the bottom again.
+    sticky_bottom: bool,
+}
+
 pub struct Chat {
     turns: RefCell<Vec<TurnData>>,
     in_flight: RefCell<Option<TurnData>>,
@@ -696,6 +740,13 @@ pub struct Chat {
     /// Set by a click on a chat block so the session can shift keyboard focus
     /// to the block the click landed on.
     pending_focus: Cell<Option<BlockAddr>>,
+    /// The open subagent drawer (the right-hand window showing one spawn's
+    /// inner chat), if any.
+    drawer: RefCell<Option<DrawerState>>,
+    /// The drawer body's painted height and content height (set by the last
+    /// `view_drawer`), so its scroll keys measure against the real geometry.
+    drawer_viewport: Cell<u32>,
+    drawer_total: Cell<u32>,
 }
 
 impl Chat {
@@ -784,6 +835,9 @@ impl Chat {
             pending_media: RefCell::new(BTreeSet::new()),
             pending_media_open: Cell::new(None),
             pending_focus: Cell::new(None),
+            drawer: RefCell::new(None),
+            drawer_viewport: Cell::new(0),
+            drawer_total: Cell::new(0),
         }
     }
 
@@ -928,15 +982,27 @@ impl Chat {
             ChatMessage::ToolStarted {
                 name,
                 args,
-                worker,
-                spawn,
+                parent,
                 call_id,
                 waiting,
             } => {
+                if let Some(parent) = parent {
+                    // A subagent's own tool call: it lands in that spawn's
+                    // inner chat, never in the main one.
+                    self.with_subagent(&parent, |subagent| {
+                        subagent.update(SubagentMessage::ToolStarted {
+                            name: name.clone(),
+                            args: args.to_string(),
+                            call_id: call_id.clone(),
+                            waiting,
+                        })
+                    });
+                    return;
+                }
                 self.streaming = true;
                 let mut in_flight = self.in_flight.borrow_mut();
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
-                let block = ToolBlock::new(name, args.to_string(), worker, spawn, call_id);
+                let block = ToolBlock::new(name, args.to_string(), call_id);
                 turn.push_block(Block::Tool(Box::new(if waiting {
                     block.queued()
                 } else {
@@ -945,14 +1011,35 @@ impl Chat {
             }
             ChatMessage::ToolRunning {
                 name,
-                worker,
-                spawn,
+                parent,
                 call_id,
             } => {
-                let promoted =
-                    self.with_running_tool(&name, &worker, spawn, call_id.as_deref(), |block| {
-                        block.update(BlockMessage::Tool(ToolMessage::Run))
+                if let Some(parent) = parent {
+                    let applied = self.with_subagent(&parent, |subagent| {
+                        subagent.update(SubagentMessage::ToolRunning {
+                            name: name.clone(),
+                            call_id: call_id.clone(),
+                        })
                     });
+                    if applied {
+                        self.touch_in_flight();
+                    }
+                    return;
+                }
+                if name == shuvarie_llm::SUBAGENT_TOOL_NAME {
+                    // A queued spawn's turn came: its block leaves the waiting
+                    // state.
+                    let call_id = call_id.clone().unwrap_or_default();
+                    let applied = self
+                        .with_subagent(&call_id, |subagent| subagent.update(SubagentMessage::Run));
+                    if applied {
+                        self.touch_in_flight();
+                    }
+                    return;
+                }
+                let promoted = self.with_running_tool(&name, call_id.as_deref(), |block| {
+                    block.update(BlockMessage::Tool(ToolMessage::Run))
+                });
                 if promoted {
                     self.touch_in_flight();
                 }
@@ -961,8 +1048,7 @@ impl Chat {
                 name,
                 ok,
                 output,
-                worker,
-                spawn,
+                parent,
                 file_change,
                 streams,
                 duration_ms,
@@ -972,7 +1058,24 @@ impl Chat {
                     Some(streams) => (streams.stdout, streams.stderr),
                     None => (output, String::new()),
                 };
-                self.with_running_tool(&name, &worker, spawn, call_id.as_deref(), |block| {
+                if let Some(parent) = parent {
+                    let applied = self.with_subagent(&parent, |subagent| {
+                        subagent.update(SubagentMessage::ToolFinished {
+                            name: name.clone(),
+                            ok,
+                            output: display_output.clone(),
+                            stderr: display_stderr.clone(),
+                            file_change: file_change.clone(),
+                            duration_ms,
+                            call_id: call_id.clone(),
+                        })
+                    });
+                    if applied {
+                        self.touch_in_flight();
+                    }
+                    return;
+                }
+                self.with_running_tool(&name, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::Finish {
                         ok,
                         output: display_output,
@@ -985,60 +1088,84 @@ impl Chat {
             }
             ChatMessage::ToolOutput {
                 tool,
-                worker,
+                parent,
                 call_id,
                 stdout,
                 stderr,
             } => {
-                let updated =
-                    self.with_running_tool(&tool, &worker, None, call_id.as_deref(), |block| {
-                        block.update(BlockMessage::Tool(ToolMessage::Output { stdout, stderr }))
+                if let Some(parent) = parent {
+                    let applied = self.with_subagent(&parent, |subagent| {
+                        subagent.update(SubagentMessage::ToolOutput {
+                            tool: tool.clone(),
+                            call_id: call_id.clone(),
+                            stdout: stdout.clone(),
+                            stderr: stderr.clone(),
+                        })
                     });
+                    if applied {
+                        self.touch_in_flight();
+                    }
+                    return;
+                }
+                let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
+                    block.update(BlockMessage::Tool(ToolMessage::Output { stdout, stderr }))
+                });
                 if updated {
                     self.touch_in_flight();
                 }
             }
-            ChatMessage::WorkerStarted {
-                name,
-                args,
+            ChatMessage::SubagentStarted {
+                instruction,
                 call_id,
                 waiting,
             } => {
                 self.streaming = true;
                 let mut in_flight = self.in_flight.borrow_mut();
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
-                let block =
-                    ToolBlock::new(name, args.to_string(), Some(String::new()), None, call_id);
-                turn.push_block(Block::Tool(Box::new(if waiting {
-                    block.queued()
-                } else {
-                    block
-                })));
+                turn.push_block(Block::Subagent(Box::new(SubagentBlock::new(
+                    instruction,
+                    call_id.unwrap_or_default(),
+                    waiting,
+                ))));
             }
-            ChatMessage::WorkerFinished {
-                name,
+            ChatMessage::SubagentFinished {
                 ok,
-                output,
                 duration_ms,
                 call_id,
             } => {
-                self.with_running_tool(
-                    &name,
-                    &Some(String::new()),
-                    None,
-                    call_id.as_deref(),
-                    |block| {
-                        block.update(BlockMessage::Tool(ToolMessage::Finish {
-                            ok,
-                            output,
-                            stderr: String::new(),
-                            file_change: None,
-                            duration_ms,
-                        }))
-                    },
-                );
+                let call_id = call_id.unwrap_or_default();
+                self.with_subagent(&call_id, |subagent| {
+                    subagent.update(SubagentMessage::Finish { ok, duration_ms })
+                });
                 self.touch_in_flight();
             }
+            ChatMessage::SubagentText { parent, text } => {
+                let applied = self.with_subagent(&parent, |subagent| {
+                    subagent.update(SubagentMessage::Text(text.clone()))
+                });
+                if applied {
+                    self.touch_in_flight();
+                }
+            }
+            ChatMessage::SubagentReasoning { parent, text } => {
+                let applied = self.with_subagent(&parent, |subagent| {
+                    subagent.update(SubagentMessage::Reasoning(text.clone()))
+                });
+                if applied {
+                    self.touch_in_flight();
+                }
+            }
+            ChatMessage::OpenSubagent { addr } => {
+                // A focused subagent block opens its drawer; Ctrl+O on any
+                // other block falls back to the newest subagent (or the last
+                // tool block's body).
+                if self.block_is_subagent(addr) {
+                    self.open_drawer(addr);
+                } else {
+                    self.toggle_last_tool();
+                }
+            }
+            ChatMessage::Drawer(mv) => self.drawer_move(mv),
             ChatMessage::TurnMeta { meta } => {
                 if let Some(turn) = self.in_flight.borrow_mut().as_mut() {
                     turn.set_meta(Some(meta));
@@ -1067,6 +1194,7 @@ impl Chat {
                 self.title_toggled.clear();
                 self.code_collapsed.clear();
                 self.clear_selection();
+                self.close_drawer();
                 let mut scroll = self.scroll.borrow_mut();
                 scroll.offset = 0;
                 scroll.sticky_bottom = true;
@@ -1522,6 +1650,151 @@ impl Chat {
 
         self.render_scrollbar(frame, area, scroll_y, total);
         self.evict(&mut turns, scroll_y, viewport);
+    }
+
+    /// Draw the open subagent drawer into `area`: a right-hand window over the
+    /// chat — an opaque surface with a seam on its left edge, a title row, then
+    /// the spawn's instruction and its own chat (reasoning, text, tool calls),
+    /// following the bottom while the subagent streams unless the reader
+    /// scrolled away.
+    pub fn view_drawer(&self, frame: &mut Frame<'_>, area: Rect) {
+        if area.width < 12 || area.height < 5 {
+            return;
+        }
+        let Some(state) = *self.drawer.borrow() else {
+            return;
+        };
+        let turns_len = self.turns.borrow().len();
+        if state.target.turn < turns_len {
+            let needs = self
+                .turns
+                .borrow()
+                .get(state.target.turn)
+                .is_some_and(|turn| turn.blocks.is_none());
+            if needs {
+                let mut turns = self.turns.borrow_mut();
+                let toggled = &self.toggled;
+                let title_toggled = &self.title_toggled;
+                let code_collapsed = &self.code_collapsed;
+                let stored = self.stored.as_ref();
+                let interrupted = self.interrupted;
+                let streaming = self.streaming;
+                if let (Some(slot), Some(session)) = (turns.get_mut(state.target.turn), stored) {
+                    slot.materialize(
+                        || materialize_blocks(session, state.target.turn),
+                        toggled,
+                        title_toggled,
+                        code_collapsed,
+                        state.target.turn,
+                        interrupted && !streaming && state.target.turn + 1 == turns_len,
+                    );
+                }
+            }
+        }
+        let env = ChatEnv {
+            lsp_diagnostics: &self.lsp_diagnostics,
+            rev: self.env_rev,
+            media: &self.media,
+        };
+        // The seam takes one column on the left, the content is inset one more
+        // column and keeps a strip of padding on the right.
+        let content = Rect {
+            x: area.x + 2,
+            y: area.y + 2,
+            width: area.width.saturating_sub(4),
+            height: area.height.saturating_sub(3),
+        };
+        let (title, segments) = {
+            let turns = self.turns.borrow();
+            let in_flight = self.in_flight.borrow();
+            let block = if state.target.turn < turns_len {
+                turns
+                    .get(state.target.turn)
+                    .and_then(|turn| turn.blocks.as_ref())
+                    .and_then(|blocks| blocks.get(state.target.block))
+            } else {
+                in_flight
+                    .as_ref()
+                    .and_then(|turn| turn.blocks.as_deref())
+                    .and_then(|blocks| blocks.get(state.target.block))
+            };
+            let Some(Block::Subagent(subagent)) = block else {
+                return;
+            };
+            (
+                drawer_title(subagent),
+                subagent.view_drawer(content.width, &env),
+            )
+        };
+        let buf = frame.buffer_mut();
+        // The drawer is an opaque surface: clear the cells the chat behind it
+        // painted, then lay the seam, title and divider over it.
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.reset();
+                    cell.set_symbol(" ");
+                    cell.set_style(Style::new().bg(theme::overlay()));
+                }
+            }
+        }
+        for y in area.top()..area.bottom() {
+            if let Some(cell) = buf.cell_mut((area.x, y)) {
+                cell.set_symbol("│");
+                cell.set_style(Style::new().fg(theme::popup_border()).bg(theme::overlay()));
+            }
+        }
+        let title_area = Rect {
+            x: content.x,
+            y: area.y,
+            width: content.width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::raw(title)).fg(theme::accent()).bold())
+                .style(Style::new().bg(theme::overlay())),
+            title_area,
+        );
+        let divider =
+            Line::from(Span::raw("─".repeat(usize::from(content.width))).fg(theme::text_muted()));
+        frame.render_widget(
+            Paragraph::new(divider).style(Style::new().bg(theme::overlay())),
+            Rect {
+                x: content.x,
+                y: area.y + 1,
+                width: content.width,
+                height: 1,
+            },
+        );
+        let heights: Vec<u32> = segments
+            .iter()
+            .map(|seg| seg.measure(content.width))
+            .collect();
+        let total: u32 = heights.iter().sum();
+        let viewport = u32::from(content.height);
+        self.drawer_viewport.set(viewport);
+        self.drawer_total.set(total);
+        let offset = {
+            let mut drawer = self.drawer.borrow_mut();
+            let Some(state) = drawer.as_mut() else {
+                return;
+            };
+            let max_scroll = total.saturating_sub(viewport);
+            if state.sticky_bottom {
+                state.offset = max_scroll;
+            }
+            state.offset = state.offset.min(max_scroll);
+            state.offset
+        };
+        let buf = frame.buffer_mut();
+        let mut y = 0u32;
+        for (seg, h) in segments.iter().zip(heights.iter()) {
+            let h = *h;
+            if y + h > offset && y < offset + viewport {
+                seg.paint(content, offset, y, h, content.width, buf);
+            }
+            y += h;
+        }
     }
 
     /// Tint the selected content rows after the paint pass. Geometry-only:
@@ -2100,9 +2373,7 @@ impl Chat {
     /// to and apply it. Both carry the provider's call id when the core could
     /// resolve it, so batched calls of one tool (all in flight at once — and
     /// their streamed shell output) each land on their own block; the
-    /// name+worker+spawn match is only a fallback for events without an id —
-    /// a block carrying a spawn id never cross-matches a spawn-less event or
-    /// another spawn's, so concurrent runs of one worker stay apart.
+    /// name match is only a fallback for events without an id.
     ///
     /// A call queued for a concurrency slot is in flight like a running one and
     /// takes its own events (the promotion that starts it, and — on a cut turn —
@@ -2110,8 +2381,6 @@ impl Chat {
     fn with_running_tool(
         &mut self,
         name: &str,
-        worker: &Option<String>,
-        spawn: Option<u64>,
         call_id: Option<&str>,
         apply: impl FnOnce(&mut Block) -> bool,
     ) -> bool {
@@ -2122,7 +2391,7 @@ impl Chat {
             let own = block.tool_call_id().unwrap_or_default();
             match call_id.filter(|id| !id.is_empty()) {
                 Some(id) if !own.is_empty() => id == own,
-                _ => block.tool_matches(name, worker, spawn),
+                _ => block.tool_matches(name, None),
             }
         };
         let mut in_flight = self.in_flight.borrow_mut();
@@ -2132,9 +2401,9 @@ impl Chat {
         {
             return apply(block);
         }
-        // A finish that arrives after the turn was committed (a worker
-        // straggler drained late) still lands on its block in the committed
-        // turn; the rev bump forces the cached render to rebuild.
+        // A finish that arrives after the turn was committed (a straggler
+        // drained late) still lands on its block in the committed turn; the
+        // rev bump forces the cached render to rebuild.
         let mut turns = self.turns.borrow_mut();
         for turn in turns.iter_mut().rev() {
             let Some(blocks) = turn.blocks.as_mut() else {
@@ -2151,6 +2420,166 @@ impl Chat {
             return updated;
         }
         false
+    }
+
+    /// Find the subagent block spawned by the main-agent call `call_id` (in
+    /// the in-flight turn, else a straggler in a committed turn) and apply an
+    /// inner-chat update to it.
+    fn with_subagent(
+        &mut self,
+        call_id: &str,
+        apply: impl FnOnce(&mut SubagentBlock) -> bool,
+    ) -> bool {
+        if call_id.is_empty() {
+            return false;
+        }
+        let is_match = |block: &Block| block.subagent_call_id() == Some(call_id);
+        let mut in_flight = self.in_flight.borrow_mut();
+        if let Some(turn) = in_flight.as_mut()
+            && let Some(blocks) = turn.blocks.as_mut()
+            && let Some(block) = blocks.iter_mut().rev().find(|block| is_match(block))
+            && let Some(subagent) = block.as_subagent_mut()
+        {
+            let changed = apply(subagent);
+            if changed {
+                turn.rev += 1;
+                turn.refresh_est(false);
+            }
+            return changed;
+        }
+        let mut turns = self.turns.borrow_mut();
+        for turn in turns.iter_mut().rev() {
+            let Some(blocks) = turn.blocks.as_mut() else {
+                continue;
+            };
+            let Some(block) = blocks.iter_mut().rev().find(|block| is_match(block)) else {
+                continue;
+            };
+            let Some(subagent) = block.as_subagent_mut() else {
+                continue;
+            };
+            let changed = apply(subagent);
+            if changed {
+                turn.rev += 1;
+                turn.refresh_est(false);
+            }
+            return changed;
+        }
+        false
+    }
+
+    /// Whether the subagent drawer is open.
+    pub fn is_drawer_open(&self) -> bool {
+        self.drawer.borrow().is_some()
+    }
+
+    /// Open the drawer on the subagent block at `addr` (materializing its
+    /// turn first). A second call for the same block closes it again.
+    pub fn open_drawer(&mut self, addr: BlockAddr) {
+        let same = self
+            .drawer
+            .borrow()
+            .is_some_and(|state| state.target == addr);
+        if same {
+            self.close_drawer();
+            return;
+        }
+        self.clear_selection();
+        let turns_len = self.turns.borrow().len();
+        if addr.turn < turns_len {
+            self.ensure_materialized(addr.turn);
+            let is_subagent = self.turns.borrow()[addr.turn]
+                .blocks
+                .as_ref()
+                .and_then(|blocks| blocks.get(addr.block))
+                .is_some_and(Block::is_subagent);
+            if !is_subagent {
+                return;
+            }
+        } else {
+            let is_subagent = self.in_flight.borrow().as_ref().is_some_and(|turn| {
+                turn.blocks
+                    .as_deref()
+                    .and_then(|blocks| blocks.get(addr.block))
+                    .is_some_and(Block::is_subagent)
+            });
+            if !is_subagent {
+                return;
+            }
+        }
+        *self.drawer.borrow_mut() = Some(DrawerState {
+            target: addr,
+            offset: 0,
+            sticky_bottom: true,
+        });
+    }
+
+    /// Close the drawer (Esc, Ctrl+O again, or the block it showed went away).
+    pub fn close_drawer(&mut self) {
+        *self.drawer.borrow_mut() = None;
+    }
+
+    /// Apply a drawer move: scroll the inner chat's viewport or close it.
+    fn drawer_move(&mut self, mv: DrawerMove) {
+        if matches!(mv, DrawerMove::Swallow) {
+            return;
+        }
+        let mut drawer = self.drawer.borrow_mut();
+        let Some(state) = drawer.as_mut() else {
+            return;
+        };
+        if mv == DrawerMove::Close {
+            *drawer = None;
+            return;
+        }
+        let viewport = self.drawer_viewport.get();
+        let total = self.drawer_total.get();
+        let max_scroll = total.saturating_sub(viewport);
+        let page = viewport.saturating_sub(1).max(1);
+        let half = (viewport / 2).max(1);
+        match mv {
+            DrawerMove::Up => {
+                state.offset = state.offset.saturating_sub(1);
+                state.sticky_bottom = false;
+            }
+            DrawerMove::Down => {
+                state.offset = state.offset.saturating_add(1).min(max_scroll);
+                state.sticky_bottom = state.offset >= max_scroll;
+            }
+            DrawerMove::WheelUp => {
+                state.offset = state.offset.saturating_sub(3);
+                state.sticky_bottom = false;
+            }
+            DrawerMove::WheelDown => {
+                state.offset = state.offset.saturating_add(3).min(max_scroll);
+                state.sticky_bottom = state.offset >= max_scroll;
+            }
+            DrawerMove::HalfUp => {
+                state.offset = state.offset.saturating_sub(half);
+                state.sticky_bottom = false;
+            }
+            DrawerMove::HalfDown => {
+                state.offset = state.offset.saturating_add(half).min(max_scroll);
+                state.sticky_bottom = state.offset >= max_scroll;
+            }
+            DrawerMove::PageUp => {
+                state.offset = state.offset.saturating_sub(page);
+                state.sticky_bottom = false;
+            }
+            DrawerMove::PageDown => {
+                state.offset = state.offset.saturating_add(page).min(max_scroll);
+                state.sticky_bottom = state.offset >= max_scroll;
+            }
+            DrawerMove::Top => {
+                state.offset = 0;
+                state.sticky_bottom = false;
+            }
+            DrawerMove::Bottom => {
+                state.offset = max_scroll;
+                state.sticky_bottom = true;
+            }
+            DrawerMove::Close | DrawerMove::Swallow => {}
+        }
     }
 
     fn touch_in_flight(&mut self) {
@@ -2178,7 +2607,11 @@ impl Chat {
             turn.kill_running_tools();
             let has_content = turn.blocks.as_ref().is_some_and(|blocks| {
                 blocks.iter().any(|block| {
-                    block.is_text() || matches!(block, Block::Reasoning(_) | Block::Tool(_))
+                    block.is_text()
+                        || matches!(
+                            block,
+                            Block::Reasoning(_) | Block::Tool(_) | Block::Subagent(_)
+                        )
                 })
             });
             if has_content {
@@ -2196,6 +2629,7 @@ impl Chat {
 
     fn apply_session(&mut self, session: shuvarie_core::Session, scroll: ScrollInit) {
         self.clear_selection();
+        self.close_drawer();
         let interrupted = session.last_assistant_interrupted();
         let ests = build_turn_ests(&session, interrupted);
         let len = ests.len();
@@ -3014,6 +3448,29 @@ impl Chat {
         }
     }
 
+    /// Whether the block at `addr` is a subagent block (materializing its
+    /// turn first when it is a lazy stored one).
+    fn block_is_subagent(&mut self, addr: BlockAddr) -> bool {
+        let turns_len = self.turns.borrow().len();
+        if addr.turn > turns_len {
+            return false;
+        }
+        if addr.turn == turns_len {
+            return self.in_flight.borrow().as_ref().is_some_and(|turn| {
+                turn.blocks
+                    .as_deref()
+                    .and_then(|blocks| blocks.get(addr.block))
+                    .is_some_and(Block::is_subagent)
+            });
+        }
+        self.ensure_materialized(addr.turn);
+        self.turns.borrow()[addr.turn]
+            .blocks
+            .as_ref()
+            .and_then(|blocks| blocks.get(addr.block))
+            .is_some_and(Block::is_subagent)
+    }
+
     fn toggle_block(&mut self, addr: BlockAddr) {
         self.toggle_at(addr, BlockMessage::Toggle);
     }
@@ -3041,6 +3498,12 @@ impl Chat {
     /// so an evicted turn materializes back in the state the user left it in,
     /// and refresh the turn's layout estimate.
     fn toggle_at(&mut self, addr: BlockAddr, msg: BlockMessage) {
+        // A subagent block has no inline body: expanding it opens the drawer
+        // with the subagent's own chat.
+        if matches!(msg, BlockMessage::Toggle) && self.block_is_subagent(addr) {
+            self.open_drawer(addr);
+            return;
+        }
         self.clear_selection();
         let axis = match msg {
             BlockMessage::ToggleTitle => Axis::Title,
@@ -3103,23 +3566,32 @@ impl Chat {
         );
     }
 
+    /// Ctrl+O: open the newest subagent spawn's drawer — or, with no subagent
+    /// in the chat, expand the last tool block's body.
     fn toggle_last_tool(&mut self) {
+        if let Some(addr) = self.newest_block(|block| block.is_subagent()) {
+            self.open_drawer(addr);
+            return;
+        }
+        if let Some(addr) = self.newest_block(|block| block.is_tool()) {
+            self.toggle_block(addr);
+        }
+    }
+
+    /// The newest block matching `pick`: in the in-flight turn first, then the
+    /// committed turns from the end (lazy turns are materialized on the way).
+    fn newest_block(&mut self, pick: impl Fn(&Block) -> bool) -> Option<BlockAddr> {
         let turns_len = self.turns.borrow().len();
-        let in_flight_tool = {
-            let in_flight = self.in_flight.borrow();
-            in_flight.as_ref().and_then(|turn| {
-                turn.blocks
-                    .as_ref()
-                    .and_then(|blocks| blocks.iter().rposition(Block::is_tool))
-            })
-        };
-        if let Some(block) = in_flight_tool {
-            let addr = BlockAddr {
+        let in_flight = self.in_flight.borrow().as_ref().and_then(|turn| {
+            turn.blocks
+                .as_ref()
+                .and_then(|blocks| blocks.iter().rposition(&pick))
+        });
+        if let Some(block) = in_flight {
+            return Some(BlockAddr {
                 turn: turns_len,
                 block,
-            };
-            self.toggle_block(addr);
-            return;
+            });
         }
         for turn_idx in (0..turns_len).rev() {
             {
@@ -3133,15 +3605,15 @@ impl Chat {
             let found = self.turns.borrow()[turn_idx]
                 .blocks
                 .as_ref()
-                .and_then(|blocks| blocks.iter().rposition(Block::is_tool));
+                .and_then(|blocks| blocks.iter().rposition(&pick));
             if let Some(block) = found {
-                self.toggle_block(BlockAddr {
+                return Some(BlockAddr {
                     turn: turn_idx,
                     block,
                 });
-                return;
             }
         }
+        None
     }
 
     /// Evict rendered state for turns far outside the viewport: lazy-backed
@@ -3221,6 +3693,19 @@ impl Chat {
     }
 }
 
+/// The drawer's border title: the subagent's state and a preview of its
+/// instruction.
+fn drawer_title(subagent: &SubagentBlock) -> String {
+    let status = match subagent.status() {
+        SubagentStatus::Waiting => "queued",
+        SubagentStatus::Running => "running",
+        SubagentStatus::Ok => "done",
+        SubagentStatus::Failed => "failed",
+        SubagentStatus::Killed => "killed",
+    };
+    format!(" subagent · {status} · {} ", subagent.instruction_preview())
+}
+
 /// Rebuild the turns of a stored session: user/system messages become their
 /// single blocks, assistant messages assemble reasoning and text runs at the
 /// tool-call positions they streamed at (`after_tool`), the summary marker,
@@ -3282,7 +3767,13 @@ fn materialize_blocks(session: &shuvarie_core::Session, idx: usize) -> Vec<Block
                 .filter(|record| record.message_seq as usize == idx)
                 .enumerate()
             {
-                blocks.push(Block::Tool(Box::new(ToolBlock::from_record(record))));
+                if record.name == shuvarie_llm::SUBAGENT_TOOL_NAME {
+                    blocks.push(Block::Subagent(Box::new(SubagentBlock::from_record(
+                        record,
+                    ))));
+                } else {
+                    blocks.push(Block::Tool(Box::new(ToolBlock::from_record(record))));
+                }
                 drain_reasoning(&mut blocks, &mut seg_i, count + 1);
                 drain_text(&mut blocks, &mut run_i, count + 1);
             }
@@ -3404,6 +3895,7 @@ pub(crate) mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 0,
+            transcript: Vec::new(),
         }
     }
 
@@ -3515,8 +4007,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -3572,8 +4063,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -3711,44 +4201,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn commit_done_keeps_running_worker_tool_block() {
+    fn commit_done_keeps_running_subagent_and_its_inner_tool() {
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "go".into(),
             attachments: Vec::new(),
         });
-        chat.update(ChatMessage::WorkerStarted {
-            name: "explore".into(),
-            args: serde_json::json!("find it"),
-            call_id: None,
+        chat.update(ChatMessage::SubagentStarted {
+            instruction: "find it".into(),
+            call_id: Some("w1".into()),
             waiting: false,
         });
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({"path": "x"}),
-            worker: Some("explore".into()),
-            spawn: None,
-            call_id: None,
+            parent: Some("w1".into()),
+            call_id: Some("t1".into()),
             waiting: false,
         });
         chat.update(ChatMessage::StreamDone);
         assert!(chat.in_flight.borrow().is_none());
         let turns = chat.turns.borrow();
         let blocks = turns.last().unwrap().blocks.as_deref().unwrap();
-        let running: Vec<_> = blocks
-            .iter()
-            .filter(|block| {
-                let Block::Tool(tool) = block else {
-                    return false;
-                };
-                tool.is_running()
-            })
-            .collect();
-        assert_eq!(
-            running.len(),
-            2,
-            "running blocks leaked into a committed turn"
-        );
+        assert_eq!(blocks.len(), 1, "the subagent is the one main-chat block");
+        let Block::Subagent(subagent) = &blocks[0] else {
+            panic!("expected a subagent block");
+        };
+        assert!(subagent.is_running(), "the spawn is still running");
+        assert_eq!(subagent.inner_len(), 1, "its inner tool is in its own chat");
     }
 
     #[test]
@@ -3763,8 +4243,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "grep".into(),
             args: serde_json::json!({}),
-            worker: Some("explore".into()),
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -3776,24 +4255,22 @@ pub(crate) mod tests {
 
     #[test]
     fn late_tool_finished_finishes_committed_block() {
-        // A worker straggler drained after `StreamDone`: the running block
-        // lives in the committed turn and must still be finished there.
+        // A straggler drained after `StreamDone`: the running block lives in
+        // the committed turn and must still be finished there.
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "go".into(),
             attachments: Vec::new(),
         });
-        chat.update(ChatMessage::WorkerStarted {
-            name: "explore".into(),
-            args: serde_json::json!("find it"),
-            call_id: None,
+        chat.update(ChatMessage::SubagentStarted {
+            instruction: "find it".into(),
+            call_id: Some("w1".into()),
             waiting: false,
         });
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({"path": "x"}),
-            worker: Some("explore".into()),
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -3808,8 +4285,7 @@ pub(crate) mod tests {
             name: "read_file".into(),
             ok: true,
             output: "contents".into(),
-            worker: Some("explore".into()),
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 120,
@@ -3817,7 +4293,7 @@ pub(crate) mod tests {
         });
         assert!(
             chat.has_running_tool_blocks(),
-            "the worker call itself is still running"
+            "the subagent call itself is still running"
         );
         let turns = chat.turns.borrow();
         let turn = turns.last().unwrap();
@@ -3830,6 +4306,7 @@ pub(crate) mod tests {
             panic!("expected tool block")
         };
         assert!(!tool.is_running());
+        assert!(matches!(&blocks[0], Block::Subagent(s) if s.is_running()));
     }
 
     #[test]
@@ -3844,8 +4321,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "grep".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -3856,8 +4332,7 @@ pub(crate) mod tests {
             name: "grep".into(),
             ok: true,
             output: "out".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 5,
@@ -3868,8 +4343,7 @@ pub(crate) mod tests {
             name: "grep".into(),
             ok: true,
             output: "out".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 5,
@@ -3892,8 +4366,7 @@ pub(crate) mod tests {
             chat.update(ChatMessage::ToolStarted {
                 name: "read_file".into(),
                 args: serde_json::json!({ "path": call_id }),
-                worker: None,
-                spawn: None,
+                parent: None,
                 call_id: Some(call_id.into()),
                 waiting,
             });
@@ -3915,8 +4388,7 @@ pub(crate) mod tests {
             name: "read_file".into(),
             ok: true,
             output: "one".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 40,
@@ -3924,8 +4396,7 @@ pub(crate) mod tests {
         });
         chat.update(ChatMessage::ToolRunning {
             name: "read_file".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: Some("c2".into()),
         });
         let lines = render_turn_lines(&chat, None, 80).unwrap();
@@ -3942,9 +4413,8 @@ pub(crate) mod tests {
             content: "go".into(),
             attachments: Vec::new(),
         });
-        chat.update(ChatMessage::WorkerStarted {
-            name: "explore_workspace".into(),
-            args: serde_json::json!({ "task": "map it" }),
+        chat.update(ChatMessage::SubagentStarted {
+            instruction: "map it".into(),
             call_id: Some("w1".into()),
             waiting: true,
         });
@@ -3956,9 +4426,8 @@ pub(crate) mod tests {
         let rev_before = chat.turns.borrow().last().unwrap().rev;
 
         chat.update(ChatMessage::ToolRunning {
-            name: "explore_workspace".into(),
-            worker: Some(String::new()),
-            spawn: None,
+            name: shuvarie_llm::SUBAGENT_TOOL_NAME.into(),
+            parent: None,
             call_id: Some("w1".into()),
         });
         assert!(
@@ -3972,10 +4441,10 @@ pub(crate) mod tests {
             "committed turn cache must rebuild for the new spinner slot"
         );
         let blocks = turn.blocks.as_deref().unwrap();
-        let Block::Tool(tool) = blocks.last().unwrap() else {
-            panic!("expected tool block")
+        let Block::Subagent(subagent) = blocks.last().unwrap() else {
+            panic!("expected subagent block")
         };
-        assert!(tool.is_running());
+        assert!(subagent.is_running());
     }
 
     #[test]
@@ -3994,16 +4463,14 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "todo".into(),
             args: serde_json::json!({ "op": "add", "text": "first" }),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: Some("call-1".into()),
             waiting: false,
         });
         chat.update(ChatMessage::ToolStarted {
             name: "todo".into(),
             args: serde_json::json!({ "op": "add", "text": "second" }),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: Some("call-2".into()),
             waiting: false,
         });
@@ -4011,8 +4478,7 @@ pub(crate) mod tests {
             name: "todo".into(),
             ok: true,
             output: "Todos (0/1 done)\n  #1 [ ] first".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 1,
@@ -4022,8 +4488,7 @@ pub(crate) mod tests {
             name: "todo".into(),
             ok: true,
             output: "Todos (0/2 done)\n  #1 [ ] first\n  #2 [ ] second".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 1,
@@ -4050,47 +4515,39 @@ pub(crate) mod tests {
 
     #[test]
     fn concurrent_shell_chunks_stream_into_their_own_blocks() {
-        // One agent (here the run_tests worker) runs two `run_shell` calls in
-        // one batch: streamed output chunks carry the call id the core
-        // resolved, so each lands on its own block — the name+worker match
-        // alone would route every chunk to the last-created block.
+        // One agent runs two `run_shell` calls in one batch: streamed output
+        // chunks carry the call id the core resolved, so each lands on its
+        // own block — the name match alone would route every chunk to the
+        // last-created block.
         let mut chat = Chat::new();
         chat.update(ChatMessage::BeginUserTurn {
             content: "go".into(),
             attachments: Vec::new(),
         });
-        chat.update(ChatMessage::WorkerStarted {
-            name: "run_tests".into(),
-            args: serde_json::json!({ "task": "verify" }),
-            call_id: Some("w1".into()),
-            waiting: false,
-        });
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo test" }),
-            worker: Some("run_tests".into()),
-            spawn: None,
+            parent: None,
             call_id: Some("s1".into()),
             waiting: false,
         });
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo clippy" }),
-            worker: Some("run_tests".into()),
-            spawn: None,
+            parent: None,
             call_id: Some("s2".into()),
             waiting: false,
         });
         chat.update(ChatMessage::ToolOutput {
             tool: "run_shell".into(),
-            worker: Some("run_tests".into()),
+            parent: None,
             call_id: Some("s2".into()),
             stdout: "clippy tail".into(),
             stderr: String::new(),
         });
         chat.update(ChatMessage::ToolOutput {
             tool: "run_shell".into(),
-            worker: Some("run_tests".into()),
+            parent: None,
             call_id: Some("s1".into()),
             stdout: "test tail".into(),
             stderr: String::new(),
@@ -4126,8 +4583,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({"command": "ls"}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -4135,8 +4591,7 @@ pub(crate) mod tests {
             name: "run_shell".into(),
             ok: true,
             output: "exit 0\nout".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 3,
@@ -4301,8 +4756,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "edit_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -4310,8 +4764,7 @@ pub(crate) mod tests {
             name: "edit_file".into(),
             ok: true,
             output: String::new(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 0,
@@ -4412,6 +4865,7 @@ pub(crate) mod tests {
                 original_content: None,
                 new_content: None,
                 duration_ms: 0,
+                transcript: Vec::new(),
             });
         }
         session
@@ -4821,6 +5275,7 @@ pub(crate) mod tests {
                 original_content: None,
                 new_content: None,
                 duration_ms: 0,
+                transcript: Vec::new(),
             });
         }
         session
@@ -5558,8 +6013,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "grep".into(),
             args: serde_json::json!({ "pattern": "x" }),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -5571,8 +6025,7 @@ pub(crate) mod tests {
             name: "grep".into(),
             ok: true,
             output,
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 0,
@@ -5668,6 +6121,7 @@ pub(crate) mod tests {
                 original_content: None,
                 new_content: None,
                 duration_ms: 0,
+                transcript: Vec::new(),
             });
         }
         session
@@ -5734,8 +6188,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -5743,8 +6196,7 @@ pub(crate) mod tests {
             name: "read_file".into(),
             ok: true,
             output: String::new(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 0,
@@ -5813,8 +6265,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -5822,8 +6273,7 @@ pub(crate) mod tests {
             name: "read_file".into(),
             ok: true,
             output: String::new(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 0,
@@ -5933,8 +6383,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": command }),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -5942,8 +6391,7 @@ pub(crate) mod tests {
             name: "run_shell".into(),
             ok: true,
             output: String::new(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 40,
@@ -6047,8 +6495,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -6056,8 +6503,7 @@ pub(crate) mod tests {
             name: "read_file".into(),
             ok: true,
             output: String::new(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 0,
@@ -6410,8 +6856,7 @@ pub(crate) mod tests {
             chat.update(ChatMessage::ToolStarted {
                 name: "read_file".into(),
                 args: serde_json::json!({ "path": format!("src/module_{i}.rs") }),
-                worker: Some("explore_workspace".into()),
-                spawn: None,
+                parent: None,
                 call_id: Some(format!("call_{i}")),
                 waiting: false,
             });
@@ -6419,8 +6864,7 @@ pub(crate) mod tests {
                 name: "read_file".into(),
                 ok: true,
                 output: big.clone(),
-                worker: Some("explore_workspace".into()),
-                spawn: None,
+                parent: None,
                 file_change: None,
                 streams: None,
                 duration_ms: 12,
@@ -6433,8 +6877,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "cargo test" }),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: Some("call_running".into()),
             waiting: false,
         });
@@ -6555,8 +6998,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "ls" }),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: Some("call_1".into()),
             waiting: false,
         });
@@ -6636,8 +7078,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({ "command": "ls" }),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: Some("call_1".into()),
             waiting: false,
         });
@@ -6880,14 +7321,13 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({"command": "sleep 30"}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
         chat.update(ChatMessage::ToolOutput {
             tool: "run_shell".into(),
-            worker: None,
+            parent: None,
             call_id: None,
             stdout: "partial output".into(),
             stderr: String::new(),
@@ -6953,8 +7393,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: Some("c1".into()),
             waiting: false,
         });
@@ -6997,8 +7436,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({"command": "cargo build", "timeout_secs": 30}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -7006,8 +7444,7 @@ pub(crate) mod tests {
             name: "run_shell".into(),
             ok: false,
             output: "timeout 30s:\nsome partial output".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 30_100,
@@ -7038,8 +7475,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::ToolStarted {
             name: "run_shell".into(),
             args: serde_json::json!({"command": "false"}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         });
@@ -7047,8 +7483,7 @@ pub(crate) mod tests {
             name: "run_shell".into(),
             ok: false,
             output: "exit 1:\nboom".into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 12,
@@ -7358,6 +7793,182 @@ pub(crate) mod tests {
             "measured {measured} vs estimate {est} at width 24"
         );
         assert!(measured > chat.turns.borrow()[0].height(24, chat.env_rev));
+    }
+    /// A subagent spawn is one block in the main chat: its inner tool calls,
+    /// text and reasoning land inside the block (for the drawer), never as
+    /// main-chat blocks.
+    #[test]
+    fn subagent_inner_activity_stays_inside_its_block() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::BeginUserTurn {
+            content: "go".into(),
+            attachments: Vec::new(),
+        });
+        chat.update(ChatMessage::SubagentStarted {
+            instruction: "look around".into(),
+            call_id: Some("call-1".into()),
+            waiting: false,
+        });
+        chat.update(ChatMessage::SubagentReasoning {
+            parent: "call-1".into(),
+            text: "thinking".into(),
+        });
+        chat.update(ChatMessage::SubagentText {
+            parent: "call-1".into(),
+            text: "looking".into(),
+        });
+        chat.update(ChatMessage::ToolStarted {
+            name: "grep".into(),
+            args: serde_json::json!({ "pattern": "x" }),
+            parent: Some("call-1".into()),
+            call_id: Some("t1".into()),
+            waiting: false,
+        });
+        chat.update(ChatMessage::ToolFinished {
+            name: "grep".into(),
+            ok: true,
+            output: "hit".into(),
+            parent: Some("call-1".into()),
+            file_change: None,
+            streams: None,
+            duration_ms: 3,
+            call_id: Some("t1".into()),
+        });
+        chat.update(ChatMessage::SubagentFinished {
+            ok: true,
+            duration_ms: 40,
+            call_id: Some("call-1".into()),
+        });
+        let text = render_turn_lines(&chat, None, 80).unwrap();
+        assert_eq!(
+            text.matches("subagent").count(),
+            1,
+            "exactly one subagent row in the main chat: {text}"
+        );
+        assert!(
+            !text.contains("grep"),
+            "the inner tool call is not a main-chat block: {text}"
+        );
+        let in_flight = chat.in_flight.borrow();
+        let blocks = in_flight.as_ref().unwrap().blocks.as_deref().unwrap();
+        assert_eq!(blocks.len(), 1, "one block for the whole spawn");
+        let Block::Subagent(subagent) = &blocks[0] else {
+            panic!("expected a subagent block");
+        };
+        assert_eq!(subagent.status(), SubagentStatus::Ok);
+        assert_eq!(
+            subagent.inner_len(),
+            3,
+            "reasoning + text + the inner tool call"
+        );
+    }
+
+    /// Expanding a subagent block (Enter on a focused block, a click, or
+    /// Ctrl+O) opens the drawer; the same toggle closes it, and Esc closes it.
+    #[test]
+    fn expanding_a_subagent_opens_the_drawer_and_esc_closes_it() {
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::BeginUserTurn {
+            content: "go".into(),
+            attachments: Vec::new(),
+        });
+        chat.update(ChatMessage::SubagentStarted {
+            instruction: "look around".into(),
+            call_id: Some("call-1".into()),
+            waiting: false,
+        });
+        chat.update(ChatMessage::SubagentText {
+            parent: "call-1".into(),
+            text: "found it".into(),
+        });
+        assert!(!chat.is_drawer_open());
+        let addr = BlockAddr { turn: 1, block: 0 };
+        // Focus-Enter goes through toggle_focused.
+        chat.toggle_focused(addr);
+        assert!(
+            chat.is_drawer_open(),
+            "Enter on a focused subagent opens it"
+        );
+        chat.update(ChatMessage::Drawer(DrawerMove::Close));
+        assert!(!chat.is_drawer_open(), "Esc closes the drawer");
+
+        // A click (HitKind::Body on the subagent block) flips it too.
+        chat.toggle_focused(addr);
+        assert!(chat.is_drawer_open());
+        chat.toggle_focused(addr);
+        assert!(!chat.is_drawer_open(), "a second toggle closes it");
+
+        // Ctrl+O on a non-subagent block opens the newest subagent's drawer.
+        chat.update(ChatMessage::ToolStarted {
+            name: "read_file".into(),
+            args: serde_json::json!({ "path": "x" }),
+            parent: None,
+            call_id: Some("r1".into()),
+            waiting: false,
+        });
+        let tool_addr = BlockAddr { turn: 1, block: 1 };
+        chat.update(ChatMessage::OpenSubagent { addr: tool_addr });
+        assert!(
+            chat.is_drawer_open(),
+            "Ctrl+O falls back to the newest subagent"
+        );
+    }
+
+    /// A reloaded session rebuilds the subagent as one block with its inner
+    /// chat available to the drawer, and no inline inner tools.
+    #[test]
+    fn reloaded_subagent_record_is_one_block_with_its_transcript() {
+        let mut session = shuvarie_core::Session::new();
+        session.push_user("go");
+        session.push_assistant("done");
+        session.tool_records.push(ToolRecord {
+            name: shuvarie_llm::SUBAGENT_TOOL_NAME.into(),
+            args_json: serde_json::json!({ "instruction": "look around" }).to_string(),
+            output: "summary".into(),
+            stderr: String::new(),
+            ok: true,
+            killed: false,
+            worker: None,
+            message_id: 2,
+            message_seq: 1,
+            file_change: None,
+            original_content: None,
+            new_content: None,
+            duration_ms: 1_500,
+            transcript: vec![
+                shuvarie_core::tool_record::SubagentItem::Text {
+                    text: "looking".into(),
+                },
+                shuvarie_core::tool_record::SubagentItem::Tool {
+                    name: "grep".into(),
+                    args_json: r#"{"pattern":"x"}"#.into(),
+                    output: "hit".into(),
+                    stderr: String::new(),
+                    ok: true,
+                    killed: false,
+                    duration_ms: 4,
+                    file_change: None,
+                },
+            ],
+        });
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::Load { session });
+        // Render the chat once so the lazy turn materializes its blocks.
+        draw(&chat, 80, 20);
+        let text = render_turn_lines(&chat, Some(1), 80).unwrap();
+        assert!(text.contains("subagent"), "{text}");
+        let turns = chat.turns.borrow();
+        let blocks = turns[1].blocks.as_deref().unwrap();
+        assert!(
+            blocks.iter().all(|block| !matches!(block, Block::Tool(_))),
+            "no inline tool blocks on reload"
+        );
+        let subagent = blocks
+            .iter()
+            .find_map(Block::as_subagent)
+            .expect("a subagent block");
+        assert_eq!(subagent.status(), SubagentStatus::Ok);
+        assert_eq!(subagent.inner_len(), 2);
     }
 }
 

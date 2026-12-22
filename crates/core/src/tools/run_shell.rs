@@ -16,7 +16,9 @@ const SHELL_STREAM_INTERVAL_MS: u64 = 100;
 
 #[derive(Debug, Clone)]
 pub struct ShellChunk {
-    pub worker: Option<String>,
+    /// The subagent spawn the command ran under (`None` for the main agent):
+    /// the spawn's `ShellOutputTx` tag, so a chunk resolves to its own spawn.
+    pub parent: Option<String>,
     /// The exact command line of the call that produced this chunk: with
     /// several concurrent `run_shell` calls of one agent, this is what
     /// correlates a streamed chunk back to its own call.
@@ -26,14 +28,14 @@ pub struct ShellChunk {
 }
 
 /// Bounded channel sender carrying live `run_shell` output to the core task.
-/// Each clone is tagged with the owning worker so the TUI can attach the
-/// streamed output to the right tool activity entry. Tail mode (the tool
+/// Each clone is tagged with the owning subagent spawn so the TUI can attach
+/// the streamed output to the right tool activity entry. Tail mode (the tool
 /// path) streams and returns trimmed display caps; raw mode (bash mode's
 /// display popup) keeps the full untrimmed capture.
 #[derive(Clone)]
 pub struct ShellOutputTx {
     tx: tokio::sync::mpsc::Sender<ShellChunk>,
-    worker: Option<String>,
+    parent: Option<String>,
     raw: bool,
 }
 
@@ -41,7 +43,7 @@ impl ShellOutputTx {
     pub fn new(tx: tokio::sync::mpsc::Sender<ShellChunk>) -> Self {
         Self {
             tx,
-            worker: None,
+            parent: None,
             raw: false,
         }
     }
@@ -49,15 +51,16 @@ impl ShellOutputTx {
     pub fn full(tx: tokio::sync::mpsc::Sender<ShellChunk>) -> Self {
         Self {
             tx,
-            worker: None,
+            parent: None,
             raw: true,
         }
     }
 
-    pub fn tagged(&self, worker: &str) -> Self {
+    /// The same sender tagged with the subagent spawn the command runs under.
+    pub fn tagged(&self, parent: &str) -> Self {
         Self {
             tx: self.tx.clone(),
-            worker: Some(worker.to_string()),
+            parent: Some(parent.to_string()),
             raw: self.raw,
         }
     }
@@ -74,7 +77,7 @@ impl ShellOutputTx {
         let _ = self
             .tx
             .send(ShellChunk {
-                worker: self.worker.clone(),
+                parent: self.parent.clone(),
                 command: command.to_string(),
                 stdout: self.stream_text(stdout),
                 stderr: self.stream_text(stderr),
@@ -834,7 +837,7 @@ mod tests {
         assert!(out.as_text().unwrap().contains("streamed-line"));
         let mut saw_stream = false;
         while let Ok(chunk) = rx.try_recv() {
-            assert_eq!(chunk.worker, None);
+            assert_eq!(chunk.parent, None);
             if chunk.stdout.contains("streamed-line") {
                 saw_stream = true;
             }
@@ -844,11 +847,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_shell_worker_chunks_are_tagged() {
+    async fn run_shell_subagent_chunks_are_tagged() {
         let (dir, _guard) = tempdir();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let tool = RunShell::new(
-            ShellOutputTx::new(tx).tagged("run_tests"),
+            ShellOutputTx::new(tx).tagged("spawn-7"),
             crate::shell::resolve(None).shell,
             crate::test_util::access(),
             None,
@@ -858,7 +861,7 @@ mod tests {
             .unwrap();
         let mut tagged = false;
         while let Ok(chunk) = rx.try_recv() {
-            if chunk.worker.as_deref() == Some("run_tests") && chunk.stdout.contains("tagged") {
+            if chunk.parent.as_deref() == Some("spawn-7") && chunk.stdout.contains("tagged") {
                 tagged = true;
             }
         }

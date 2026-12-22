@@ -31,6 +31,10 @@ const GENERATING_FRAMES: [&str; 18] = [
 
 const WAIT_FRAMES: [&str; 2] = ["⣿⣿⣿⣿⣿⣿⣿⣿⣿", "         "];
 
+/// The diamond spinner a running subagent block shows: the diamond fills in
+/// (`◇ ◈ ◆`) and empties again, one cell wide so the header never shifts.
+const DIAMOND_FRAMES: [&str; 4] = ["◇", "◈", "◆", "◈"];
+
 const INITIALIZING_FRAMES: [&str; 16] = [
     " ⣿⣿⣿⣿    ",
     " ⢸⣿⣿⣿⡇   ",
@@ -98,6 +102,8 @@ pub enum SpinnerKind {
     /// The wide status-row spinner shown while a tool is blocked waiting on
     /// the user (e.g. an open `question` prompt).
     Waiting,
+    /// The diamond spinner a running subagent block shows.
+    Subagent,
 }
 
 fn spinner_options(frame_rate: u32) -> FrameplayOptions {
@@ -113,6 +119,7 @@ fn frameplay(kind: SpinnerKind) -> &'static Frameplay<&'static str> {
     static GENERATING: OnceLock<Frameplay<&'static str>> = OnceLock::new();
     static TOOL: OnceLock<Frameplay<&'static str>> = OnceLock::new();
     static WAITING: OnceLock<Frameplay<&'static str>> = OnceLock::new();
+    static SUBAGENT: OnceLock<Frameplay<&'static str>> = OnceLock::new();
 
     match kind {
         SpinnerKind::Inline => INLINE.get_or_init(|| Frameplay::new(FRAMES, spinner_options(14))),
@@ -125,6 +132,9 @@ fn frameplay(kind: SpinnerKind) -> &'static Frameplay<&'static str> {
         SpinnerKind::Tool => TOOL.get_or_init(|| Frameplay::new(TOOL_FRAMES, spinner_options(14))),
         SpinnerKind::Waiting => {
             WAITING.get_or_init(|| Frameplay::new(WAIT_FRAMES, spinner_options(1)))
+        }
+        SpinnerKind::Subagent => {
+            SUBAGENT.get_or_init(|| Frameplay::new(DIAMOND_FRAMES, spinner_options(6)))
         }
     }
 }
@@ -182,6 +192,11 @@ pub fn wait_spinner() -> Span<'static> {
     Span::raw(*frameplay(SpinnerKind::Waiting).get_frame()).fg(theme::accent())
 }
 
+/// The diamond spinner a running subagent block shows (`◇ ◈ ◆ ◈`).
+pub fn subagent_spinner() -> Span<'static> {
+    Span::raw(*frameplay(SpinnerKind::Subagent).get_frame()).fg(theme::accent())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +231,18 @@ mod tests {
         // The queued glyph shares the inline spinner's cell, so a block header
         // does not shift when its call starts running.
         assert_eq!(QUEUED.chars().count(), 1, "queued glyph {QUEUED:?}");
+    }
+
+    /// The subagent's diamond spinner cycles through all three diamond states
+    /// and stays one cell wide, so a subagent header never shifts.
+    #[test]
+    fn diamond_frames_cycle_and_stay_one_cell_wide() {
+        for frame in DIAMOND_FRAMES {
+            assert_eq!(frame.chars().count(), 1, "diamond frame {frame:?}");
+        }
+        assert_eq!(DIAMOND_FRAMES[0], "◇", "hollow");
+        assert_eq!(DIAMOND_FRAMES[1], "◈", "half");
+        assert_eq!(DIAMOND_FRAMES[2], "◆", "solid");
+        assert_eq!(DIAMOND_FRAMES[3], "◈", "half again: it pulses");
     }
 }

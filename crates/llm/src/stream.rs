@@ -7,21 +7,24 @@ use crate::file_change::{FileChange, ShellStreams};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamItem {
+    /// A text fragment. `parent` is the subagent spawn the fragment came from
+    /// (`None` for the main agent's own reply).
     Delta {
         text: String,
+        parent: Option<String>,
     },
+    /// A reasoning fragment; `parent` as in [`StreamItem::Delta`].
     Reasoning {
         text: String,
+        parent: Option<String>,
     },
     ToolStart {
         name: String,
         args: Value,
-        worker: Option<String>,
-        /// The spawn id ([`crate::agent::SpawnTag`]) of the worker run the call
-        /// happened inside: workers run single-shot, so their whole run — the
-        /// request and every activity item it emits — shares one id; `None`
-        /// marks the main agent's own calls.
-        spawn: Option<u64>,
+        /// The subagent spawn the call happened inside: a subagent's inner tool
+        /// calls carry the id of the main agent's spawning call; `None` marks
+        /// the main agent's own calls (a `subagent` call included).
+        parent: Option<String>,
         /// The provider call id (`internal_call_id`) that ties the result back
         /// to its own start when a model batches several calls of one tool.
         call_id: String,
@@ -30,53 +33,44 @@ pub enum StreamItem {
         name: String,
         output: String,
         ok: bool,
-        worker: Option<String>,
-        /// The spawn id of the worker run the call happened inside (`None` for
-        /// the main agent's own calls).
-        spawn: Option<u64>,
+        /// The subagent spawn the call happened inside (`None` for the main
+        /// agent's own calls; the `subagent` spawn's own result carries
+        /// `parent: None` and `name: "subagent"`).
+        parent: Option<String>,
         file_change: Option<FileChange>,
         streams: Option<ShellStreams>,
         call_id: String,
     },
-    WorkerStart {
-        name: String,
-        args: Value,
-        call_id: String,
-    },
-    WorkerResult {
-        name: String,
-        output: String,
-        ok: bool,
-        /// The spawn id the tool minted for the run — the same id every
-        /// activity item of that run carries.
-        spawn: Option<u64>,
+    /// The main agent called the `subagent` tool: a spawn opened. `instruction`
+    /// is what the main agent asked for; `call_id` is the spawn's identity
+    /// (every inner activity item of the run carries it as `parent`).
+    SubagentStart {
+        instruction: String,
         call_id: String,
     },
     /// A live `run_shell` output chunk, merged into the turn stream from the
-    /// shared shell-output channel. `worker` tags the owning agent (`None` for
-    /// the main agent); `command` is the exact command line of the call that
-    /// produced it, so a consumer holding the pending calls' args can resolve
-    /// the chunk to its own call even when an agent runs several shells
-    /// concurrently. Concurrent worker spawns of the same agent running the
-    /// same command are the one remaining ambiguity: the chunk then resolves
-    /// to `None` and the consumer falls back to the name match.
+    /// shared shell-output channel. `parent` tags the owning subagent spawn
+    /// (`None` for the main agent — and for a chunk no single spawn owns);
+    /// `command` is the exact command line of the call that produced it, so a
+    /// consumer holding the pending calls' args can resolve the chunk to its
+    /// own call even when an agent runs several shells concurrently.
     ShellOutput {
-        worker: Option<String>,
+        parent: Option<String>,
         command: String,
         stdout: String,
         stderr: String,
     },
     /// Usage for one completed provider request within the run. Emitted once
-    /// per agent iteration (main stream and workers), so consumers can track
-    /// token consumption before the run finishes. `worker` is `None` for the
+    /// per agent iteration (main stream and subagents), so consumers can track
+    /// token consumption before the run finishes. `parent` is `None` for the
     /// main stream's requests — the only ones whose context is the
     /// conversation itself — so consumers can keep the session's compaction
     /// anchor and persisted request payload on them alone; the context
-    /// occupancy display anchors on every request's footprint, whichever
-    /// agent ran it.
+    /// occupancy display anchors on every request's footprint, whichever agent
+    /// ran it.
     Usage {
         usage: TokenUsage,
-        worker: Option<String>,
+        parent: Option<String>,
     },
     Done {
         text: String,
@@ -95,7 +89,7 @@ pub enum StreamItem {
     },
     /// A failure from the turn: a connection loss (timeout, reset, refused,
     /// HTTP 408/429/5xx), a provider API error, a malformed tool call, a
-    /// worker failure, ... Every turn error leads to the timeout-retry flow
+    /// subagent failure, ... Every turn error leads to the timeout-retry flow
     /// in core (the turn is resumed after a backoff); `reason` is a short
     /// label for the retry status row.
     Error {

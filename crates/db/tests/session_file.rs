@@ -75,6 +75,7 @@ async fn build_source_session(store: &mut Store) -> shuvarie_db::StoredSession {
             None,
             None,
             42,
+            "",
         )
         .await
         .unwrap();

@@ -175,6 +175,8 @@ pub struct StoredToolCall {
     pub original_content: Option<String>,
     pub new_content: Option<String>,
     pub duration_ms: u64,
+    /// A subagent call's inner chat (JSON), empty for other calls.
+    pub transcript: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +250,7 @@ impl From<ToolCall> for StoredToolCall {
             original_content: t.original_content,
             new_content: t.new_content,
             duration_ms: t.duration_ms,
+            transcript: t.transcript,
         }
     }
 }
@@ -953,6 +956,7 @@ impl Store {
                 original_content: tc.original_content.clone(),
                 new_content: tc.new_content.clone(),
                 duration_ms: tc.duration_ms,
+                transcript: tc.transcript.clone(),
             })
             .exec(&mut self.db)
             .await
@@ -1098,6 +1102,7 @@ impl Store {
         original_content: Option<&str>,
         new_content: Option<&str>,
         duration_ms: u64,
+        transcript: &str,
     ) -> Result<u64> {
         let tc = toasty::create!(ToolCall {
             session_id,
@@ -1114,6 +1119,7 @@ impl Store {
             original_content: original_content.map(|s| s.to_string()),
             new_content: new_content.map(|s| s.to_string()),
             duration_ms,
+            transcript: transcript.to_string(),
         })
         .exec(&mut self.db)
         .await

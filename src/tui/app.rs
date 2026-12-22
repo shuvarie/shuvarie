@@ -1707,30 +1707,26 @@ impl App {
             CoreEvent::ToolStarted {
                 name,
                 args,
-                worker,
-                spawn,
+                parent,
                 call_id,
                 waiting,
             } => Some(AppMessage::Session(SessionMessage::Chat(
                 ChatMessage::ToolStarted {
                     name,
                     args,
-                    worker,
-                    spawn,
+                    parent,
                     call_id: Some(call_id),
                     waiting,
                 },
             ))),
             CoreEvent::ToolRunning {
                 name,
-                worker,
-                spawn,
+                parent,
                 call_id,
             } => Some(AppMessage::Session(SessionMessage::Chat(
                 ChatMessage::ToolRunning {
                     name,
-                    worker,
-                    spawn,
+                    parent,
                     call_id: Some(call_id),
                 },
             ))),
@@ -1738,8 +1734,7 @@ impl App {
                 name,
                 ok,
                 output,
-                worker,
-                spawn,
+                parent,
                 file_change,
                 streams,
                 duration_ms,
@@ -1749,8 +1744,7 @@ impl App {
                     name,
                     ok,
                     output,
-                    worker,
-                    spawn,
+                    parent,
                     file_change,
                     streams,
                     duration_ms,
@@ -1759,14 +1753,14 @@ impl App {
             ))),
             CoreEvent::ToolOutput {
                 tool,
-                worker,
+                parent,
                 call_id,
                 stdout,
                 stderr,
             } => Some(AppMessage::Session(SessionMessage::Chat(
                 ChatMessage::ToolOutput {
                     tool,
-                    worker,
+                    parent,
                     call_id,
                     stdout,
                     stderr,
@@ -1795,34 +1789,35 @@ impl App {
                     duration_ms,
                 },
             ))),
-            CoreEvent::WorkerStarted {
-                name,
-                args,
+            CoreEvent::SubagentStarted {
+                instruction,
                 call_id,
                 waiting,
             } => Some(AppMessage::Session(SessionMessage::Chat(
-                ChatMessage::WorkerStarted {
-                    name,
-                    args,
+                ChatMessage::SubagentStarted {
+                    instruction,
                     call_id: Some(call_id),
                     waiting,
                 },
             ))),
-            CoreEvent::WorkerFinished {
-                name,
+            CoreEvent::SubagentFinished {
                 ok,
-                output,
+                output: _,
                 duration_ms,
                 call_id,
             } => Some(AppMessage::Session(SessionMessage::Chat(
-                ChatMessage::WorkerFinished {
-                    name,
+                ChatMessage::SubagentFinished {
                     ok,
-                    output,
                     duration_ms,
                     call_id: Some(call_id),
                 },
             ))),
+            CoreEvent::SubagentText { parent, text } => Some(AppMessage::Session(
+                SessionMessage::Chat(ChatMessage::SubagentText { parent, text }),
+            )),
+            CoreEvent::SubagentReasoning { parent, text } => Some(AppMessage::Session(
+                SessionMessage::Chat(ChatMessage::SubagentReasoning { parent, text }),
+            )),
             CoreEvent::StreamDone { .. } => Some(AppMessage::Session(SessionMessage::Chat(
                 ChatMessage::StreamDone,
             ))),
@@ -6188,8 +6183,7 @@ mod tests {
                 name: "todo".into(),
                 ok: true,
                 output: "Todos (0/2 done)\n  #1 [ ] plan it\n  #2 [~] write tests".into(),
-                worker: None,
-                spawn: None,
+                parent: None,
                 file_change: None,
                 streams: None,
                 duration_ms: 0,

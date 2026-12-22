@@ -1,12 +1,14 @@
 mod context;
 mod media;
 mod reasoning;
+mod subagent;
 mod text;
 mod tool;
 
 pub use context::ContextBlock;
 pub use media::MediaBlock;
 pub use reasoning::{ReasoningBlock, ReasoningMessage};
+pub use subagent::{SubagentBlock, SubagentMessage, SubagentStatus};
 pub use text::{SteeredPrompt, SystemText, TextBlock, TextMessage, UserPrompt};
 pub use tool::{ToolBlock, ToolMessage};
 
@@ -94,6 +96,9 @@ pub enum Block {
     Text(TextBlock),
     System(SystemText),
     Tool(Box<ToolBlock>),
+    /// One subagent spawn: a single header row whose drawer shows the
+    /// subagent's own chat.
+    Subagent(Box<SubagentBlock>),
     Reasoning(ReasoningBlock),
     Context(ContextBlock),
     Media(Box<MediaBlock>),
@@ -117,6 +122,11 @@ pub enum BlockMessage {
     Tool(ToolMessage),
     Text(TextMessage),
     Reasoning(ReasoningMessage),
+}
+
+/// Whether `name` is the subagent spawn tool's model-facing name.
+fn self_is_subagent_name(name: &str) -> bool {
+    name == shuvarie_llm::SUBAGENT_TOOL_NAME
 }
 
 /// Read-only view context handed to block `view` calls.
@@ -161,6 +171,7 @@ impl Block {
             },
             BlockMessage::Tool(msg) => match self {
                 Block::Tool(tool) => tool.update(msg),
+                Block::Subagent(subagent) => subagent.update(SubagentMessage::Kill),
                 _ => false,
             },
             BlockMessage::Text(msg) => match self {
@@ -184,6 +195,7 @@ impl Block {
             Block::Text(block) => block.est(),
             Block::System(block) => block.est(),
             Block::Tool(block) => block.est(),
+            Block::Subagent(block) => block.est(),
             Block::Reasoning(block) => block.est(),
             Block::Context(block) => block.est(),
             Block::Media(block) => block.est(),
@@ -202,6 +214,7 @@ impl Block {
             Block::Text(block) => block.view(width),
             Block::System(block) => block.view(width),
             Block::Tool(block) => vec![block.view(width, env)],
+            Block::Subagent(block) => block.view(width),
             Block::Reasoning(block) => block.view(width),
             Block::Context(block) => block.view(),
             Block::Media(block) => block.view(width, env.media),
@@ -228,30 +241,76 @@ impl Block {
         matches!(self, Block::Tool(_))
     }
 
-    pub fn is_text(&self) -> bool {
-        matches!(self, Block::Text(_))
+    pub fn is_subagent(&self) -> bool {
+        matches!(self, Block::Subagent(_))
     }
 
-    pub fn tool_matches(&self, name: &str, worker: &Option<String>, spawn: Option<u64>) -> bool {
-        matches!(self, Block::Tool(tool) if tool.matches(name, worker, spawn))
-    }
-
-    pub fn tool_call_id(&self) -> Option<&str> {
+    pub fn as_subagent(&self) -> Option<&SubagentBlock> {
         match self {
-            Block::Tool(tool) => tool.call_id(),
+            Block::Subagent(subagent) => Some(subagent),
             _ => None,
         }
     }
 
+    pub fn as_subagent_mut(&mut self) -> Option<&mut SubagentBlock> {
+        match self {
+            Block::Subagent(subagent) => Some(subagent),
+            _ => None,
+        }
+    }
+
+    /// The id of the main agent call that spawned this block, for a subagent.
+    pub fn subagent_call_id(&self) -> Option<&str> {
+        self.as_subagent().map(SubagentBlock::call_id)
+    }
+
+    /// The call's id (a tool block's provider call id, or a subagent spawn's
+    /// spawning call id) — what a streaming event resolves its block by.
+    pub fn tool_call_id(&self) -> Option<&str> {
+        match self {
+            Block::Tool(tool) => tool.call_id(),
+            Block::Subagent(subagent) => {
+                (!subagent.call_id().is_empty()).then_some(subagent.call_id())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self, Block::Text(_))
+    }
+
+    pub fn tool_matches(&self, name: &str, call_id: Option<&str>) -> bool {
+        match self {
+            Block::Tool(tool) => tool.matches(name, call_id),
+            // A `subagent` spawn is a call like a tool call: its start is
+            // announced as a subagent block and its result arrives as a tool
+            // result of the `subagent` tool.
+            Block::Subagent(subagent) => {
+                self_is_subagent_name(name)
+                    && call_id.is_none_or(|id| id.is_empty() || subagent.call_id() == id)
+            }
+            _ => false,
+        }
+    }
+
     pub fn tool_is_running(&self) -> bool {
-        matches!(self, Block::Tool(tool) if tool.is_running())
+        match self {
+            Block::Tool(tool) => tool.is_running(),
+            Block::Subagent(subagent) => subagent.is_running(),
+            _ => false,
+        }
     }
 
     /// Whether the block's call is still in flight: running, or queued waiting
     /// for a concurrency slot. Tool events (finishes, streamed chunks, the
     /// promotion that starts a queued call) resolve to a block by this.
     pub fn tool_is_active(&self) -> bool {
-        matches!(self, Block::Tool(tool) if tool.is_active())
+        match self {
+            Block::Tool(tool) => tool.is_active(),
+            Block::Subagent(subagent) => subagent.is_active(),
+            _ => false,
+        }
     }
 
     /// Whether the block's first segment animates per spinner frame: a
@@ -260,6 +319,7 @@ impl Block {
         match self {
             Block::Reasoning(reasoning) => reasoning.is_thinking(),
             Block::Tool(tool) => tool.is_running(),
+            Block::Subagent(subagent) => subagent.is_running(),
             _ => false,
         }
     }

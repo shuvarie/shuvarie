@@ -416,10 +416,15 @@ pub fn all_tools(
     }
 }
 
+/// The roster a subagent spawn runs with: the scene's working tools — reads,
+/// edits, search, and the shell — with no manager-only tool (`question`,
+/// `todo`) and no `subagent` (subagents never spawn their own). Per-spawn
+/// fresh: a spawn gets its own read cache, and `shell_tx` is tagged with the
+/// spawn's id so its streamed shell output resolves to that spawn.
 #[allow(clippy::too_many_arguments)]
-pub fn read_tools(
+pub fn subagent_tools(
     lsp: SharedManager,
-    read_cache: ReadCache,
+    locks: FileLocks,
     max_output_chars: usize,
     max_output_bytes: usize,
     access: Access,
@@ -428,7 +433,11 @@ pub fn read_tools(
     settings: &AttachmentSettings,
     accepts_tool_images: bool,
     skills: &Skills,
+    shell_tx: ShellOutputTx,
+    shell: Shell,
+    passphrase_gate: Option<PassphraseGate>,
 ) -> Vec<DynamicTool> {
+    let read_cache = ReadCache::new();
     let mut tools = Vec::new();
     tools.extend(scene_tool("read_file", scene, &access, true, |access| {
         ReadFile::new(
@@ -438,6 +447,26 @@ pub fn read_tools(
             access,
             settings.clone(),
             accepts_tool_images,
+        )
+    }));
+    tools.extend(scene_tool("write_file", scene, &access, true, |access| {
+        WriteFile::new(read_cache.clone(), Some(lsp.clone()), locks.clone(), access)
+    }));
+    tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
+        EditFile::new(Some(lsp.clone()), locks.clone(), access)
+    }));
+    tools.extend(scene_tool("apply_patch", scene, &access, true, |access| {
+        crate::apply_patch::ApplyPatch::new(Some(lsp.clone()), locks.clone(), access)
+    }));
+    tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
+        DeleteFile::new(locks.clone(), access)
+    }));
+    tools.extend(scene_tool("run_shell", scene, &access, true, |access| {
+        RunShell::new(
+            shell_tx.clone(),
+            shell.clone(),
+            access,
+            passphrase_gate.clone(),
         )
     }));
     tools.extend(scene_tool("list_dir", scene, &access, true, |access| {
@@ -473,61 +502,6 @@ pub fn read_tools(
             |_access| WebSearch::new(config, max_output_chars),
         ));
     }
-    tools
-}
-
-pub fn command_tools(
-    shell_tx: ShellOutputTx,
-    shell: Shell,
-    access: Access,
-    scene: &ToolScene,
-    passphrase_gate: Option<PassphraseGate>,
-) -> Vec<DynamicTool> {
-    scene_tool("run_shell", scene, &access, true, |access| {
-        RunShell::new(shell_tx, shell, access, passphrase_gate)
-    })
-    .into_iter()
-    .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn edit_tools(
-    lsp: SharedManager,
-    locks: FileLocks,
-    read_cache: ReadCache,
-    max_output_chars: usize,
-    max_output_bytes: usize,
-    access: Access,
-    scene: &ToolScene,
-    settings: &AttachmentSettings,
-    accepts_tool_images: bool,
-) -> Vec<DynamicTool> {
-    let mut tools = Vec::new();
-    tools.extend(scene_tool("read_file", scene, &access, true, |access| {
-        ReadFile::new(
-            read_cache.clone(),
-            max_output_chars,
-            max_output_bytes,
-            access,
-            settings.clone(),
-            accepts_tool_images,
-        )
-    }));
-    tools.extend(scene_tool("write_file", scene, &access, true, |access| {
-        WriteFile::new(read_cache, Some(lsp.clone()), locks.clone(), access)
-    }));
-    tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
-        EditFile::new(Some(lsp.clone()), locks.clone(), access)
-    }));
-    tools.extend(scene_tool("apply_patch", scene, &access, true, |access| {
-        crate::apply_patch::ApplyPatch::new(Some(lsp.clone()), locks.clone(), access)
-    }));
-    tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
-        DeleteFile::new(locks.clone(), access)
-    }));
-    tools.extend(scene_tool("lsp", scene, &access, false, |access| {
-        Lsp::new(lsp, access)
-    }));
     tools
 }
 

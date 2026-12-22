@@ -320,6 +320,11 @@ pub struct ToolCall {
     pub new_content: Option<String>,
     pub stderr: String,
     pub duration_ms: u64,
+    /// A subagent call's inner chat, serialized (JSON): the subagent's text,
+    /// reasoning, and tool calls, in the order they happened, so the drawer
+    /// still shows the subagent's conversation after a reload. Empty for every
+    /// other call.
+    pub transcript: String,
 }
 
 #[derive(Debug, toasty::Model)]

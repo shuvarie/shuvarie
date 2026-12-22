@@ -189,7 +189,9 @@ impl TurnEst {
 /// they succeeded.
 fn output_row_est(record: &ToolRecord) -> u32 {
     match record.name.as_str() {
-        "question" => 0,
+        // A subagent block is a single header row: its report and inner chat
+        // live in the drawer, not the main chat.
+        "question" | "subagent" => 0,
         "todo" => match parse_items(&record.output) {
             Some(items) => collapsed_rows(items.len() as u32),
             None => collapsed_rows(record.output.lines().count() as u32),
@@ -936,8 +938,6 @@ mod tests {
             "codemode",
             serde_json::json!({ "script": script }).to_string(),
             None,
-            None,
-            None,
         );
         block.update(crate::tui::session::blocks::ToolMessage::Finish {
             ok: true,
@@ -993,8 +993,6 @@ mod tests {
                 Block::Tool(Box::new(ToolBlock::new(
                     "run_shell",
                     r#"{"command":"ls"}"#.to_string(),
-                    None,
-                    None,
                     None,
                 ))),
                 Block::Reasoning(ReasoningBlock::new("thinking hard")),

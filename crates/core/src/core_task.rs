@@ -21,6 +21,7 @@ use crate::permissions::{
 use crate::question::{AnswerResponse, QuestionGate, QuestionRequest};
 use crate::session::{Continuation, ResumePlan, Session};
 use crate::shell::Shell;
+use crate::tool_record::SubagentItem;
 use shuvarie_config::Config;
 use shuvarie_config::{Connections, ProviderConfig, TitleConfig, TrustGrants};
 
@@ -207,13 +208,11 @@ fn next_turn_retry(attempts_so_far: usize, max_retries: usize) -> Option<(usize,
 /// text or reasoning item reports nothing that happened.
 fn shows_progress(item: &shuvarie_llm::StreamItem) -> bool {
     match item {
-        shuvarie_llm::StreamItem::Delta { text } | shuvarie_llm::StreamItem::Reasoning { text } => {
-            !text.is_empty()
-        }
+        shuvarie_llm::StreamItem::Delta { text, .. }
+        | shuvarie_llm::StreamItem::Reasoning { text, .. } => !text.is_empty(),
         shuvarie_llm::StreamItem::ToolStart { .. }
         | shuvarie_llm::StreamItem::ToolResult { .. }
-        | shuvarie_llm::StreamItem::WorkerStart { .. }
-        | shuvarie_llm::StreamItem::WorkerResult { .. }
+        | shuvarie_llm::StreamItem::SubagentStart { .. }
         | shuvarie_llm::StreamItem::ShellOutput { .. }
         | shuvarie_llm::StreamItem::Usage { .. }
         | shuvarie_llm::StreamItem::Done { .. } => true,
@@ -2249,6 +2248,10 @@ struct TurnState {
     /// Tool calls started but not yet finished, in start order: when the turn
     /// is cut they persist as killed records so a reload keeps their blocks.
     pending_tools: Vec<PendingToolCall>,
+    /// Each subagent spawn's inner chat accumulated so far, keyed by the spawn's
+    /// call id: a turn cut mid-spawn persists the partial transcript with the
+    /// killed record.
+    subagent_transcripts: HashMap<String, Vec<crate::tool_record::SubagentItem>>,
     /// When the turn's wall clock started — the prompt being accepted. Kept
     /// across a retry's resume ([`CoreCtx::resume_last_turn`] re-sends on the
     /// same start) so the committed reply row records the whole turn: failed
@@ -2289,7 +2292,8 @@ impl TurnState {
 /// own call.
 struct PendingTool {
     name: String,
-    worker: Option<String>,
+    /// The subagent spawn the call belongs to (`None` for the main agent).
+    parent: Option<String>,
     args_json: String,
     started: std::time::Instant,
 }
@@ -2301,32 +2305,26 @@ struct PendingToolCall {
     call_id: String,
     name: String,
     args_json: String,
-    worker: Option<String>,
+    started: std::time::Instant,
+}
+
+/// One subagent spawn in flight: the `subagent` call's serialized args (the
+/// instruction) and when it started, so its record carries both.
+struct PendingSubagent {
+    args_json: String,
     started: std::time::Instant,
 }
 
 /// Which rig tool batch a call belongs to (see [`ToolGate`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ToolBatch {
     /// A call of the manager stream's own batch: the host tools and the
-    /// worker-tool calls alike — a worker tool is a dynamic tool of that same
-    /// batch, so it spends from the same concurrency budget.
+    /// `subagent` spawn alike — a spawn is a dynamic tool of that same batch,
+    /// so it spends from the same concurrency budget.
     Manager,
-    /// A call inside one worker run's batch, keyed by the process-wide spawn id
-    /// of that run (`run_worker_agent` tags every inner call with it).
-    Worker(u64),
-}
-
-/// The batch a call belongs to, derived from the worker tag the stream items
-/// carry: worker-internal calls are the ones tagged with an owning worker name
-/// (`spawn` rides along); everything else is the manager's own batch — a
-/// worker-tool call of the manager included, whose result carries the run's
-/// spawn tag but whose call still spent a manager slot.
-fn tool_batch(worker: Option<&str>, spawn: Option<u64>) -> ToolBatch {
-    match worker {
-        None => ToolBatch::Manager,
-        Some(_) => ToolBatch::Worker(spawn.unwrap_or_default()),
-    }
+    /// A call inside one subagent spawn's own run, keyed by the id of the call
+    /// that spawned it (`run_worker_agent` tags every inner call with it).
+    Subagent(String),
 }
 
 /// A call the model emitted for a batch: what the UI needs to find the block
@@ -2335,8 +2333,9 @@ fn tool_batch(worker: Option<&str>, spawn: Option<u64>) -> ToolBatch {
 struct QueuedCall {
     call_id: String,
     name: String,
-    worker: Option<String>,
-    spawn: Option<u64>,
+    /// The subagent spawn the call belongs to (`None` for the main agent's own
+    /// calls, a `subagent` spawn included).
+    parent: Option<String>,
 }
 
 #[derive(Default)]
@@ -2372,12 +2371,23 @@ impl ToolGate {
         }
     }
 
+    /// The slots one batch has: the scene's `tool_concurrency` for the manager
+    /// stream, and rig's sequential default inside a subagent's own run
+    /// (shuvarie never sets a subagent run's concurrency).
+    fn slots(&self, batch: &ToolBatch) -> usize {
+        match batch {
+            ToolBatch::Manager => self.concurrency,
+            ToolBatch::Subagent(_) => 1,
+        }
+    }
+
     /// Record a call the model emitted for `batch`. `true` when the call takes
     /// one of the batch's slots and runs now; `false` when the batch's earlier
     /// calls hold them all and it queues behind them.
     fn start(&mut self, batch: ToolBatch, call: QueuedCall) -> bool {
+        let slots = self.slots(&batch);
         let queue = self.batches.entry(batch).or_default();
-        if queue.running.len() < self.concurrency {
+        if queue.running.len() < slots {
             queue.running.push(call.call_id);
             true
         } else {
@@ -2390,6 +2400,7 @@ impl ToolGate {
     /// call that takes the slot, if one waited for it. rig starts a batch's
     /// calls in call order, so that is the queue's front.
     fn settle(&mut self, batch: ToolBatch, call_id: &str) -> Option<QueuedCall> {
+        let slots = self.slots(&batch);
         let queue = self.batches.get_mut(&batch)?;
         match queue.running.iter().position(|running| running == call_id) {
             Some(index) => {
@@ -2399,7 +2410,7 @@ impl ToolGate {
             // skipped it — holds no slot: drop it from the queue instead.
             None => queue.queued.retain(|queued| queued.call_id != call_id),
         }
-        let promoted = if queue.running.len() < self.concurrency {
+        let promoted = if queue.running.len() < slots {
             queue.queued.pop_front()
         } else {
             None
@@ -2422,8 +2433,7 @@ async fn announce_tool_running(event_tx: &Sender<Event>, call: QueuedCall) {
     let _ = event_tx
         .send(Event::ToolRunning {
             name: call.name,
-            worker: call.worker,
-            spawn: call.spawn,
+            parent: call.parent,
             call_id: call.call_id,
         })
         .await;
@@ -2438,22 +2448,22 @@ async fn announce_tool_running(event_tx: &Sender<Event>, call: QueuedCall) {
 async fn restart_promoted_clock(
     call: &QueuedCall,
     pending_tool_args: &mut HashMap<String, PendingTool>,
-    pending_worker_tools: &mut HashMap<String, PendingTool>,
-    pending_worker_starts: &mut HashMap<String, std::time::Instant>,
+    pending_subagent_tools: &mut HashMap<String, PendingTool>,
+    pending_subagents: &mut HashMap<String, PendingSubagent>,
     turn_state: &Arc<Mutex<TurnState>>,
 ) {
     let now = std::time::Instant::now();
     for pending in [
         pending_tool_args.get_mut(&call.call_id),
-        pending_worker_tools.get_mut(&call.call_id),
+        pending_subagent_tools.get_mut(&call.call_id),
     ]
     .into_iter()
     .flatten()
     {
         pending.started = now;
     }
-    if let Some(started) = pending_worker_starts.get_mut(&call.call_id) {
-        *started = now;
+    if let Some(pending) = pending_subagents.get_mut(&call.call_id) {
+        pending.started = now;
     }
     let mut ts = turn_state.lock().await;
     if let Some(pending) = ts
@@ -3645,7 +3655,7 @@ impl CoreCtx {
             self.decisions
                 .set_worker_connection(&client, &model, &scene);
         }
-        let mut worker_set = crate::agents::build_workers(
+        let worker_set = crate::agents::build_subagent(
             client.clone(),
             &model,
             self.lsp.clone(),
@@ -3692,7 +3702,7 @@ impl CoreCtx {
                 &prior,
                 &blobs,
                 tools,
-                &mut worker_set.workers,
+                worker_set.subagent,
                 shuvarie_llm::TurnSettings {
                     spec: turn_spec,
                     context_budget: budget,
@@ -4075,12 +4085,16 @@ fn starts_action_after_boundary(item: &shuvarie_llm::StreamItem, action: &Action
         return false;
     }
     let starting = match item {
-        shuvarie_llm::StreamItem::Delta { text } if !text.is_empty() => Some(ActionPhase::Text),
-        shuvarie_llm::StreamItem::Reasoning { text } if !text.is_empty() => {
+        // Only the main agent's own items move its action: a subagent's inner
+        // activity never cuts in a steered prompt.
+        shuvarie_llm::StreamItem::Delta { text, parent: None } if !text.is_empty() => {
+            Some(ActionPhase::Text)
+        }
+        shuvarie_llm::StreamItem::Reasoning { text, parent: None } if !text.is_empty() => {
             Some(ActionPhase::Thinking)
         }
-        shuvarie_llm::StreamItem::ToolStart { worker: None, .. } => Some(ActionPhase::Tools),
-        shuvarie_llm::StreamItem::WorkerStart { .. } => Some(ActionPhase::Tools),
+        shuvarie_llm::StreamItem::ToolStart { parent: None, .. } => Some(ActionPhase::Tools),
+        shuvarie_llm::StreamItem::SubagentStart { .. } => Some(ActionPhase::Tools),
         _ => None,
     };
     match (action, starting) {
@@ -4095,18 +4109,57 @@ fn starts_action_after_boundary(item: &shuvarie_llm::StreamItem, action: &Action
     }
 }
 
+/// Append a text run to a subagent spawn's inner chat: consecutive deltas
+/// extend the trailing text item.
+fn push_subagent_text(items: &mut Vec<SubagentItem>, text: &str) {
+    match items.last_mut() {
+        Some(SubagentItem::Text { text: existing }) => existing.push_str(text),
+        _ => items.push(SubagentItem::Text {
+            text: text.to_string(),
+        }),
+    }
+}
+
+/// Append a reasoning run to a subagent spawn's inner chat: consecutive deltas
+/// extend the trailing reasoning item, whose duration follows `started`.
+fn push_subagent_reasoning(
+    items: &mut Vec<SubagentItem>,
+    text: &str,
+    started: &mut HashMap<String, std::time::Instant>,
+    parent: &str,
+) {
+    if let Some(SubagentItem::Reasoning {
+        text: existing,
+        duration_ms,
+    }) = items.last_mut()
+    {
+        existing.push_str(text);
+        if let Some(at) = started.get(parent) {
+            *duration_ms = at.elapsed().as_millis() as u64;
+        }
+        return;
+    }
+    let at = *started
+        .entry(parent.to_string())
+        .or_insert_with(std::time::Instant::now);
+    items.push(SubagentItem::Reasoning {
+        text: text.to_string(),
+        duration_ms: at.elapsed().as_millis() as u64,
+    });
+}
+
 /// Resolve a streamed shell chunk to the still-running `run_shell` call it
 /// belongs to. Candidates are the pending calls of the chunk's agent (the main
-/// map for `worker: None`, the worker-internal map otherwise) whose name and
+/// map for `parent: None`, the subagent-spawn map otherwise) whose name and
 /// serialized command match the chunk; a single match identifies the call, an
 /// ambiguous or already-settled call stays unresolved.
 fn resolve_shell_call(
-    worker: &Option<String>,
+    parent: &Option<String>,
     command: &str,
     pending_tool_args: &std::collections::HashMap<String, PendingTool>,
-    pending_worker_tools: &std::collections::HashMap<String, PendingTool>,
+    pending_subagent_tools: &std::collections::HashMap<String, PendingTool>,
 ) -> Option<String> {
-    let matched: Vec<&String> = match worker {
+    let matched: Vec<&String> = match parent {
         None => pending_tool_args
             .iter()
             .filter(|(_, pending)| {
@@ -4115,10 +4168,10 @@ fn resolve_shell_call(
             })
             .map(|(id, _)| id)
             .collect(),
-        Some(_) => pending_worker_tools
+        Some(_) => pending_subagent_tools
             .iter()
             .filter(|(_, pending)| {
-                &pending.worker == worker
+                &pending.parent == parent
                     && pending.name == "run_shell"
                     && args_command(&pending.args_json).as_deref() == Some(command)
             })
@@ -4152,7 +4205,7 @@ fn merge_turn_channels(
         let chunk = rx.recv().await?;
         Some((
             shuvarie_llm::StreamItem::ShellOutput {
-                worker: chunk.worker,
+                parent: chunk.parent,
                 command: chunk.command,
                 stdout: chunk.stdout,
                 stderr: chunk.stderr,
@@ -4233,13 +4286,23 @@ async fn stream_stream_to_events(
     let mut progressed = false;
     let mut pending_tool_args: std::collections::HashMap<String, PendingTool> =
         std::collections::HashMap::new();
-    // Worker-internal tool calls tracked apart from the main agent's batch:
-    // a worker's rig run can wedge its own pair (erroring mid-tool) or a
-    // result can straggle past the worker's `WorkerResult` on the merged
-    // stream, and neither may keep the main batch from settling.
-    let mut pending_worker_tools: std::collections::HashMap<String, PendingTool> =
+    // Subagent-internal tool calls tracked apart from the main agent's batch:
+    // a subagent's rig run can wedge its own pair (erroring mid-tool) or a
+    // result can straggle past the spawn's result on the merged stream, and
+    // neither may keep the main batch from settling.
+    let mut pending_subagent_tools: std::collections::HashMap<String, PendingTool> =
         std::collections::HashMap::new();
-    let mut pending_worker_starts: std::collections::HashMap<String, std::time::Instant> =
+    // The subagent spawns in flight, keyed by the spawn's call id: the
+    // `subagent` call's args (its instruction) and start time.
+    let mut pending_subagents: std::collections::HashMap<String, PendingSubagent> =
+        std::collections::HashMap::new();
+    // Which inner tool item of which spawn's transcript a call id addresses,
+    // so a result fills in the placeholder its start pushed.
+    let mut subagent_tool_items: std::collections::HashMap<String, (String, usize)> =
+        std::collections::HashMap::new();
+    // When the trailing reasoning run of each spawn started, so its duration
+    // is measured as it streams.
+    let mut subagent_reasoning_started: std::collections::HashMap<String, std::time::Instant> =
         std::collections::HashMap::new();
     // Which calls of each rig tool batch hold a concurrency slot and which are
     // queued behind them, so an announced call is shown running only once it
@@ -4273,150 +4336,213 @@ async fn stream_stream_to_events(
         // Decided before the item's own arm consumes it.
         progressed |= shows_progress(&item);
         match item {
-            shuvarie_llm::StreamItem::Delta { text } if !text.is_empty() => {
-                let text = if std::mem::take(&mut text_seam) {
-                    resume_seam(&text)
+            shuvarie_llm::StreamItem::Delta { text, parent } if !text.is_empty() => {
+                if let Some(parent) = parent {
+                    // A subagent's own reply text: its inner chat grows, and the
+                    // drawer shows it live. It never joins the main reply.
+                    {
+                        let mut ts = turn_state.lock().await;
+                        let items = ts.subagent_transcripts.entry(parent.clone()).or_default();
+                        push_subagent_text(items, &text);
+                        subagent_reasoning_started.remove(&parent);
+                    }
+                    let _ = event_tx.send(Event::SubagentText { parent, text }).await;
                 } else {
-                    text
-                };
-                streamed_text = true;
-                let after_tool = turn_tool_records.len() as u64;
-                match text_segments.last_mut() {
-                    Some(segment) if segment.after_tool == after_tool => {
-                        segment.text.push_str(&text);
+                    let text = if std::mem::take(&mut text_seam) {
+                        resume_seam(&text)
+                    } else {
+                        text
+                    };
+                    streamed_text = true;
+                    let after_tool = turn_tool_records.len() as u64;
+                    match text_segments.last_mut() {
+                        Some(segment) if segment.after_tool == after_tool => {
+                            segment.text.push_str(&text);
+                        }
+                        _ => {
+                            text_segments.push(shuvarie_db::TextSegment {
+                                after_tool,
+                                text: text.clone(),
+                            });
+                        }
                     }
-                    _ => {
-                        text_segments.push(shuvarie_db::TextSegment {
-                            after_tool,
-                            text: text.clone(),
-                        });
+                    {
+                        let mut ts = turn_state.lock().await;
+                        ts.text_segments = text_segments.clone();
                     }
+                    let _ = event_tx.send(Event::TokenReceived { content: text }).await;
+                    action = ActionPhase::Text;
                 }
-                {
-                    let mut ts = turn_state.lock().await;
-                    ts.text_segments = text_segments.clone();
-                }
-                let _ = event_tx.send(Event::TokenReceived { content: text }).await;
-                action = ActionPhase::Text;
             }
             shuvarie_llm::StreamItem::Delta { .. } => {}
-            shuvarie_llm::StreamItem::Reasoning { text } if !text.is_empty() => {
-                let text = if std::mem::take(&mut reasoning_seam) {
-                    resume_seam(&text)
+            shuvarie_llm::StreamItem::Reasoning { text, parent } if !text.is_empty() => {
+                if let Some(parent) = parent {
+                    {
+                        let mut ts = turn_state.lock().await;
+                        let items = ts.subagent_transcripts.entry(parent.clone()).or_default();
+                        push_subagent_reasoning(
+                            items,
+                            &text,
+                            &mut subagent_reasoning_started,
+                            &parent,
+                        );
+                    }
+                    let _ = event_tx
+                        .send(Event::SubagentReasoning { parent, text })
+                        .await;
                 } else {
-                    text
-                };
-                let after_tool = turn_tool_records.len() as u64;
-                let now = std::time::Instant::now();
-                match pending_reasoning.last_mut() {
-                    Some(segment) if segment.after_tool == after_tool => {
-                        segment.text.push_str(&text);
+                    let text = if std::mem::take(&mut reasoning_seam) {
+                        resume_seam(&text)
+                    } else {
+                        text
+                    };
+                    let after_tool = turn_tool_records.len() as u64;
+                    let now = std::time::Instant::now();
+                    match pending_reasoning.last_mut() {
+                        Some(segment) if segment.after_tool == after_tool => {
+                            segment.text.push_str(&text);
+                        }
+                        _ => {
+                            pending_reasoning.push(shuvarie_db::ReasoningSegment {
+                                after_tool,
+                                text: text.clone(),
+                                duration_ms: 0,
+                            });
+                            reasoning_started = Some(now);
+                        }
                     }
-                    _ => {
-                        pending_reasoning.push(shuvarie_db::ReasoningSegment {
-                            after_tool,
-                            text: text.clone(),
-                            duration_ms: 0,
-                        });
-                        reasoning_started = Some(now);
+                    if let (Some(segment), Some(started)) =
+                        (pending_reasoning.last_mut(), reasoning_started)
+                    {
+                        segment.duration_ms = started.elapsed().as_millis() as u64;
                     }
+                    {
+                        let mut ts = turn_state.lock().await;
+                        ts.pending_reasoning = pending_reasoning.clone();
+                    }
+                    let _ = event_tx
+                        .send(Event::ReasoningReceived { content: text })
+                        .await;
+                    action = ActionPhase::Thinking;
                 }
-                if let (Some(segment), Some(started)) =
-                    (pending_reasoning.last_mut(), reasoning_started)
-                {
-                    segment.duration_ms = started.elapsed().as_millis() as u64;
-                }
-                {
-                    let mut ts = turn_state.lock().await;
-                    ts.pending_reasoning = pending_reasoning.clone();
-                }
-                let _ = event_tx
-                    .send(Event::ReasoningReceived { content: text })
-                    .await;
-                action = ActionPhase::Thinking;
             }
             shuvarie_llm::StreamItem::Reasoning { .. } => {}
             shuvarie_llm::StreamItem::ToolStart {
                 name,
                 args,
-                worker,
-                spawn,
+                parent,
                 call_id,
             } => {
-                let is_main = worker.is_none();
                 let started = std::time::Instant::now();
-                if is_main {
-                    pending_tool_args.insert(
-                        call_id.clone(),
-                        PendingTool {
-                            name: name.clone(),
-                            worker: None,
-                            args_json: args.to_string(),
-                            started,
-                        },
-                    );
-                } else {
-                    pending_worker_tools.insert(
-                        call_id.clone(),
-                        PendingTool {
-                            name: name.clone(),
-                            worker: worker.clone(),
-                            args_json: args.to_string(),
-                            started,
-                        },
-                    );
-                }
-                ensure_assistant_row(
-                    &mut assistant_message_id,
-                    &mut assistant_seq,
-                    &session,
-                    &mut store,
-                    &pending_reasoning,
-                    &attribution,
-                    &event_tx,
-                )
-                .await;
-                {
+                let parent = match parent {
+                    Some(parent) => parent,
+                    None => {
+                        pending_tool_args.insert(
+                            call_id.clone(),
+                            PendingTool {
+                                name: name.clone(),
+                                parent: None,
+                                args_json: args.to_string(),
+                                started,
+                            },
+                        );
+                        ensure_assistant_row(
+                            &mut assistant_message_id,
+                            &mut assistant_seq,
+                            &session,
+                            &mut store,
+                            &pending_reasoning,
+                            &attribution,
+                            &event_tx,
+                        )
+                        .await;
+                        {
+                            let mut ts = turn_state.lock().await;
+                            ts.assistant_message_id = assistant_message_id;
+                            ts.assistant_seq = assistant_seq;
+                            ts.pending_tools.push(PendingToolCall {
+                                call_id: call_id.clone(),
+                                name: name.clone(),
+                                args_json: args.to_string(),
+                                started,
+                            });
+                        }
+                        let waiting = !tool_gate.start(
+                            ToolBatch::Manager,
+                            QueuedCall {
+                                call_id: call_id.clone(),
+                                name: name.clone(),
+                                parent: None,
+                            },
+                        );
+                        let _ = event_tx
+                            .send(Event::ToolStarted {
+                                name,
+                                args,
+                                parent: None,
+                                call_id,
+                                waiting,
+                            })
+                            .await;
+                        action = ActionPhase::Tools;
+                        continue;
+                    }
+                };
+                // A subagent's own tool call: it grows that spawn's inner chat
+                // (as a not-yet-returned item until its result arrives) and
+                // never joins the main agent's tool records.
+                let args_json = args.to_string();
+                let index = {
                     let mut ts = turn_state.lock().await;
-                    ts.assistant_message_id = assistant_message_id;
-                    ts.assistant_seq = assistant_seq;
-                    ts.pending_tools.push(PendingToolCall {
-                        call_id: call_id.clone(),
+                    let items = ts.subagent_transcripts.entry(parent.clone()).or_default();
+                    items.push(SubagentItem::Tool {
                         name: name.clone(),
-                        args_json: args.to_string(),
-                        worker: worker.clone(),
-                        started,
+                        args_json: args_json.clone(),
+                        output: String::new(),
+                        stderr: String::new(),
+                        ok: false,
+                        // Still running: a transcript snapshotted before its
+                        // result stays marked killed.
+                        killed: true,
+                        duration_ms: 0,
+                        file_change: None,
                     });
-                }
+                    items.len() - 1
+                };
+                subagent_reasoning_started.remove(&parent);
+                subagent_tool_items.insert(call_id.clone(), (parent.clone(), index));
+                pending_subagent_tools.insert(
+                    call_id.clone(),
+                    PendingTool {
+                        name: name.clone(),
+                        parent: Some(parent.clone()),
+                        args_json,
+                        started,
+                    },
+                );
                 let waiting = !tool_gate.start(
-                    tool_batch(worker.as_deref(), spawn),
+                    ToolBatch::Subagent(parent.clone()),
                     QueuedCall {
                         call_id: call_id.clone(),
                         name: name.clone(),
-                        worker: worker.clone(),
-                        spawn,
+                        parent: Some(parent.clone()),
                     },
                 );
                 let _ = event_tx
                     .send(Event::ToolStarted {
                         name,
                         args,
-                        worker,
-                        spawn,
+                        parent: Some(parent),
                         call_id,
                         waiting,
                     })
                     .await;
-                if is_main {
-                    action = ActionPhase::Tools;
-                }
             }
             shuvarie_llm::StreamItem::ToolResult {
                 name,
                 output,
                 ok,
-                worker,
-                spawn,
+                parent,
                 file_change,
                 streams,
                 call_id,
@@ -4426,25 +4552,166 @@ async fn stream_stream_to_events(
                     Some(s) => (s.stdout.clone(), s.stderr.clone()),
                     None => (output.clone(), String::new()),
                 };
-                let (args_json, duration_ms) = if worker.is_none() {
-                    match pending_tool_args.remove(&call_id) {
+                if let Some(parent) = parent {
+                    // A subagent's own tool call returned: fill in the item its
+                    // start pushed, and show the result in the drawer.
+                    let duration_ms = pending_subagent_tools
+                        .remove(&call_id)
+                        .map(|pending| pending.started.elapsed().as_millis() as u64)
+                        .unwrap_or_default();
+                    {
+                        let mut ts = turn_state.lock().await;
+                        let args_json =
+                            subagent_tool_items
+                                .remove(&call_id)
+                                .and_then(|(spawn, index)| {
+                                    let items = ts.subagent_transcripts.get_mut(&spawn)?;
+                                    let slot = items.get_mut(index)?;
+                                    if let SubagentItem::Tool { args_json, .. } = slot {
+                                        Some((spawn, index, args_json.clone()))
+                                    } else {
+                                        None
+                                    }
+                                });
+                        if let Some((spawn, index, args_json)) = args_json
+                            && let Some(items) = ts.subagent_transcripts.get_mut(&spawn)
+                            && let Some(slot) = items.get_mut(index)
+                        {
+                            *slot = SubagentItem::Tool {
+                                name: name.clone(),
+                                args_json,
+                                output: display_output.clone(),
+                                stderr: display_stderr.clone(),
+                                ok,
+                                killed: false,
+                                duration_ms,
+                                file_change: file_change.clone(),
+                            };
+                        }
+                    }
+                    let promoted = tool_gate.settle(ToolBatch::Subagent(parent.clone()), &call_id);
+                    let _ = event_tx
+                        .send(Event::ToolFinished {
+                            name,
+                            ok,
+                            output,
+                            parent: Some(parent),
+                            file_change,
+                            streams,
+                            duration_ms,
+                            call_id,
+                        })
+                        .await;
+                    if let Some(call) = promoted {
+                        restart_promoted_clock(
+                            &call,
+                            &mut pending_tool_args,
+                            &mut pending_subagent_tools,
+                            &mut pending_subagents,
+                            &turn_state,
+                        )
+                        .await;
+                        announce_tool_running(&event_tx, call).await;
+                    }
+                    continue;
+                }
+                if name == shuvarie_llm::SUBAGENT_TOOL_NAME {
+                    // The subagent spawn answered: its report is the call's
+                    // output, and its inner chat persisted with the call.
+                    let pending = pending_subagents.remove(&call_id);
+                    let (args_json, duration_ms) = match pending {
                         Some(pending) => (
                             pending.args_json,
                             pending.started.elapsed().as_millis() as u64,
                         ),
                         None => (String::new(), 0),
+                    };
+                    let transcript = {
+                        let mut ts = turn_state.lock().await;
+                        ts.pending_tools
+                            .retain(|pending| pending.call_id != call_id);
+                        ts.subagent_transcripts.remove(&call_id).unwrap_or_default()
+                    };
+                    subagent_reasoning_started.remove(&call_id);
+                    if let Some(msg_id) = assistant_message_id {
+                        let session_id = session.lock().await.id;
+                        if let Some(sid) = session_id {
+                            let _ = store
+                                .append_tool_call(
+                                    sid,
+                                    msg_id,
+                                    tool_seq,
+                                    &name,
+                                    &args_json,
+                                    &display_output,
+                                    &display_stderr,
+                                    ok,
+                                    false,
+                                    None,
+                                    &fc_json,
+                                    original.as_deref(),
+                                    new.as_deref(),
+                                    duration_ms,
+                                    &crate::tool_record::encode_transcript(&transcript),
+                                )
+                                .await;
+                        }
+                        tool_seq += 1;
                     }
-                } else {
-                    match pending_worker_tools.remove(&call_id) {
-                        Some(pending) => (
-                            pending.args_json,
-                            pending.started.elapsed().as_millis() as u64,
-                        ),
-                        None => (String::new(), 0),
+                    turn_tool_records.push(crate::tool_record::ToolRecord {
+                        name: name.clone(),
+                        args_json,
+                        output: display_output,
+                        stderr: display_stderr,
+                        ok,
+                        killed: false,
+                        worker: None,
+                        message_id: assistant_message_id.unwrap_or_default(),
+                        message_seq: assistant_seq,
+                        file_change,
+                        original_content: original,
+                        new_content: new,
+                        duration_ms,
+                        transcript,
+                    });
+                    {
+                        let mut ts = turn_state.lock().await;
+                        ts.tool_records = turn_tool_records.clone();
                     }
+                    let promoted = tool_gate.settle(ToolBatch::Manager, &call_id);
+                    let _ = event_tx
+                        .send(Event::SubagentFinished {
+                            ok,
+                            output,
+                            duration_ms,
+                            call_id,
+                        })
+                        .await;
+                    if let Some(call) = promoted {
+                        restart_promoted_clock(
+                            &call,
+                            &mut pending_tool_args,
+                            &mut pending_subagent_tools,
+                            &mut pending_subagents,
+                            &turn_state,
+                        )
+                        .await;
+                        announce_tool_running(&event_tx, call).await;
+                    }
+                    action = if pending_tool_args.is_empty() && pending_subagents.is_empty() {
+                        ActionPhase::Between
+                    } else {
+                        ActionPhase::Tools
+                    };
+                    continue;
+                }
+                let (args_json, duration_ms) = match pending_tool_args.remove(&call_id) {
+                    Some(pending) => (
+                        pending.args_json,
+                        pending.started.elapsed().as_millis() as u64,
+                    ),
+                    None => (String::new(), 0),
                 };
-                let worker_name = worker.as_deref();
-                let is_main = worker.is_none();
                 if let Some(msg_id) = assistant_message_id {
                     let session_id = session.lock().await.id;
                     if let Some(sid) = session_id {
@@ -4459,11 +4726,12 @@ async fn stream_stream_to_events(
                                 &display_stderr,
                                 ok,
                                 false,
-                                worker_name,
+                                None,
                                 &fc_json,
                                 original.as_deref(),
                                 new.as_deref(),
                                 duration_ms,
+                                "",
                             )
                             .await;
                     }
@@ -4476,29 +4744,28 @@ async fn stream_stream_to_events(
                     stderr: display_stderr,
                     ok,
                     killed: false,
-                    worker: worker.clone(),
+                    worker: None,
                     message_id: assistant_message_id.unwrap_or_default(),
                     message_seq: assistant_seq,
                     file_change: file_change.clone(),
                     original_content: original.clone(),
                     new_content: new.clone(),
                     duration_ms,
+                    transcript: Vec::new(),
                 });
                 {
                     let mut ts = turn_state.lock().await;
-                    ts.pending_tools.retain(|pending| {
-                        !(pending.call_id == call_id && pending.worker == worker)
-                    });
+                    ts.pending_tools
+                        .retain(|pending| pending.call_id != call_id);
                     ts.tool_records = turn_tool_records.clone();
                 }
-                let promoted = tool_gate.settle(tool_batch(worker.as_deref(), spawn), &call_id);
+                let promoted = tool_gate.settle(ToolBatch::Manager, &call_id);
                 let _ = event_tx
                     .send(Event::ToolFinished {
                         name,
                         ok,
                         output,
-                        worker,
-                        spawn,
+                        parent: None,
                         file_change,
                         streams,
                         duration_ms,
@@ -4512,35 +4779,28 @@ async fn stream_stream_to_events(
                     restart_promoted_clock(
                         &call,
                         &mut pending_tool_args,
-                        &mut pending_worker_tools,
-                        &mut pending_worker_starts,
+                        &mut pending_subagent_tools,
+                        &mut pending_subagents,
                         &turn_state,
                     )
                     .await;
                     announce_tool_running(&event_tx, call).await;
                 }
-                if is_main {
-                    action = if pending_tool_args.is_empty() && pending_worker_starts.is_empty() {
-                        ActionPhase::Between
-                    } else {
-                        ActionPhase::Tools
-                    };
-                }
+                action = if pending_tool_args.is_empty() && pending_subagents.is_empty() {
+                    ActionPhase::Between
+                } else {
+                    ActionPhase::Tools
+                };
             }
-            shuvarie_llm::StreamItem::WorkerStart {
-                name,
-                args,
+            shuvarie_llm::StreamItem::SubagentStart {
+                instruction,
                 call_id,
             } => {
-                // A worker-tool call is a dynamic tool of the manager stream's
-                // own batch, so it queues against the same concurrency budget.
-                // The TUI marks worker-tool blocks with an empty worker name,
-                // which the promotion carries back to find the block again.
+                // A `subagent` spawn opened: it is a tool call of the main
+                // agent's own batch (so it queues against the same concurrency
+                // budget) and its inner chat is tracked under its call id.
                 let started = std::time::Instant::now();
-                // The call is the turn's first assistant activity as much as a
-                // tool call is: a cut mid-worker must leave a killed record for
-                // it, exactly as `ToolStart` does, or the reloaded turn loses
-                // the block the live pane showed.
+                let args_json = serde_json::json!({ "instruction": instruction }).to_string();
                 ensure_assistant_row(
                     &mut assistant_message_id,
                     &mut assistant_seq,
@@ -4557,84 +4817,32 @@ async fn stream_stream_to_events(
                     ts.assistant_seq = assistant_seq;
                     ts.pending_tools.push(PendingToolCall {
                         call_id: call_id.clone(),
-                        name: name.clone(),
-                        args_json: args.to_string(),
-                        // The empty worker name is the TUI's worker-call marker.
-                        worker: Some(String::new()),
+                        name: shuvarie_llm::SUBAGENT_TOOL_NAME.to_string(),
+                        args_json: args_json.clone(),
                         started,
                     });
+                    ts.subagent_transcripts.entry(call_id.clone()).or_default();
                 }
                 let waiting = !tool_gate.start(
                     ToolBatch::Manager,
                     QueuedCall {
                         call_id: call_id.clone(),
-                        name: name.clone(),
-                        worker: Some(String::new()),
-                        spawn: None,
+                        name: shuvarie_llm::SUBAGENT_TOOL_NAME.to_string(),
+                        parent: None,
                     },
                 );
-                pending_worker_starts.insert(call_id.clone(), started);
+                pending_subagents.insert(call_id.clone(), PendingSubagent { args_json, started });
                 let _ = event_tx
-                    .send(Event::WorkerStarted {
-                        name,
-                        args,
+                    .send(Event::SubagentStarted {
+                        instruction,
                         call_id,
                         waiting,
                     })
                     .await;
                 action = ActionPhase::Tools;
             }
-            shuvarie_llm::StreamItem::WorkerResult {
-                name,
-                output,
-                ok,
-                // The spawn id rides on the streamed inner items (ToolStart
-                // / ToolResult), which is where the UI labels activity; the
-                // worker block itself always pairs by call id.
-                spawn: _,
-                call_id,
-            } => {
-                let duration_ms = pending_worker_starts
-                    .remove(&call_id)
-                    .map(|started| started.elapsed().as_millis() as u64)
-                    .unwrap_or_default();
-                // The run answered: the call is a completed record elsewhere,
-                // not a started-but-unanswered one a cut would persist.
-                {
-                    let mut ts = turn_state.lock().await;
-                    ts.pending_tools.retain(|pending| {
-                        !(pending.call_id == call_id && pending.worker.as_deref() == Some(""))
-                    });
-                }
-                let promoted = tool_gate.settle(ToolBatch::Manager, &call_id);
-                let _ = event_tx
-                    .send(Event::WorkerFinished {
-                        name,
-                        ok,
-                        output,
-                        duration_ms,
-                        call_id,
-                    })
-                    .await;
-                if let Some(call) = promoted {
-                    restart_promoted_clock(
-                        &call,
-                        &mut pending_tool_args,
-                        &mut pending_worker_tools,
-                        &mut pending_worker_starts,
-                        &turn_state,
-                    )
-                    .await;
-                    announce_tool_running(&event_tx, call).await;
-                }
-                action = if pending_tool_args.is_empty() && pending_worker_starts.is_empty() {
-                    ActionPhase::Between
-                } else {
-                    ActionPhase::Tools
-                };
-            }
             shuvarie_llm::StreamItem::ShellOutput {
-                worker,
+                parent,
                 command,
                 stdout,
                 stderr,
@@ -4643,38 +4851,38 @@ async fn stream_stream_to_events(
                 // it against the still-running calls' args (keyed by call id)
                 // so concurrent shells of one agent stream into their own
                 // blocks. Ambiguous (two identical commands) or already-settled
-                // calls resolve to `None`; the TUI then falls back to the
-                // name+worker match.
+                // calls resolve to `None`; the UI then falls back to the
+                // parent+name match.
                 let call_id = resolve_shell_call(
-                    &worker,
+                    &parent,
                     &command,
                     &pending_tool_args,
-                    &pending_worker_tools,
+                    &pending_subagent_tools,
                 );
                 let _ = event_tx
                     .send(Event::ToolOutput {
                         tool: "run_shell".to_string(),
-                        worker,
+                        parent,
                         call_id,
                         stdout,
                         stderr,
                     })
                     .await;
             }
-            shuvarie_llm::StreamItem::Usage { usage, worker } => {
+            shuvarie_llm::StreamItem::Usage { usage, parent } => {
                 let cost = catalog_provider
                     .as_ref()
                     .map(|p| crate::catalog::estimate_cost(p, &model, &usage))
                     .unwrap_or(0.0);
-                // Every request reports its context footprint, workers
+                // Every request reports its context footprint, subagents
                 // included: the sidebar's occupancy display anchors on the
                 // latest one, whoever ran it. Only a main-stream request
                 // describes the conversation itself, though, so the measured
                 // compaction trigger and the reply row's persisted request
-                // payload stay main-only — a worker's conversation is its
+                // payload stay main-only — a subagent's conversation is its
                 // own and must not re-anchor them.
                 let footprint = shuvarie_llm::context_footprint(&usage);
-                if worker.is_none() && footprint > 0 {
+                if parent.is_none() && footprint > 0 {
                     // Keep the session's live anchor in step with the last
                     // completed main request: the next turn seeds its
                     // measured compaction trigger and the sidebar's restored
@@ -4752,10 +4960,10 @@ async fn stream_stream_to_events(
                 break;
             }
             shuvarie_llm::StreamItem::Error { message, reason } => {
-                let pending_tools = {
+                let (pending_tools, subagent_transcripts) = {
                     let mut ts = turn_state.lock().await;
                     ts.finishing = true;
-                    ts.pending_tools.clone()
+                    (ts.pending_tools.clone(), ts.subagent_transcripts.clone())
                 };
                 persist_stream_error(
                     assistant_message_id,
@@ -4765,6 +4973,7 @@ async fn stream_stream_to_events(
                     &pending_reasoning,
                     &turn_tool_records,
                     &pending_tools,
+                    &subagent_transcripts,
                     tool_seq,
                     &session,
                     &mut store,
@@ -4784,10 +4993,10 @@ async fn stream_stream_to_events(
                 // Compaction and the persist below are a terminal sequence: no
                 // cancel may abort them between the summary append, the tail
                 // reparent and the leaf restore.
-                let pending_tools = {
+                let (pending_tools, subagent_transcripts) = {
                     let mut ts = turn_state.lock().await;
                     ts.finishing = true;
-                    ts.pending_tools.clone()
+                    (ts.pending_tools.clone(), ts.subagent_transcripts.clone())
                 };
                 persist_stream_error(
                     assistant_message_id,
@@ -4797,6 +5006,7 @@ async fn stream_stream_to_events(
                     &pending_reasoning,
                     &turn_tool_records,
                     &pending_tools,
+                    &subagent_transcripts,
                     tool_seq,
                     &session,
                     &mut store,
@@ -4856,7 +5066,7 @@ async fn stream_stream_to_events(
         // settles and must not wedge the phase).
         if done.is_none()
             && matches!(action, ActionPhase::Between)
-            && pending_worker_tools.is_empty()
+            && pending_subagent_tools.is_empty()
             && steer.is_armed()
             && steer.begin_preempt()
         {
@@ -5140,6 +5350,7 @@ fn resume_seam(delta: &str) -> String {
 /// returned: no output, `ok: false`, flagged killed, duration up to the cut.
 fn killed_records(
     pending: &[PendingToolCall],
+    subagent_transcripts: &HashMap<String, Vec<crate::tool_record::SubagentItem>>,
     message_id: u64,
     message_seq: u64,
 ) -> Vec<crate::tool_record::ToolRecord> {
@@ -5152,13 +5363,17 @@ fn killed_records(
             stderr: String::new(),
             ok: false,
             killed: true,
-            worker: pending.worker.clone(),
+            worker: None,
             message_id,
             message_seq,
             file_change: None,
             original_content: None,
             new_content: None,
             duration_ms: pending.started.elapsed().as_millis() as u64,
+            transcript: subagent_transcripts
+                .get(&pending.call_id)
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect()
 }
@@ -5196,6 +5411,7 @@ async fn persist_interrupted_turn(
         msg_id,
         tool_records,
         pending_tools,
+        subagent_transcripts,
         assistant_seq,
         continuing_seq,
         attribution,
@@ -5209,6 +5425,7 @@ async fn persist_interrupted_turn(
                 ts.assistant_message_id,
                 ts.tool_records.clone(),
                 ts.pending_tools.clone(),
+                ts.subagent_transcripts.clone(),
                 ts.assistant_seq,
                 ts.continuing_seq,
                 ts.attribution.clone(),
@@ -5248,7 +5465,7 @@ async fn persist_interrupted_turn(
                 duration_ms,
             )
             .await;
-        let killed = killed_records(&pending_tools, msg_id, assistant_seq);
+        let killed = killed_records(&pending_tools, &subagent_transcripts, msg_id, assistant_seq);
         for (i, record) in killed.iter().enumerate() {
             let _ = store
                 .append_tool_call(
@@ -5266,6 +5483,7 @@ async fn persist_interrupted_turn(
                     None,
                     None,
                     record.duration_ms,
+                    &crate::tool_record::encode_transcript(&record.transcript),
                 )
                 .await;
         }
@@ -5494,6 +5712,7 @@ async fn persist_stream_error(
     pending_reasoning: &[shuvarie_db::ReasoningSegment],
     tool_records: &[crate::tool_record::ToolRecord],
     pending_tools: &[PendingToolCall],
+    subagent_transcripts: &HashMap<String, Vec<SubagentItem>>,
     tool_seq: u64,
     session: &Arc<Mutex<Session>>,
     store: &mut Store,
@@ -5519,7 +5738,7 @@ async fn persist_stream_error(
     // request both continue from its result instead of losing the call.
     let killed = match assistant_message_id {
         Some(msg_id) if !pending_tools.is_empty() => {
-            killed_records(pending_tools, msg_id, assistant_seq)
+            killed_records(pending_tools, subagent_transcripts, msg_id, assistant_seq)
         }
         _ => Vec::new(),
     };
@@ -5558,6 +5777,7 @@ async fn persist_stream_error(
                     None,
                     None,
                     record.duration_ms,
+                    &crate::tool_record::encode_transcript(&record.transcript),
                 )
                 .await;
         }

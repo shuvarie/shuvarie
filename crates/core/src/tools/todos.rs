@@ -1195,6 +1195,7 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 0,
+            transcript: Vec::new(),
         }
     }
 

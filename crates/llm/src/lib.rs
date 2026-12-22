@@ -16,7 +16,7 @@ pub mod tool_image;
 pub mod usage;
 
 pub use agent::WorkerRequest;
-pub use agent::{TurnSettings, WorkerAgent};
+pub use agent::{SUBAGENT_TOOL_NAME, SubagentTool, SubagentTools, TurnSettings};
 pub use attachment::{Attachment, AttachmentKind, Blobs, format_size};
 pub use auth::{DeviceCodeHandler, DeviceCodePrompt};
 pub use context_policy::{CompactionHook, ContextBudget, OVERFLOW_REASON, estimate_text_tokens};

@@ -731,11 +731,11 @@ impl ProviderClient {
         history: &[ChatMsg],
         blobs: &crate::attachment::Blobs,
         tools: Vec<DynamicTool>,
-        workers: &mut [crate::agent::WorkerAgent],
+        subagent: Option<crate::agent::SubagentTool>,
         settings: crate::agent::TurnSettings,
     ) -> StreamStream {
         self.stream_controlled(
-            model, preamble, prompt, history, blobs, tools, workers, settings,
+            model, preamble, prompt, history, blobs, tools, subagent, settings,
         )
         .await
         .stream
@@ -758,7 +758,7 @@ impl ProviderClient {
         // prompt's and history's (see `shuvarie_llm::Blobs`).
         blobs: &crate::attachment::Blobs,
         tools: Vec<DynamicTool>,
-        workers: &mut [crate::agent::WorkerAgent],
+        subagent: Option<crate::agent::SubagentTool>,
         settings: crate::agent::TurnSettings,
     ) -> ControlledStream {
         let crate::agent::TurnSettings {
@@ -805,18 +805,22 @@ impl ProviderClient {
             crate::prune::tool_outputs(&mut rig_history, budget.window());
         }
         let mut dynamic = tools;
-        for worker in workers.iter() {
-            dynamic.push(crate::tool::into_dynamic(worker.name(), worker.clone()));
+        let mut receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>> = Vec::new();
+        let mut has_subagent = false;
+        if let Some(mut subagent) = subagent {
+            // The subagent tool's inner activity (text, reasoning, tool calls)
+            // streams over its own channel, merged into the turn stream below.
+            if let Some(rx) = subagent.take_activity_receiver() {
+                receivers.push(rx);
+            }
+            has_subagent = true;
+            dynamic.push(crate::tool::into_dynamic(
+                crate::agent::SUBAGENT_TOOL_NAME,
+                subagent,
+            ));
         }
-        let worker_names: std::collections::HashSet<String> =
-            workers.iter().map(|w| w.name().to_string()).collect();
-        let mut receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>> = workers
-            .iter_mut()
-            .filter_map(crate::agent::WorkerAgent::take_activity_receiver)
-            .collect();
         let (early_tx, early_rx) = tokio::sync::mpsc::channel(64);
-        let file_hook =
-            FileChangeHook::new().with_early_finish(worker_names.clone(), None, None, early_tx);
+        let file_hook = FileChangeHook::new().with_early_finish(None, early_tx);
         receivers.push(early_rx);
 
         let stream = stream_via(
@@ -829,7 +833,7 @@ impl ProviderClient {
             prompt_msg,
             rig_history,
             receivers,
-            worker_names,
+            has_subagent,
             spec.clone(),
             tool_concurrency,
             control.clone(),
@@ -931,12 +935,8 @@ async fn worker_via(
     let user_msg = riglite::message::Message::user(req.task.clone());
     let activity_tx = req.activity_tx.clone();
     let usage = std::sync::Arc::clone(&req.usage);
-    let file_hook = FileChangeHook::new().with_early_finish(
-        std::collections::HashSet::new(),
-        Some(req.name.clone()),
-        Some(req.spawn),
-        activity_tx.clone(),
-    );
+    let file_hook =
+        FileChangeHook::new().with_early_finish(Some(req.parent.clone()), activity_tx.clone());
     let agent = agent_with_tools(
         model,
         Some(&req.preamble),
@@ -949,8 +949,7 @@ async fn worker_via(
     );
     run_worker_agent(
         agent,
-        &req.name,
-        req.spawn,
+        &req.parent,
         user_msg,
         activity_tx,
         usage,
@@ -973,7 +972,7 @@ async fn stream_via(
     user_msg: riglite::message::Message,
     rig_history: Vec<riglite::message::Message>,
     receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>>,
-    worker_names: std::collections::HashSet<String>,
+    has_subagent: bool,
     spec: riglite::agent::run::RunSpec,
     tool_concurrency: usize,
     control: FlowControl,
@@ -1011,7 +1010,7 @@ async fn stream_via(
         // phase the control reports is then rig's own.
         .with_cancel(control.handle())
         .stream();
-    map_agent_stream(stream, receivers, worker_names, file_hook)
+    map_agent_stream(stream, receivers, has_subagent, file_hook)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1093,8 +1092,7 @@ fn result_cap(budget: &riglite::context::Budget) -> usize {
 #[allow(clippy::too_many_arguments)]
 async fn run_worker_agent(
     agent: riglite::agent::Agent,
-    name: &str,
-    spawn: u64,
+    parent: &str,
     prompt: riglite::message::Message,
     activity_tx: tokio::sync::mpsc::Sender<StreamItem>,
     usage: std::sync::Arc<std::sync::Mutex<crate::TokenUsage>>,
@@ -1112,6 +1110,7 @@ async fn run_worker_agent(
     };
     let mut stream = runner.stream();
 
+    let parent = Some(parent.to_string());
     let mut turn_text = TurnText::default();
     let mut usage_aggregate = crate::TokenUsage::default();
     let mut tool_names: std::collections::HashMap<CallId, String> =
@@ -1119,7 +1118,23 @@ async fn run_worker_agent(
     while let Some(item) = stream.next().await {
         match item {
             Ok(riglite::agent::RunEvent::Text { text, .. }) => {
-                turn_text.push(text);
+                // The inner reply streams out too: the drawer shows the
+                // subagent's own conversation as it happens.
+                let delta = turn_text.push(text);
+                let _ = activity_tx
+                    .send(StreamItem::Delta {
+                        text: delta,
+                        parent: parent.clone(),
+                    })
+                    .await;
+            }
+            Ok(riglite::agent::RunEvent::Reasoning { text, .. }) if !text.is_empty() => {
+                let _ = activity_tx
+                    .send(StreamItem::Reasoning {
+                        text,
+                        parent: parent.clone(),
+                    })
+                    .await;
             }
             Ok(riglite::agent::RunEvent::ToolCall { tool_call }) => {
                 tool_names.insert(tool_call.id.clone(), tool_call.function.name.to_string());
@@ -1127,8 +1142,7 @@ async fn run_worker_agent(
                     .send(StreamItem::ToolStart {
                         name: tool_call.function.name.to_string(),
                         args: tool_call.function.arguments_value(),
-                        worker: Some(name.to_string()),
-                        spawn: Some(spawn),
+                        parent: parent.clone(),
                         call_id: tool_call.id.to_string(),
                     })
                     .await;
@@ -1158,8 +1172,7 @@ async fn run_worker_agent(
                         name: tool_name,
                         output,
                         ok,
-                        worker: Some(name.to_string()),
-                        spawn: Some(spawn),
+                        parent: parent.clone(),
                         file_change: captured.file_change,
                         streams: captured.shell,
                         call_id: call_id.to_string(),
@@ -1170,7 +1183,7 @@ async fn run_worker_agent(
                 let _ = activity_tx
                     .send(StreamItem::Usage {
                         usage: call.usage,
-                        worker: Some(name.to_string()),
+                        parent: parent.clone(),
                     })
                     .await;
             }
@@ -1179,11 +1192,14 @@ async fn run_worker_agent(
             }
             Ok(_) => {}
             Err(e) => {
-                let message = format!("worker '{name}' failed: {e}");
+                let message = format!(
+                    "subagent '{}' failed: {e}",
+                    parent.as_deref().unwrap_or_default()
+                );
                 let _ = activity_tx
                     .send(StreamItem::Error {
                         message: message.clone(),
-                        reason: "Worker failed".to_string(),
+                        reason: "Subagent failed".to_string(),
                     })
                     .await;
                 return Err(message);
@@ -1204,40 +1220,44 @@ async fn run_worker_agent(
 fn map_agent_stream(
     stream: riglite::agent::StreamingResult,
     receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>>,
-    worker_names: std::collections::HashSet<String>,
+    has_subagent: bool,
     file_hook: FileChangeHook,
 ) -> StreamStream {
     let mut tool_called = false;
     let mut turn_text = TurnText::default();
     let mut tool_names: std::collections::HashMap<CallId, String> =
         std::collections::HashMap::new();
-    let mut pending_workers: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let main = stream.map(move |item| match item {
         Ok(riglite::agent::RunEvent::Text { text, .. }) => Some(StreamItem::Delta {
             text: turn_text.push(text),
+            parent: None,
         }),
         Ok(riglite::agent::RunEvent::Reasoning { text, .. }) if !text.is_empty() => {
-            Some(StreamItem::Reasoning { text })
+            Some(StreamItem::Reasoning { text, parent: None })
         }
         Ok(riglite::agent::RunEvent::ToolCall { tool_call }) => {
             tool_called = true;
             turn_text.tool_called();
             let name = tool_call.function.name.to_string();
             let call_id = tool_call.id.clone();
-            if worker_names.contains(&name) {
-                pending_workers.push_back(name.clone());
-                Some(StreamItem::WorkerStart {
-                    name,
-                    args: tool_call.function.arguments_value(),
+            tool_names.insert(call_id.clone(), name.clone());
+            if has_subagent && name == crate::agent::SUBAGENT_TOOL_NAME {
+                let instruction = tool_call
+                    .function
+                    .arguments_value()
+                    .get("instruction")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                Some(StreamItem::SubagentStart {
+                    instruction,
                     call_id: call_id.to_string(),
                 })
             } else {
-                tool_names.insert(call_id.clone(), name.clone());
                 Some(StreamItem::ToolStart {
                     name,
                     args: tool_call.function.arguments_value(),
-                    worker: None,
-                    spawn: None,
+                    parent: None,
                     call_id: call_id.to_string(),
                 })
             }
@@ -1264,26 +1284,16 @@ fn map_agent_stream(
                 ok = false;
                 output = String::from("(no output)");
             }
-            let name = tool_names.remove(&call_id);
-            match name {
-                Some(name) => Some(StreamItem::ToolResult {
-                    name,
-                    output,
-                    ok,
-                    worker: None,
-                    spawn: captured.spawn,
-                    file_change: captured.file_change,
-                    streams: captured.shell,
-                    call_id: call_id.to_string(),
-                }),
-                None => Some(StreamItem::WorkerResult {
-                    name: pending_workers.pop_front().unwrap_or_default(),
-                    output,
-                    ok,
-                    spawn: captured.spawn,
-                    call_id: call_id.to_string(),
-                }),
-            }
+            let name = tool_names.remove(&call_id).unwrap_or_default();
+            Some(StreamItem::ToolResult {
+                name,
+                output,
+                ok,
+                parent: None,
+                file_change: captured.file_change,
+                streams: captured.shell,
+                call_id: call_id.to_string(),
+            })
         }
         Ok(riglite::agent::RunEvent::Done(resp)) => {
             let text = if turn_text.is_empty() && tool_called {
@@ -1298,7 +1308,7 @@ fn map_agent_stream(
         }
         Ok(riglite::agent::RunEvent::Usage(call)) => Some(StreamItem::Usage {
             usage: call.usage,
-            worker: None,
+            parent: None,
         }),
         // Argument fragments, part boundaries, retried turns and provider
         // payloads the bridge does not model have no consumer here, and a
@@ -1463,12 +1473,7 @@ mod tests {
                 name: None,
             }),
         ]));
-        let mut mapped = map_agent_stream(
-            stream,
-            Vec::new(),
-            std::collections::HashSet::new(),
-            FileChangeHook::new(),
-        );
+        let mut mapped = map_agent_stream(stream, Vec::new(), false, FileChangeHook::new());
         assert!(mapped.next().await.is_none());
     }
 
@@ -1477,22 +1482,21 @@ mod tests {
         let (worker_tx, worker_rx) = tokio::sync::mpsc::channel(8);
         let main_stream = futures_util::stream::iter(vec![StreamItem::Delta {
             text: "main".into(),
+            parent: None,
         }]);
         let mut merged = merge_streams(main_stream, vec![worker_rx]);
         let worker_items = [
             StreamItem::ToolStart {
                 name: "read_file".into(),
                 args: json!({ "path": "x.rs" }),
-                worker: Some("explore_workspace".into()),
-                spawn: Some(1),
+                parent: Some("spawn-1".into()),
                 call_id: "w1".into(),
             },
             StreamItem::ToolResult {
                 name: "read_file".into(),
                 output: "ok".into(),
                 ok: true,
-                worker: Some("explore_workspace".into()),
-                spawn: Some(1),
+                parent: Some("spawn-1".into()),
                 file_change: None,
                 streams: None,
                 call_id: "w1".into(),
@@ -1509,7 +1513,8 @@ mod tests {
         assert!(collected.contains(&worker_items[0]));
         assert!(collected.contains(&worker_items[1]));
         assert!(collected.contains(&StreamItem::Delta {
-            text: "main".into()
+            text: "main".into(),
+            parent: None,
         }));
     }
 
@@ -1529,8 +1534,7 @@ mod tests {
             name: "grep".into(),
             output: "found".into(),
             ok: true,
-            worker: Some("explore_workspace".into()),
-            spawn: Some(1),
+            parent: Some("spawn-1".into()),
             file_change: None,
             streams: None,
             call_id: "w2".into(),
@@ -1556,9 +1560,8 @@ mod tests {
     async fn merge_streams_emits_worker_items_even_when_main_pending() {
         let (worker_tx, worker_rx) = tokio::sync::mpsc::channel(8);
         let mut merged = merge_streams(pending_stream(), vec![worker_rx]);
-        let item = StreamItem::WorkerStart {
-            name: "run_tests".into(),
-            args: json!({ "task": "run tests" }),
+        let item = StreamItem::SubagentStart {
+            instruction: "run the tests".into(),
             call_id: "w3".into(),
         };
         let _ = worker_tx.send(item.clone()).await;
@@ -1570,28 +1573,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_missing_task_returns_error() {
+    async fn subagent_missing_instruction_returns_error() {
         let client = ProviderClient::build(kind(selune::ProviderType::Ollama), None, None).unwrap();
-        let (_activity_tx, _activity_rx) = tokio::sync::mpsc::channel::<StreamItem>(8);
         let usage = std::sync::Arc::new(std::sync::Mutex::new(crate::TokenUsage::default()));
-        let worker = crate::agent::WorkerAgent::new(
-            "test_worker",
-            "a test worker",
-            "you are a test worker",
+        let subagent = crate::agent::SubagentTool::new(
+            "a test subagent",
+            "you are a test subagent",
             client,
             "test-model",
-            Vec::new(),
+            std::sync::Arc::new(|_parent: &str| Vec::new()),
             usage,
             10,
             None,
         );
-        let err = worker
+        let err = subagent
             .call(&mut crate::tool::ToolContext::new(), json!({}))
             .await
-            .expect_err("missing task should fail");
+            .expect_err("missing instruction should fail");
         assert!(
-            err.to_string().contains("task"),
-            "error should mention task: {err}"
+            err.to_string().contains("instruction"),
+            "error should mention instruction: {err}"
         );
     }
 
@@ -1786,7 +1787,6 @@ mod tests {
         use crate::tool::{ToolContext, ToolExecutionError, ToolOutput, into_dynamic};
         use riglite::agent::AgentBuilder;
         use riglite::test_utils::{MockCompletionModel, MockStreamEvent};
-        use std::collections::HashSet;
 
         struct InstantTool;
 
@@ -1869,11 +1869,10 @@ mod tests {
         async fn agent_stream(
             model: MockCompletionModel,
             tools: Vec<DynamicTool>,
-            worker_names: HashSet<String>,
+            has_subagent: bool,
         ) -> StreamStream {
             let (early_tx, early_rx) = tokio::sync::mpsc::channel(16);
-            let file_hook =
-                FileChangeHook::new().with_early_finish(worker_names.clone(), None, None, early_tx);
+            let file_hook = FileChangeHook::new().with_early_finish(None, early_tx);
             let agent = AgentBuilder::new(model)
                 .dynamic_tools(tools)
                 .add_hook(file_hook.clone())
@@ -1882,7 +1881,7 @@ mod tests {
                 .prompt(riglite::message::Message::user("go"))
                 .max_turns(2)
                 .stream();
-            map_agent_stream(stream, vec![early_rx], worker_names, file_hook)
+            map_agent_stream(stream, vec![early_rx], has_subagent, file_hook)
         }
 
         #[tokio::test]
@@ -1900,8 +1899,7 @@ mod tests {
                 .build();
             control.cancel();
             let stream = agent.prompt(riglite::message::Message::user("go")).stream();
-            let mut mapped =
-                map_agent_stream(stream, Vec::new(), HashSet::new(), FileChangeHook::new());
+            let mut mapped = map_agent_stream(stream, Vec::new(), false, FileChangeHook::new());
 
             let item = mapped.next().await.expect("a terminal item");
             assert!(
@@ -1931,7 +1929,7 @@ mod tests {
                 into_dynamic("instant", InstantTool),
                 into_dynamic("controlled", ControlledTool::new(release.clone())),
             ];
-            let mut stream = agent_stream(batch_model("controlled"), tools, HashSet::new()).await;
+            let mut stream = agent_stream(batch_model("controlled"), tools, false).await;
 
             let mut items = Vec::new();
             loop {
@@ -1991,37 +1989,97 @@ mod tests {
             );
         }
 
+        /// The main agent calling the `subagent` tool maps to `SubagentStart`
+        /// (carrying the instruction, keyed by the spawning call's id) and its
+        /// result surfaces as a regular `ToolResult` of the `subagent` tool.
         #[tokio::test]
-        async fn worker_named_tool_surfaces_as_worker_result() {
+        async fn subagent_tool_call_maps_to_subagent_start() {
+            let model = MockCompletionModel::from_stream_turns([
+                vec![
+                    MockStreamEvent::tool_call(
+                        "call-sub",
+                        crate::agent::SUBAGENT_TOOL_NAME,
+                        json!({ "instruction": "look around" }),
+                    ),
+                    MockStreamEvent::final_response_with_default_usage(),
+                ],
+                vec![
+                    MockStreamEvent::text("done"),
+                    MockStreamEvent::final_response_with_default_usage(),
+                ],
+            ]);
+            let tools = vec![into_dynamic(crate::agent::SUBAGENT_TOOL_NAME, InstantTool)];
+            let mut stream = agent_stream(model, tools, true).await;
+            let mut items = Vec::new();
+            while let Some(item) = tokio::time::timeout(TIMEOUT, stream.next())
+                .await
+                .expect("stream stalls")
+            {
+                items.push(item);
+            }
+            let start = items
+                .iter()
+                .find_map(|item| match item {
+                    StreamItem::SubagentStart {
+                        instruction,
+                        call_id,
+                    } => Some((instruction.clone(), call_id.clone())),
+                    _ => None,
+                })
+                .expect("a SubagentStart item");
+            assert_eq!(start, ("look around".to_string(), "call-sub".to_string()));
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| matches!(item, StreamItem::ToolStart { .. })),
+                "the spawn is not announced as a plain tool call: {items:?}"
+            );
+            assert!(
+                items.iter().any(|item| matches!(
+                    item,
+                    StreamItem::ToolResult {
+                        name,
+                        output,
+                        ok: true,
+                        parent: None,
+                        ..
+                    } if name == crate::agent::SUBAGENT_TOOL_NAME && output == "instant done"
+                )),
+                "the spawn's result is the subagent tool's tool result: {items:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn subagent_call_surfaces_as_subagent_start_and_regular_result() {
             let release = std::sync::Arc::new(tokio::sync::Notify::new());
             let tools = vec![
                 into_dynamic("instant", InstantTool),
-                into_dynamic("edit_files", ControlledTool::new(release.clone())),
+                into_dynamic(
+                    crate::agent::SUBAGENT_TOOL_NAME,
+                    ControlledTool::new(release.clone()),
+                ),
             ];
-            let mut stream = agent_stream(
-                batch_model("edit_files"),
-                tools,
-                HashSet::from(["edit_files".to_string()]),
-            )
-            .await;
+            let mut stream =
+                agent_stream(batch_model(crate::agent::SUBAGENT_TOOL_NAME), tools, true).await;
 
             let mut items = Vec::new();
             loop {
                 let item = tokio::time::timeout(TIMEOUT, stream.next())
                     .await
-                    .expect("stream stalled before the worker tool started")
-                    .expect("stream ended before the worker tool started");
-                if matches!(&item, StreamItem::WorkerStart { name, .. } if name == "edit_files") {
+                    .expect("stream stalled before the subagent tool started")
+                    .expect("stream ended before the subagent tool started");
+                if matches!(&item, StreamItem::SubagentStart { .. }) {
+                    items.push(item);
                     break;
                 }
                 items.push(item);
             }
-            // The worker tool is blocked on release; the fast tool's result
+            // The subagent tool is blocked on release; the fast tool's result
             // must already be surfaceable.
             loop {
                 let item = tokio::time::timeout(TIMEOUT, stream.next())
                     .await
-                    .expect("the fast tool's result never surfaced while the worker tool runs")
+                    .expect("the fast tool's result never surfaced while the subagent tool runs")
                     .expect("stream ended before the fast result surfaced");
                 let fast =
                     matches!(&item, StreamItem::ToolResult { name, .. } if name == "instant");
@@ -2041,22 +2099,28 @@ mod tests {
                 items.push(item);
             }
 
-            let worker_results: Vec<_> = items
+            let started: Vec<_> = items
                 .iter()
-                .filter(
-                    |item| matches!(item, StreamItem::WorkerResult { name, .. } if name == "edit_files"),
-                )
+                .filter(|item| matches!(item, StreamItem::SubagentStart { .. }))
                 .collect();
-            assert_eq!(worker_results.len(), 1, "exactly one early worker result");
+            assert_eq!(started.len(), 1, "one subagent spawn announced");
             assert!(matches!(
-                worker_results[0],
-                StreamItem::WorkerResult {
+                started[0],
+                StreamItem::SubagentStart { call_id, .. } if call_id == "call-controlled"
+            ));
+            // The spawn's own result is a regular tool result of the
+            // `subagent` tool, surfaced early, with no parent tag.
+            assert_eq!(results_named(&items, crate::agent::SUBAGENT_TOOL_NAME), 1);
+            assert!(items.iter().any(|item| matches!(
+                item,
+                StreamItem::ToolResult {
+                    name,
                     output,
                     ok: true,
+                    parent: None,
                     ..
-                } if output == "controlled done"
-            ));
-            assert_eq!(results_named(&items, "edit_files"), 0);
+                } if name == crate::agent::SUBAGENT_TOOL_NAME && output == "controlled done"
+            )));
             assert_eq!(results_named(&items, "instant"), 1);
             assert!(
                 items
@@ -2073,12 +2137,8 @@ mod tests {
                 into_dynamic("controlled", ControlledTool::new(release.clone())),
             ];
             let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel(64);
-            let file_hook = FileChangeHook::new().with_early_finish(
-                HashSet::new(),
-                Some("run_tests".to_string()),
-                Some(7),
-                activity_tx.clone(),
-            );
+            let file_hook = FileChangeHook::new()
+                .with_early_finish(Some("spawn-7".to_string()), activity_tx.clone());
             let agent = AgentBuilder::new(batch_model("controlled"))
                 .dynamic_tools(tools)
                 .add_hook(file_hook.clone())
@@ -2086,8 +2146,7 @@ mod tests {
             let usage = std::sync::Arc::new(std::sync::Mutex::new(crate::TokenUsage::default()));
             let runner = tokio::spawn(run_worker_agent(
                 agent,
-                "run_tests",
-                7,
+                "spawn-7",
                 riglite::message::Message::user("task"),
                 activity_tx,
                 usage,
@@ -2149,10 +2208,16 @@ mod tests {
             assert_eq!(results_named(&items, "controlled"), 1);
             for name in ["instant", "controlled"] {
                 assert!(items.iter().any(
-                    |item| matches!(item, StreamItem::ToolResult { name: n, worker: Some(w), .. }
-                        if n == name && w == "run_tests")
+                    |item| matches!(item, StreamItem::ToolResult { name: n, parent: Some(w), .. }
+                        if n == name && w == "spawn-7")
                 ));
             }
+            // The inner reply's text streams out too, tagged with the spawn.
+            assert!(items.iter().any(|item| matches!(
+                item,
+                StreamItem::Delta { text, parent: Some(w) }
+                    if text.contains("done") && w == "spawn-7"
+            )));
         }
     }
 

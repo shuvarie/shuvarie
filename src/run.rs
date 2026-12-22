@@ -49,41 +49,44 @@ pub async fn run_cli(args: RunArgs, mut core: CoreHandle) -> color_eyre::Result<
             }
             Event::ToolStarted {
                 name,
-                worker,
+                parent,
                 waiting,
                 ..
             } => {
-                eprintln!("{}", tool_started_line(&name, worker.as_deref(), waiting));
+                eprintln!("{}", tool_started_line(&name, parent.as_deref(), waiting));
             }
             // A queued call's turn came: it is starting now, so it gets the same
             // line any other call that begins executing gets.
-            Event::ToolRunning { name, worker, .. } => {
-                eprintln!("{}", tool_started_line(&name, worker.as_deref(), false));
+            Event::ToolRunning { name, parent, .. } => {
+                eprintln!("{}", tool_started_line(&name, parent.as_deref(), false));
             }
             Event::ToolFinished {
                 name,
                 ok,
-                worker,
+                parent,
                 duration_ms,
                 ..
             } => {
                 eprintln!(
                     "{}",
-                    tool_finished_line(&name, worker.as_deref(), ok, duration_ms)
+                    tool_finished_line(&name, parent.as_deref(), ok, duration_ms)
                 );
             }
-            Event::WorkerStarted { name, waiting, .. } => {
-                let suffix = if waiting { ", queued" } else { "" };
-                eprintln!("  ▸ {name} (worker{suffix})");
-            }
-            Event::WorkerFinished {
-                name,
-                ok,
-                duration_ms,
+            Event::SubagentStarted {
+                instruction,
+                waiting,
                 ..
             } => {
+                let suffix = if waiting { ", queued" } else { "" };
+                let preview: String = instruction.split_whitespace().collect::<Vec<_>>().join(" ");
+                let preview: String = preview.chars().take(60).collect();
+                eprintln!("  ◆ subagent ({preview}{suffix})");
+            }
+            Event::SubagentFinished {
+                ok, duration_ms, ..
+            } => {
                 let mark = if ok { "✓" } else { "✗" };
-                eprintln!("  {mark} {name} (worker, {duration_ms}ms)");
+                eprintln!("  {mark} subagent ({duration_ms}ms)");
             }
             Event::PermissionRequested {
                 id,
@@ -199,9 +202,9 @@ fn terminal_outcome(event: &Event) -> Option<Outcome> {
 /// calls before it hold every concurrency slot — so it is marked instead of
 /// reported as started; [`Event::ToolRunning`] reports the same line once it
 /// really begins.
-fn tool_started_line(name: &str, worker: Option<&str>, waiting: bool) -> String {
-    let prefix = match worker {
-        Some(worker) => format!("  [worker {worker}] "),
+fn tool_started_line(name: &str, parent: Option<&str>, waiting: bool) -> String {
+    let prefix = match parent {
+        Some(parent) => format!("  [subagent {parent}] "),
         None => "  ".to_string(),
     };
     if waiting {
@@ -211,10 +214,10 @@ fn tool_started_line(name: &str, worker: Option<&str>, waiting: bool) -> String 
     }
 }
 
-fn tool_finished_line(name: &str, worker: Option<&str>, ok: bool, duration_ms: u64) -> String {
+fn tool_finished_line(name: &str, parent: Option<&str>, ok: bool, duration_ms: u64) -> String {
     let mark = if ok { "✓" } else { "✗" };
-    match worker {
-        Some(worker) => format!("  {mark} [worker {worker}] {name} ({duration_ms}ms)"),
+    match parent {
+        Some(parent) => format!("  {mark} [subagent {parent}] {name} ({duration_ms}ms)"),
         None => format!("  {mark} {name} ({duration_ms}ms)"),
     }
 }
@@ -282,11 +285,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_lines_name_the_worker_when_present() {
+    fn tool_lines_name_the_subagent_when_present() {
         assert_eq!(tool_started_line("read_file", None, false), "  read_file …");
         assert_eq!(
-            tool_started_line("read_file", Some("explore"), false),
-            "  [worker explore] read_file …"
+            tool_started_line("read_file", Some("call-1"), false),
+            "  [subagent call-1] read_file …"
         );
         // A queued call has not started: it is marked rather than reported as
         // running, so a piped log does not claim work the model has not reached.
@@ -295,16 +298,16 @@ mod tests {
             "  read_file (queued)"
         );
         assert_eq!(
-            tool_started_line("read_file", Some("explore"), true),
-            "  [worker explore] read_file (queued)"
+            tool_started_line("read_file", Some("call-1"), true),
+            "  [subagent call-1] read_file (queued)"
         );
         assert_eq!(
             tool_finished_line("read_file", None, true, 12),
             "  ✓ read_file (12ms)"
         );
         assert_eq!(
-            tool_finished_line("run_tests", Some("tester"), false, 340),
-            "  ✗ [worker tester] run_tests (340ms)"
+            tool_finished_line("run_tests", Some("call-1"), false, 340),
+            "  ✗ [subagent call-1] run_tests (340ms)"
         );
     }
 }

@@ -14,10 +14,7 @@
 - `./crates/mcp/` (`shuvarie-mcp`): MCP module
 - `./crates/codemode/` (`shuvarie-codemode`): Codemode module
 
-`./vendor/` holds crates pulled in as path dependencies: `riglite` (the Rig
-fork the LLM module runs on) and `turso_core` (the Turso engine with an
-upstream `fts` build fix backported — see `vendor/turso_core/README.vendor.md`;
-drop the `[patch.crates-io]` block once a released version carries it).
+`./vendor/` holds crates pulled in as path dependencies.
 
 ## Architecture
 

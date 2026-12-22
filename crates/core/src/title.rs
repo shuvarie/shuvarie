@@ -299,8 +299,7 @@ pub async fn generate(
     let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<StreamItem>(16);
     let req = WorkerRequest {
         client: client.clone(),
-        name: "title".to_string(),
-        spawn: 0,
+        parent: "title".to_string(),
         model: model.to_string(),
         preamble: preamble.unwrap_or(DEFAULT_TITLE_PREAMBLE).to_string(),
         task,

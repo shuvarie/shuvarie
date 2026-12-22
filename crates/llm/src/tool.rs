@@ -6,17 +6,16 @@ use riglite::agent::{AgentHook, OutcomeAction, StepEventKind};
 use riglite::message::CallId;
 use tokio::sync::mpsc::Sender;
 
-use crate::agent::SpawnTag;
 use crate::file_change::{FileChange, ShellStreams};
 use crate::stream::StreamItem;
 
 pub use riglite::agent::tool::{DynamicTool, Tool, ToolContext, ToolSet};
 pub use riglite::completion::ToolDefinition;
 pub use riglite::message::ToolName;
-pub use riglite::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
+pub use riglite::tool::{Scheduling, ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult};
 
-/// Build a rig [`ToolName`] from a roster, worker or MCP tool name. Names
-/// reaching this layer are non-empty by construction and rig's dynamic-tool
+/// Build a rig [`ToolName`] from a roster or MCP tool name. Names reaching
+/// this layer are non-empty by construction and rig's dynamic-tool
 /// constructors have no error path, so an empty name is a programming error.
 pub fn tool_name(name: impl Into<String>) -> ToolName {
     let name = name.into();
@@ -32,6 +31,9 @@ pub fn into_dynamic<T>(name: impl Into<String>, tool: T) -> DynamicTool
 where
     T: Tool<Args = serde_json::Value, Output = ToolOutput, Error = ToolExecutionError> + 'static,
 {
+    // The scheduling hint travels with the wrapper: rig reads it off the
+    // dynamic tool to decide whether the call waits for a batch slot.
+    let scheduling = tool.scheduling();
     let tool = Arc::new(tool);
     DynamicTool::new_with_context(
         tool_name(name),
@@ -42,6 +44,7 @@ where
             Box::pin(async move { tool.call(ctx, args).await })
         },
     )
+    .with_scheduling(scheduling)
 }
 
 /// Captures host-only result metadata that tools attach to their
@@ -72,16 +75,9 @@ struct HookState {
 
 #[derive(Clone)]
 struct EarlyFinish {
-    /// Worker-tool names of the main agent — their calls surface as
-    /// `WorkerResult` instead of `ToolResult`.
-    worker_names: HashSet<String>,
-    /// The owning worker agent's name for a worker-agent hook: its own tool
-    /// calls surface as `ToolResult { worker: Some(name) }`.
-    worker: Option<String>,
-    /// The spawn id of the worker run this hook belongs to: a worker-agent
-    /// hook stamps every early-surfaced result of its run with it, so
-    /// concurrent spawns of one worker keep their activity attributable.
-    spawn: Option<u64>,
+    /// The subagent spawn this run belongs to (`None` for the main agent's
+    /// own hook): every early-surfaced result is tagged with it.
+    parent: Option<String>,
     tx: Sender<StreamItem>,
 }
 
@@ -90,9 +86,6 @@ pub struct CapturedResult {
     pub file_change: Option<FileChange>,
     pub shell: Option<ShellStreams>,
     pub failed: bool,
-    /// The worker tool's spawn tag: `Some` on worker-tool calls of the main
-    /// agent, so the surfaced worker result can carry the spawn id.
-    pub spawn: Option<u64>,
 }
 
 impl FileChangeHook {
@@ -113,27 +106,14 @@ impl FileChangeHook {
     /// Surface each tool result to `tx` the moment its call completes,
     /// instead of waiting for rig's per-batch buffering to flush the
     /// surfaced `ToolResult` items after the whole batch settles. The send
-    /// is awaited so items appended through the same channel (the worker
+    /// is awaited so items appended through the same channel (the subagent
     /// activity channel) keep their relative order.
     ///
-    /// `worker_names` marks worker-tool calls in the main agent — surfaced
-    /// as `WorkerResult`; `worker` names the owning agent for a
-    /// worker-agent hook, so its own tool calls surface as
-    /// `ToolResult { worker }`; `spawn` is the run's spawn id, stamped on
-    /// every early-surfaced item of a worker-agent hook.
-    pub fn with_early_finish(
-        self,
-        worker_names: HashSet<String>,
-        worker: Option<String>,
-        spawn: Option<u64>,
-        tx: Sender<StreamItem>,
-    ) -> Self {
-        self.inner.lock().unwrap().finish = Some(EarlyFinish {
-            worker_names,
-            worker,
-            spawn,
-            tx,
-        });
+    /// `parent` is the subagent spawn a nested run belongs to — every
+    /// early-surfaced result of that run carries it; `None` for the main
+    /// agent's own batch.
+    pub fn with_early_finish(self, parent: Option<String>, tx: Sender<StreamItem>) -> Self {
+        self.inner.lock().unwrap().finish = Some(EarlyFinish { parent, tx });
         self
     }
 
@@ -171,36 +151,14 @@ fn early_stream_item(
         ok = false;
         output = String::from("(no output)");
     }
-    let name = tool_name.to_string();
-    let call_id = call_id.to_string();
-    match &finish.worker {
-        Some(worker) => StreamItem::ToolResult {
-            name,
-            output,
-            ok,
-            worker: Some(worker.clone()),
-            spawn: finish.spawn,
-            file_change: captured.file_change.clone(),
-            streams: captured.shell.clone(),
-            call_id,
-        },
-        None if finish.worker_names.contains(tool_name) => StreamItem::WorkerResult {
-            name,
-            output,
-            ok,
-            spawn: captured.spawn,
-            call_id,
-        },
-        None => StreamItem::ToolResult {
-            name,
-            output,
-            ok,
-            worker: None,
-            spawn: captured.spawn,
-            file_change: captured.file_change.clone(),
-            streams: captured.shell.clone(),
-            call_id,
-        },
+    StreamItem::ToolResult {
+        name: tool_name.to_string(),
+        output,
+        ok,
+        parent: finish.parent.clone(),
+        file_change: captured.file_change.clone(),
+        streams: captured.shell.clone(),
+        call_id: call_id.to_string(),
     }
 }
 
@@ -233,11 +191,6 @@ impl AgentHook for FileChangeHook {
                 {
                     captured.shell = Some(shell);
                 }
-                if let Some(SpawnTag(spawn)) =
-                    context.and_then(|context| context.result::<SpawnTag>().ok().flatten())
-                {
-                    captured.spawn = Some(spawn);
-                }
                 let mut inner = self.inner.lock().unwrap();
                 match inner.finish.clone() {
                     Some(finish) => {
@@ -250,7 +203,6 @@ impl AgentHook for FileChangeHook {
                         if captured.file_change.is_some()
                             || captured.shell.is_some()
                             || captured.failed
-                            || captured.spawn.is_some()
                         {
                             inner.changes.insert(call_id.clone(), captured);
                         }

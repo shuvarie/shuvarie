@@ -1008,8 +1008,7 @@ pub async fn summarize(
     let result = {
         let req = shuvarie_llm::WorkerRequest {
             client: client.clone(),
-            name: "compaction".to_string(),
-            spawn: 0,
+            parent: "compaction".to_string(),
             model: model.to_string(),
             preamble,
             task,
@@ -1114,6 +1113,7 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 0,
+            transcript: Vec::new(),
         }
     }
 

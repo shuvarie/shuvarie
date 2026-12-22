@@ -1097,6 +1097,7 @@ async fn delete_branch_removes_subtree_with_tool_calls() {
             None,
             None,
             0,
+            "",
         )
         .await
         .unwrap();

@@ -180,6 +180,14 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["fast-rng", "v7"] }
 yaml_serde = "0.10"
 
+# `riglite` 0.48.1 runs one reply's tool batch through a single
+# `tool_concurrency` bound, with no way for a tool to opt out, so a subagent
+# spawn (a long call that hands work to another agent) would hold — or wait on —
+# the batch's slots, and a tool cannot learn the id of the call it serves. The
+# `vendor/riglite` submodule (shuvarie/riglite) carries the two upstream
+# commits fixing both on branch `feat/tool-scheduling`; drop the `[patch]` line
+# and the submodule once a release carries them.
+#
 # `turso_core` 0.8.4 (the engine under Toasty's Turso driver) does not compile
 # with the `fts` feature on a toolchain where `allocator_api` is stable: the
 # inherent `Vec::new_in` shadows `TursoVecInExt::new_in`, so the FTS directory
@@ -190,4 +198,5 @@ yaml_serde = "0.10"
 # exactly that patch applied; drop the `[patch]` block once the fix ships in a
 # release the driver accepts.
 [patch.crates-io]
+riglite = { path = "vendor/riglite" }
 turso_core = { path = "vendor/turso_core" }

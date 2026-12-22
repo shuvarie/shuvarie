@@ -1597,8 +1597,13 @@ impl SceneConfig {
     }
 }
 
-/// `subagents { … }` inside a scene: a whole-roster kill switch plus
-/// per-worker overrides keyed by worker name.
+/// `subagents { … }` inside a scene: the subagent kill switch plus named
+/// worker entries.
+///
+/// `disabled #true` removes the main agent's `subagent` tool, so the scene
+/// spawns nothing. Spawning is otherwise generic — one `subagent` tool whose
+/// brief the main agent writes, for any purpose — so the per-worker entries
+/// keyed by name are what a `worker "<name>"` shell check resolves against.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubagentsConfig {
     pub disabled: bool,
@@ -1618,23 +1623,22 @@ impl SubagentsConfig {
     }
 }
 
-/// One `subagents { <name> { … } }` entry: per-worker prompt, thinking, and
-/// tool overrides, or the worker dropped from the roster entirely. An entry
-/// keyed by a built-in worker name (`explore_workspace`, `run_tests`,
-/// `edit_files`) overrides that worker; any other key defines a new extra
-/// worker, materialized from `description` + `toolset`.
+/// One `subagents { <name> { … } }` entry: a named worker definition. A
+/// `worker "<name>"` shell check asks it (with its `prelude` as the check's
+/// system prompt and no tools), and `disabled #true` drops it from that
+/// roster.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubagentConfig {
     pub disabled: bool,
 
-    /// Model-facing description for an extra worker; ignored for an entry
-    /// that overrides a built-in worker (its description stays built-in).
+    /// The worker's description (kept for config compatibility; a `worker`
+    /// check asks by name).
     pub description: Option<String>,
 
-    /// Which built-in tool set backs the worker (`toolset "read"`):
-    /// `read` (inspection tools), `command` (`run_shell`), `edit` (file
-    /// modification), or `none` (no tools). Overrides a built-in worker's
-    /// set; extra workers default to `read`.
+    /// The worker's tool set (`toolset "read"`): `read` (inspection tools),
+    /// `command` (`run_shell`), `edit` (file modification), or `none` (no
+    /// tools). A `worker` check always runs with no tools and warns when its
+    /// entry asks for tools.
     pub toolset: Option<SubagentToolset>,
 
     /// Reserved for the per-provider thinking toggle (not wired yet).

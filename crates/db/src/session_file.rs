@@ -153,6 +153,9 @@ pub struct FileToolCall {
     pub new_content: Option<String>,
     #[serde(default)]
     pub duration_ms: u64,
+    /// A subagent call's inner chat (JSON); empty for other calls.
+    #[serde(default)]
+    pub transcript: String,
 }
 
 impl SessionFile {
@@ -291,6 +294,7 @@ impl From<&StoredToolCall> for FileToolCall {
             original_content: t.original_content.clone(),
             new_content: t.new_content.clone(),
             duration_ms: t.duration_ms,
+            transcript: t.transcript.clone(),
         }
     }
 }

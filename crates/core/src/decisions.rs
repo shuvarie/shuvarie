@@ -546,10 +546,9 @@ impl Decisions {
         let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<StreamItem>(16);
         let request = WorkerRequest {
             client: client.clone(),
-            name: name.to_string(),
-            // Not a roster spawn: this run is not activity the user watches, and
-            // its items are drained below rather than surfaced.
-            spawn: 0,
+            // Not a subagent spawn: this run is a check the user does not watch,
+            // and its items are drained below rather than surfaced.
+            parent: name.to_string(),
             model,
             preamble: preamble.clone(),
             task: worker_task(command),

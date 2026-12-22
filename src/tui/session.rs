@@ -37,7 +37,7 @@ pub mod tree;
 pub mod virtualizer;
 
 pub use bash::BashMessage;
-pub use chat::ChatMessage;
+pub use chat::{ChatMessage, DrawerMove};
 pub use search::{SearchMessage, SearchPrompt};
 use segment::BlockAddr;
 
@@ -55,6 +55,22 @@ fn paint_focus_bar(buf: &mut Buffer, x: u16, top: u16, bottom: u16) {
         if let Some(cell) = buf.cell_mut((x, y)) {
             cell.set_symbol(FOCUS_BAR);
             cell.set_style(Style::new().fg(theme::accent()));
+        }
+    }
+}
+
+/// Dim every cell of `area`: the main chat behind an open drawer recedes.
+fn dim_area(buf: &mut Buffer, area: Rect) {
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_style(
+                    Style::new()
+                        .fg(theme::text_muted())
+                        .bg(theme::bg())
+                        .add_modifier(Modifier::DIM),
+                );
+            }
         }
     }
 }
@@ -86,6 +102,19 @@ pub enum FocusMessage {
     LastBlock,
     /// Toggle expand/collapse of the focused chat block.
     ToggleFocused,
+}
+
+/// A one-line, width-bounded preview of a subagent instruction for the status
+/// row.
+fn preview(text: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= 40 {
+        flat
+    } else {
+        let mut out: String = flat.chars().take(39).collect();
+        out.push('…');
+        out
+    }
 }
 
 /// Status shown while a sent turn waits for the model's first output (no
@@ -746,6 +775,34 @@ impl SessionScreen {
                 .map_event(key)
                 .map(SessionMessage::SlashGuard);
         }
+        // The subagent drawer is modal over the chat and composer: Escape (or
+        // Ctrl+O again) closes it, scroll keys move its viewport, and every
+        // other key is swallowed so the hidden composer never takes input.
+        if self.chat.is_drawer_open() {
+            if key.kind != KeyEventKind::Press {
+                return None;
+            }
+            let mv = match key.code {
+                KeyCode::Escape => DrawerMove::Close,
+                KeyCode::Char('o') if ctrl(key) => DrawerMove::Close,
+                KeyCode::Up => DrawerMove::Up,
+                KeyCode::Down => DrawerMove::Down,
+                KeyCode::PageUp => DrawerMove::PageUp,
+                KeyCode::PageDown => DrawerMove::PageDown,
+                KeyCode::Char('b') if ctrl(key) => DrawerMove::PageUp,
+                KeyCode::Char('f') if ctrl(key) => DrawerMove::PageDown,
+                KeyCode::Char('d') if ctrl(key) => DrawerMove::HalfDown,
+                KeyCode::Char('u') if ctrl(key) => DrawerMove::HalfUp,
+                KeyCode::Char('v') if ctrl(key) => DrawerMove::HalfDown,
+                KeyCode::Char('v') if alt(key) => DrawerMove::HalfUp,
+                KeyCode::Char('k') => DrawerMove::Up,
+                KeyCode::Char('j') => DrawerMove::Down,
+                KeyCode::Char('g') => DrawerMove::Top,
+                KeyCode::Char('G') => DrawerMove::Bottom,
+                _ => DrawerMove::Swallow,
+            };
+            return Some(SessionMessage::Chat(ChatMessage::Drawer(mv)));
+        }
         // The search tooltip floats above the chat; while it is open keys
         // edit the needle (Escape exits) before anything underneath sees
         // them. Scroll keys fall through to the chat so matches can be
@@ -806,7 +863,15 @@ impl SessionScreen {
                         Some(SessionMessage::Chat(ChatMessage::ScrollUp))
                     }
                 }
-                KeyCode::Char('o') => Some(SessionMessage::Chat(ChatMessage::ToggleLastTool)),
+                KeyCode::Char('o') => Some(SessionMessage::Chat(
+                    // A focused block is the target: a subagent opens its own
+                    // drawer, anything else falls back to the newest subagent
+                    // (or tool) in the chat.
+                    match self.focused_block() {
+                        Some(addr) => ChatMessage::OpenSubagent { addr },
+                        None => ChatMessage::ToggleLastTool,
+                    },
+                )),
                 // Emacs `C-v`: half a screen toward the end of the history.
                 KeyCode::Char('v') => Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown)),
                 // Vim-style scrolling while the chat holds focus: `C-d`/`C-u`
@@ -1224,6 +1289,14 @@ impl SessionScreen {
             }
             SessionMessage::Wheel { up, column, row } => {
                 self.chat.update(ChatMessage::Pointer { column, row });
+                if self.chat.is_drawer_open() {
+                    self.chat.update(ChatMessage::Drawer(if up {
+                        DrawerMove::WheelUp
+                    } else {
+                        DrawerMove::WheelDown
+                    }));
+                    return None;
+                }
                 let input_area = self.input_area.get();
                 let history_area = self.history_area.get();
                 let over_popup = self
@@ -1854,23 +1927,36 @@ impl SessionScreen {
                 }
                 self.retry = None;
             }
-            ChatMessage::ToolRunning { name, worker, .. } => {
+            ChatMessage::ToolRunning {
+                name,
+                parent,
+                call_id: _,
+            } => {
                 self.busy_kind = BusyKind::Tool;
-                // A worker-tool block (the empty worker marker) reports its spawn
-                // like its start did, rather than claiming a tool called `explore`.
-                self.status = Some(if worker.as_deref() == Some("") {
-                    format!("Spawned worker: {name}")
-                } else {
-                    format!("Calling tool: {name}")
-                });
-                self.retry = None;
-            }
-            ChatMessage::WorkerStarted { name, waiting, .. } => {
-                self.busy_kind = BusyKind::Tool;
-                if !waiting {
-                    self.status = Some(format!("Spawned worker: {name}"));
+                // A subagent spawn reports itself rather than claiming a tool
+                // called `subagent`; an inner call is not the status row's.
+                if parent.is_none() {
+                    self.status = Some(if name == shuvarie_llm::SUBAGENT_TOOL_NAME {
+                        "Spawning subagent...".to_string()
+                    } else {
+                        format!("Calling tool: {name}")
+                    });
                 }
                 self.retry = None;
+            }
+            ChatMessage::SubagentStarted {
+                instruction,
+                waiting,
+                ..
+            } => {
+                self.busy_kind = BusyKind::Tool;
+                if !waiting {
+                    self.status = Some(format!("Spawning subagent: {}", preview(instruction)));
+                }
+                self.retry = None;
+            }
+            ChatMessage::SubagentFinished { .. } => {
+                self.status = None;
             }
             ChatMessage::ToolFinished {
                 name, ok, output, ..
@@ -1879,9 +1965,6 @@ impl SessionScreen {
                 if name == "todo" && *ok {
                     self.sync_todo_output(output);
                 }
-            }
-            ChatMessage::WorkerFinished { .. } => {
-                self.status = None;
             }
             ChatMessage::StreamDone => {
                 self.busy_kind = BusyKind::Idle;
@@ -1954,6 +2037,10 @@ impl SessionScreen {
     /// text area, the bash popup swallows (its content is display-only),
     /// everything else inside the chat pane goes to the chat model.
     fn handle_mouse(&mut self, kind: MouseKind, column: u16, row: u16) -> Option<SessionEffect> {
+        if self.chat.is_drawer_open() {
+            // The drawer covers the chat: a click lands on nothing behind it.
+            return None;
+        }
         let input_area = self.input_area.get();
         if input_area.contains(ratatui::layout::Position::new(column, row)) {
             if !self.question.open && !self.permission.open && !self.passphrase.open {
@@ -2289,6 +2376,30 @@ impl SessionScreen {
             } else {
                 frame.render_widget(Paragraph::new(footer).fg(theme::text_muted()), footer_area);
             }
+        }
+
+        // The subagent drawer covers most of the content column (chat and
+        // composer both) from the right, leaving a strip of the chat visible
+        // on the left, dimmed to push it back.
+        if self.chat.is_drawer_open() {
+            let keep = (content_area.width / 4)
+                .clamp(6, 24)
+                .min(content_area.width);
+            let drawer = Rect {
+                x: content_area.x + keep,
+                y: content_area.y,
+                width: content_area.width.saturating_sub(keep),
+                height: content_area.height,
+            };
+            let behind = Rect {
+                x: content_area.x,
+                y: content_area.y,
+                width: keep,
+                height: content_area.height,
+            };
+            dim_area(frame.buffer_mut(), behind);
+            self.chat.view_drawer(frame, drawer);
+            return;
         }
 
         // The unstaged-files prompt is modal: painted last so it covers the
@@ -2674,6 +2785,7 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 0,
+            transcript: Vec::new(),
         }
     }
 
@@ -2682,8 +2794,7 @@ mod tests {
             name: "todo".into(),
             ok: true,
             output: output.into(),
-            worker: None,
-            spawn: None,
+            parent: None,
             file_change: None,
             streams: None,
             duration_ms: 0,
@@ -3442,8 +3553,7 @@ mod tests {
         screen.update(SessionMessage::Chat(ChatMessage::ToolStarted {
             name: "read_file".into(),
             args: serde_json::json!({}),
-            worker: None,
-            spawn: None,
+            parent: None,
             call_id: None,
             waiting: false,
         }));
@@ -5232,6 +5342,129 @@ mod tests {
             title.trim_end().ends_with("search"),
             "pinned to the right edge: {title:?}"
         );
+    }
+
+    /// The drawer: Enter on a focused subagent opens it, Esc closes it, the
+    /// keys scroll it (and are swallowed so the hidden composer takes nothing),
+    /// and while open it covers the right of the content column with the chat
+    /// behind it dimmed.
+    #[test]
+    fn subagent_drawer_opens_swallows_keys_and_closes_on_escape() {
+        let mut screen = SessionScreen::new();
+        screen.update(SessionMessage::Chat(ChatMessage::SubagentStarted {
+            instruction: "map the parser".into(),
+            call_id: Some("call-1".into()),
+            waiting: false,
+        }));
+        screen.update(SessionMessage::Chat(ChatMessage::SubagentText {
+            parent: "call-1".into(),
+            text: "found the parser".into(),
+        }));
+        screen.update(SessionMessage::Chat(ChatMessage::SubagentFinished {
+            ok: true,
+            duration_ms: 900,
+            call_id: Some("call-1".into()),
+        }));
+        assert!(!screen.chat.is_drawer_open());
+
+        // Focus into the chat (the subagent is the only block) and press Enter.
+        screen.update(SessionMessage::Focus(FocusMessage::Chat));
+        assert_eq!(
+            screen.focus,
+            Focus::Chat(BlockAddr { turn: 0, block: 0 }),
+            "focus lands on the subagent block"
+        );
+        let msg = screen
+            .map_event(&KeyCode::Enter.into())
+            .expect("Enter maps");
+        screen.update(msg);
+        assert!(screen.chat.is_drawer_open(), "Enter opens the drawer");
+
+        let buf = draw(&screen, 100, 30);
+        let (drawer_row, drawer_text) = find_row(&buf, "subagent · done");
+        assert!(
+            drawer_text.contains("subagent · done"),
+            "drawer title visible: {drawer_text:?}"
+        );
+        let (inner_row, inner_text) = find_row(&buf, "found the parser");
+        assert!(
+            inner_text.contains("found the parser"),
+            "the inner chat renders in the drawer: {inner_text:?}"
+        );
+        assert!(inner_row > drawer_row, "body below the title");
+
+        // The chat behind the drawer (left strip) is dimmed.
+        let dimmed = (0..buf.area().width).any(|x| {
+            (0..buf.area().height)
+                .any(|y| buf[(x, y)].modifier.contains(ratatui::style::Modifier::DIM))
+        });
+        assert!(dimmed, "the main chat behind the drawer is dimmed");
+
+        // Keys are swallowed: typing goes nowhere and does not reach the input.
+        let typed = screen
+            .map_event(&KeyCode::Char('x').into())
+            .expect("swallowed");
+        assert!(matches!(
+            typed,
+            SessionMessage::Chat(ChatMessage::Drawer(DrawerMove::Swallow))
+        ));
+        screen.update(typed);
+        assert!(
+            screen.input.buffer.value.is_empty(),
+            "the composer is hidden"
+        );
+
+        // Scrolling keys drive the drawer, not the chat.
+        let msg = screen.map_event(&KeyCode::Down.into()).expect("maps");
+        assert!(matches!(
+            msg,
+            SessionMessage::Chat(ChatMessage::Drawer(DrawerMove::Down))
+        ));
+
+        // Esc closes it.
+        let msg = screen.map_event(&KeyCode::Escape.into()).expect("maps");
+        assert!(matches!(
+            msg,
+            SessionMessage::Chat(ChatMessage::Drawer(DrawerMove::Close))
+        ));
+        screen.update(msg);
+        assert!(!screen.chat.is_drawer_open(), "Esc closes the drawer");
+        let buf = draw(&screen, 100, 30);
+        let still_drawn =
+            (0..buf.area().height).any(|y| row_text(&buf, y).contains("found the parser"));
+        assert!(!still_drawn, "the inner chat is gone with the drawer");
+    }
+
+    /// Ctrl+O targets a focused subagent's drawer; with no focus it opens the
+    /// newest subagent's drawer instead of flipping a tool block.
+    #[test]
+    fn ctrl_o_opens_the_subagent_drawer() {
+        let mut screen = SessionScreen::new();
+        screen.update(SessionMessage::Chat(ChatMessage::SubagentStarted {
+            instruction: "map the parser".into(),
+            call_id: Some("call-1".into()),
+            waiting: false,
+        }));
+        let ctrl_o =
+            termina::event::KeyEvent::new(KeyCode::Char('o'), termina::event::Modifiers::CONTROL);
+        let msg = screen.map_event(&ctrl_o).expect("Ctrl+O maps");
+        assert!(matches!(
+            msg,
+            SessionMessage::Chat(ChatMessage::ToggleLastTool)
+        ));
+        screen.update(msg);
+        assert!(
+            screen.chat.is_drawer_open(),
+            "Ctrl+O opens the newest subagent's drawer"
+        );
+        // Ctrl+O again closes it (the drawer owns the chord while open).
+        let msg = screen.map_event(&ctrl_o).expect("Ctrl+O maps");
+        assert!(matches!(
+            msg,
+            SessionMessage::Chat(ChatMessage::Drawer(DrawerMove::Close))
+        ));
+        screen.update(msg);
+        assert!(!screen.chat.is_drawer_open());
     }
 }
 

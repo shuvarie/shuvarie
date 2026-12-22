@@ -51,11 +51,10 @@ pub enum Event {
     ToolStarted {
         name: String,
         args: serde_json::Value,
-        worker: Option<String>,
-        /// The spawn id of the worker run the call happened inside (`None`
-        /// for main-agent calls): parallel spawns of one worker each carry
-        /// their own id, so the UI can keep their activity apart.
-        spawn: Option<u64>,
+        /// The subagent spawn the call happened inside (`None` for the main
+        /// agent's own calls — a `subagent` spawn's own call included): several
+        /// spawns running at once keep their inner tool calls apart by it.
+        parent: Option<String>,
         call_id: String,
         /// The call is queued behind its batch's tool-concurrency limit: the
         /// calls the model emitted before it still hold every slot, so none of
@@ -65,25 +64,19 @@ pub enum Event {
         waiting: bool,
     },
     /// A queued tool call took a free concurrency slot and began executing: the
-    /// block [`Event::ToolStarted`] (or [`Event::WorkerStarted`]) created for it
-    /// leaves its waiting state and starts animating. Sent for calls that were
-    /// announced `waiting`, never for one that ran from the start.
+    /// block [`Event::ToolStarted`] created for it leaves its waiting state and
+    /// starts animating. Sent for calls that were announced `waiting`, never
+    /// for one that ran from the start.
     ToolRunning {
         name: String,
-        worker: Option<String>,
-        /// The spawn id of the worker run the call happens inside (`None` for
-        /// main-agent calls).
-        spawn: Option<u64>,
+        parent: Option<String>,
         call_id: String,
     },
     ToolFinished {
         name: String,
         ok: bool,
         output: String,
-        worker: Option<String>,
-        /// The spawn id of the worker run the call happened inside (`None`
-        /// for main-agent calls.
-        spawn: Option<u64>,
+        parent: Option<String>,
         file_change: Option<FileChange>,
         streams: Option<ShellStreams>,
         duration_ms: u64,
@@ -91,11 +84,11 @@ pub enum Event {
     },
     ToolOutput {
         tool: String,
-        worker: Option<String>,
+        parent: Option<String>,
         /// The `run_shell` call this streamed chunk belongs to, resolved by
         /// the core from the chunk's command against the still-running calls;
         /// `None` when ambiguous or already settled, in which case the UI
-        /// falls back to the name+worker match.
+        /// falls back to the parent+name match.
         call_id: Option<String>,
         stdout: String,
         stderr: String,
@@ -123,22 +116,38 @@ pub enum Event {
         stderr: String,
         duration_ms: u64,
     },
-    WorkerStarted {
-        name: String,
-        args: serde_json::Value,
+    /// The main agent called the `subagent` tool: a spawn opened and the chat
+    /// shows its block. `call_id` is the spawn's identity — its inner activity
+    /// ([`Event::SubagentText`], [`Event::SubagentReasoning`], and the
+    /// [`Event::ToolStarted`] / [`Event::ToolFinished`] items carrying
+    /// `parent: Some(call_id)`) is grouped onto it, and [`Event::SubagentFinished`]
+    /// closes it.
+    SubagentStarted {
+        instruction: String,
         call_id: String,
-        /// The spawned worker call is queued behind the batch's
-        /// tool-concurrency limit, like [`Event::ToolStarted`]'s `waiting`:
-        /// worker-tool calls are dynamic tools of the main agent's own batch and
-        /// spend from the same slots.
+        /// The spawned call is queued behind the batch's tool-concurrency
+        /// limit, like [`Event::ToolStarted`]'s `waiting`: a spawn is a tool
+        /// call of the main agent's batch.
         waiting: bool,
     },
-    WorkerFinished {
-        name: String,
+    /// The subagent spawn answered: its final report (`output`) is the tool
+    /// result the main agent's model receives.
+    SubagentFinished {
         ok: bool,
         output: String,
         duration_ms: u64,
         call_id: String,
+    },
+    /// A fragment of one subagent spawn's own reply text, streamed for the
+    /// drawer's inner chat.
+    SubagentText {
+        parent: String,
+        text: String,
+    },
+    /// A fragment of one subagent spawn's own reasoning.
+    SubagentReasoning {
+        parent: String,
+        text: String,
     },
     StreamDone {
         text: String,

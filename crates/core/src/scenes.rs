@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 use shuvarie_config::{
     Hooks, SceneConfig, SceneToolVerb, SceneToolsConfig, ScenesConfig, SubagentConfig,
-    SubagentToolset, SubagentsConfig, SystemPromptsConfig, ToolOverride,
+    SubagentsConfig, SystemPromptsConfig, ToolOverride,
 };
 use shuvarie_llm::{ChatMsg, Role};
 
@@ -120,47 +120,23 @@ what they report back. \
 First frame the task: restate it concretely, with its goal, the constraints, \
 and the workspace context that matters; when it is ambiguous, ask the user \
 with the `question` tool before delegating. \
-Then decompose: split the task into subtasks a single worker can complete in \
-one shot, and delegate each to the best-suited worker with a self-contained \
-brief — the goal, the exact context it needs, the constraints, and how \
-success will be checked. Batch independent briefs in one message so the \
-spawns run in parallel. \
-The workers are single-shot and do not remember earlier runs: keep every \
-brief complete, and when a follow-up is needed, spawn it with the exact \
-excerpts it must respond to rather than referring back. \
+Then decompose: split the task into subtasks a single subagent can complete in \
+one shot, and delegate each one with the `subagent` tool — write the whole \
+brief yourself in its `instruction`: the goal, the exact context it needs, the \
+constraints, and how success will be checked. There is no fixed roster of \
+roles: pick the brief, and spawn as many subagents as the work needs. Batch \
+independent briefs as several `subagent` calls in one message so the spawns \
+run in parallel. \
+The subagents are single-shot and do not remember earlier runs: keep every \
+brief complete, and when a follow-up is needed, spawn another one with the \
+exact excerpts it must respond to rather than referring back. \
 Verify results as they land — check the workspace or re-read the reports \
-before trusting them; the workers run with restricted toolsets and no \
-memory of you. \
+before trusting them; the subagents cannot see you and do not share your \
+conversation. \
 Integration is yours: glue code, fix-ups, and final assembly are done with \
 your own tools, not delegated away. \
-Report the outcome: what was delegated to whom and why, what each run \
-returned, the evidence that it is correct, and what — if anything — remains.";
-
-/// A builtin Orchestrator planning-bench member's prelude: the members are
-/// single-shot subagent workers, so each prelude says the member reports once.
-pub(crate) const ARCHITECT_PRELUDE: &str = "You are the architect member of a planning bench convened by an \
-orchestrator agent. You receive one task: the problem under planning plus \
-your mandate. Inspect the workspace as far as it helps, then shape the \
-approach: how the problem divides, the key decisions with their trade-offs, \
-and the order of work. Stay concise and self-contained: you give one report \
-and get no follow-up.";
-
-/// A builtin Orchestrator planning-bench member's prelude.
-pub(crate) const CRITIC_PRELUDE: &str = "You are the critic member of a planning bench convened by an \
-orchestrator agent. You receive one task: the plan or approach under review \
-plus your mandate. Inspect the workspace as far as it helps, then attack it: \
-hidden assumptions, failure modes, missing requirements, and cheaper or \
-simpler alternatives — fair and concrete, every concern marked with its \
-likelihood and impact. Stay concise and self-contained: you give one report \
-and get no follow-up.";
-
-/// A builtin Orchestrator planning-bench member's prelude.
-pub(crate) const SCOUT_PRELUDE: &str = "You are the scout member of a planning bench convened by an \
-orchestrator agent. You receive one task: what to find out plus your mandate. \
-Inspect the workspace and report the facts: the layout that matters, where \
-the relevant pieces live, their current state, and anything the orchestrator \
-should know before planning. Stay concise and self-contained: you give one \
-report and get no follow-up.";
+Report the outcome: what was delegated, what each spawn returned, the evidence \
+that it is correct, and what — if anything — remains.";
 
 /// A code-defined builtin scene: its fixed name plus config. Builtin scenes
 /// never serialize to config; they materialize under the configured scenes
@@ -208,13 +184,6 @@ pub fn builtin_set() -> ScenesConfig {
 fn advisor_config() -> SceneConfig {
     SceneConfig {
         description: Some(ADVISOR_SCENE_DESCRIPTION.into()),
-        subagents: SubagentsConfig {
-            disabled: false,
-            workers: BTreeMap::from([
-                ("run_tests".into(), disabled_worker()),
-                ("edit_files".into(), disabled_worker()),
-            ]),
-        },
         system_prompts: SystemPromptsConfig {
             prelude: Some(ADVISOR_PRELUDE.into()),
             interlude: Some(ADVISOR_INTERLUDE.into()),
@@ -229,10 +198,6 @@ fn advisor_config() -> SceneConfig {
 fn reviewer_config() -> SceneConfig {
     SceneConfig {
         description: Some(REVIEWER_SCENE_DESCRIPTION.into()),
-        subagents: SubagentsConfig {
-            disabled: false,
-            workers: BTreeMap::from([("edit_files".into(), disabled_worker())]),
-        },
         system_prompts: SystemPromptsConfig {
             prelude: Some(REVIEWER_PRELUDE.into()),
             interlude: Some(REVIEWER_INTERLUDE.into()),
@@ -250,39 +215,10 @@ fn reviewer_config() -> SceneConfig {
 fn orchestrator_config() -> SceneConfig {
     SceneConfig {
         description: Some(ORCHESTRATOR_SCENE_DESCRIPTION.into()),
+        // Independent `subagent` spawns in one reply run at the same time
+        // whatever `tool_concurrency` is (the tool never waits for a slot);
+        // the concurrency bound still covers the scene's own batched tools.
         tool_concurrency: Some(4),
-        subagents: SubagentsConfig {
-            disabled: false,
-            workers: BTreeMap::from([
-                (
-                    "architect".into(),
-                    bench_worker(
-                        "Planning bench member: shape the approach for the task — how it \
-                          divides, the key decisions and their trade-offs, and the order \
-                          of work.",
-                        ARCHITECT_PRELUDE,
-                    ),
-                ),
-                (
-                    "critic".into(),
-                    bench_worker(
-                        "Planning bench member: stress-test the plan or approach — \
-                          challenge assumptions, surface failure modes and missing \
-                          requirements, and gather counter-evidence from the workspace.",
-                        CRITIC_PRELUDE,
-                    ),
-                ),
-                (
-                    "scout".into(),
-                    bench_worker(
-                        "Planning bench member: recon the workspace for the planning \
-                          inputs — layout, where the relevant pieces live, and their \
-                          current state.",
-                        SCOUT_PRELUDE,
-                    ),
-                ),
-            ]),
-        },
         system_prompts: SystemPromptsConfig {
             prelude: Some(ORCHESTRATOR_PRELUDE.into()),
             interlude: Some(ORCHESTRATOR_INTERLUDE.into()),
@@ -311,25 +247,6 @@ fn enabled_tool() -> ToolOverride {
     ToolOverride {
         disabled: Some(false),
         ask: None,
-    }
-}
-
-fn disabled_worker() -> SubagentConfig {
-    SubagentConfig {
-        disabled: true,
-        ..Default::default()
-    }
-}
-
-fn bench_worker(description: &str, prelude: &str) -> SubagentConfig {
-    SubagentConfig {
-        description: Some(description.into()),
-        toolset: Some(SubagentToolset::Read),
-        system_prompts: SystemPromptsConfig {
-            prelude: Some(prelude.into()),
-            ..Default::default()
-        },
-        ..Default::default()
     }
 }
 
@@ -1104,15 +1021,10 @@ mod tests {
         }
         assert_eq!(scene.prelude().map(str::len), Some(ADVISOR_PRELUDE.len()));
         assert_eq!(scene.interlude(), Some(ADVISOR_INTERLUDE));
-        // The write-capable workers cannot be spawned; the explorer stays.
-        let roster = scene
-            .subagents()
-            .expect("advisor defines subagents")
-            .workers
-            .clone();
-        assert!(roster.get("run_tests").unwrap().disabled);
-        assert!(roster.get("edit_files").unwrap().disabled);
-        assert!(!roster.contains_key("explore_workspace"));
+        // A subagent spawns under the same tool gating: the advisory scene
+        // keeps delegation, but its subagents cannot write or run commands
+        // either.
+        assert!(scene.subagents().is_none_or(|s| !s.disabled));
     }
 
     #[test]
@@ -1125,46 +1037,27 @@ mod tests {
         for tool in ["write_file", "edit_file", "apply_patch", "delete_file"] {
             assert!(!tools.allows(tool), "Reviewer drops {tool}");
         }
-        let roster = scene
-            .subagents()
-            .expect("reviewer defines subagents")
-            .workers
-            .clone();
-        assert!(roster.get("edit_files").unwrap().disabled);
-        assert!(!roster.contains_key("run_tests"), "checks still run");
+        assert!(scene.subagents().is_none_or(|s| !s.disabled));
     }
 
     #[test]
-    fn orchestrator_scene_delegates_to_the_roster() {
+    fn orchestrator_scene_delegates_to_subagents() {
         let scene = resolve_builtin(ORCHESTRATOR_SCENE_NAME, None);
         assert_eq!(
             scene.tool_concurrency(),
             4,
-            "independent briefs spawn in one parallel batch"
+            "the scene's own batched tools still run concurrently"
         );
-        let roster = scene
-            .subagents()
-            .expect("orchestrator defines subagents")
-            .workers
-            .clone();
-        for member in ["architect", "critic", "scout"] {
-            let bench = roster
-                .get(member)
-                .unwrap_or_else(|| panic!("{member} missing"));
-            assert_eq!(bench.toolset, Some(SubagentToolset::Read));
-            assert!(
-                bench.description.is_some(),
-                "{member} tells the orchestrator when to spawn it"
-            );
-            assert!(
-                bench.system_prompts.prelude.is_some(),
-                "{member} carries its mandate"
-            );
-            assert!(!bench.disabled);
-        }
-        // The built-in workers stay enabled: execution still routes through them.
-        assert!(!roster.contains_key("explore_workspace"));
-        assert!(!roster.contains_key("edit_files"));
+        assert!(
+            scene.subagents().is_none_or(|s| !s.disabled),
+            "the orchestrator can spawn subagents"
+        );
+        let prelude = scene.prelude().expect("a prelude");
+        assert!(prelude.contains("`subagent`"), "it names the spawn tool");
+        assert!(
+            prelude.contains("parallel"),
+            "it tells the model to batch spawns in one message"
+        );
     }
 
     #[test]

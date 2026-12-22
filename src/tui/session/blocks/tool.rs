@@ -71,11 +71,7 @@ pub enum ToolMessage {
 /// rows, optional diff review, and LSP diagnostics. Owns its own collapse
 /// state (`question` blocks default to expanded once finished). `call_id` is
 /// the provider's per-call id (empty for persisted records) — finishes match
-/// their block by it when a model batches several calls of one tool. `spawn`
-/// is the worker run the call happened inside (`None` for main-agent calls
-/// and persisted records): with one worker spawned several times at once,
-/// its parallel runs' activity carries distinct ids the header badges them
-/// with.
+/// their block by it when a model batches several calls of one tool.
 pub struct ToolBlock {
     name: String,
     args: String,
@@ -94,8 +90,6 @@ pub struct ToolBlock {
     /// Whether a multi-line title's hidden lines are expanded: the title's own
     /// control, independent of the body's `expanded`.
     title_expanded: bool,
-    worker: Option<String>,
-    spawn: Option<u64>,
     file_change: Option<FileChange>,
     started_at: Option<Instant>,
     duration_ms: u64,
@@ -119,13 +113,7 @@ struct CachedBody {
 }
 
 impl ToolBlock {
-    pub fn new(
-        name: impl Into<String>,
-        args: String,
-        worker: Option<String>,
-        spawn: Option<u64>,
-        call_id: Option<String>,
-    ) -> Self {
+    pub fn new(name: impl Into<String>, args: String, call_id: Option<String>) -> Self {
         Self {
             name: name.into(),
             args,
@@ -137,8 +125,6 @@ impl ToolBlock {
             expanded: false,
             code_expanded: true,
             title_expanded: false,
-            worker,
-            spawn,
             file_change: None,
             started_at: Some(Instant::now()),
             duration_ms: 0,
@@ -174,8 +160,6 @@ impl ToolBlock {
             expanded: false,
             code_expanded: true,
             title_expanded: false,
-            worker: record.worker.clone(),
-            spawn: None,
             file_change: record.file_change.clone(),
             started_at: None,
             duration_ms: record.duration_ms,
@@ -191,19 +175,24 @@ impl ToolBlock {
             .get_or_init(|| serde_json::from_str(&self.args).unwrap_or(Value::Null))
     }
 
-    /// The name-worker-spawn fallback match: a block carrying a spawn id
-    /// only falls back to events of the same spawn, so concurrent runs of
-    /// one worker never cross-match; spawn-less blocks (main agent,
-    /// persisted records) keep the plain name+worker match.
-    pub fn matches(&self, name: &str, worker: &Option<String>, event_spawn: Option<u64>) -> bool {
-        if self.name != name || self.worker != *worker {
+    /// The fallback match for an event that carries no call id: by name. An
+    /// event with a call id resolves by it instead (see `with_running_tool`),
+    /// so batched calls of one tool never cross-match.
+    pub fn matches(&self, name: &str, call_id: Option<&str>) -> bool {
+        if self.name != name {
             return false;
         }
-        match (self.spawn, event_spawn) {
-            (Some(own), Some(spawn)) => own == spawn,
-            (Some(_), None) => false,
+        match (self.call_id(), call_id) {
+            (Some(own), Some(id)) if !id.is_empty() => own == id,
             _ => true,
         }
+    }
+
+    /// Mark a finished block killed: the transcript item's call never returned
+    /// (a subagent spawn was cut off mid-call).
+    pub(super) fn mark_killed(&mut self) {
+        self.status = ToolStatus::Killed;
+        self.body_rev += 1;
     }
 
     /// The provider call id this block was started with, if any.
@@ -564,55 +553,17 @@ impl ToolBlock {
     /// [`TITLE_COLLAPSE_LINES`] lines it collapses behind a `… +N more lines`
     /// hint until expanded on the title's own control.
     fn header_lines(&self, inner_w: usize) -> Vec<Line<'static>> {
-        let is_worker_call = self.worker.as_deref() == Some("");
         let mut header: Vec<Span<'static>> = Vec::new();
         match self.status {
             ToolStatus::Running => header.push(spinner::spinner()),
             ToolStatus::Waiting => header.push(spinner::queued()),
-            ToolStatus::Ok => header.push(
-                Span::raw(if is_worker_call { "❖" } else { "✓" })
-                    .fg(if is_worker_call {
-                        theme::accent()
-                    } else {
-                        theme::success()
-                    })
-                    .bold(),
-            ),
-            ToolStatus::Failed => header.push(
-                Span::raw(if is_worker_call { "❖" } else { "✗" })
-                    .fg(if is_worker_call {
-                        theme::accent()
-                    } else {
-                        theme::error()
-                    })
-                    .bold(),
-            ),
-            ToolStatus::Killed => header.push(
-                Span::raw(if is_worker_call { "❖" } else { "⏹" })
-                    .fg(theme::warning())
-                    .bold(),
-            ),
+            ToolStatus::Ok => header.push(Span::raw("✓").fg(theme::success()).bold()),
+            ToolStatus::Failed => header.push(Span::raw("✗").fg(theme::error()).bold()),
+            ToolStatus::Killed => header.push(Span::raw("⏹").fg(theme::warning()).bold()),
         }
         header.push(Span::raw(" "));
 
         let args = self.args_value();
-
-        if is_worker_call {
-            header.push(Span::raw(self.name.clone()).fg(theme::text()).bold());
-            let task = args.get("task").and_then(Value::as_str).unwrap_or("");
-            if !task.is_empty() {
-                let avail = inner_w.saturating_sub(spans_width(&header) + 1);
-                let preview: String = task
-                    .chars()
-                    .take(avail)
-                    .map(|c| if c == '\n' { ' ' } else { c })
-                    .collect();
-                if !preview.is_empty() {
-                    header.push(Span::raw(format!(" {preview}")).fg(theme::text_muted()));
-                }
-            }
-            return vec![Line::from(header)];
-        }
 
         match self.name.as_str() {
             "run_shell" => return self.shell_header_lines(inner_w, header, args),
@@ -718,9 +669,6 @@ impl ToolBlock {
                 }
             }
         }
-        if let Some(spawn) = self.spawn {
-            header.push(Span::raw(format!(" · spawn {spawn}")).fg(theme::text_muted()));
-        }
         vec![Line::from(header)]
     }
 
@@ -769,9 +717,6 @@ impl ToolBlock {
                 .max(1);
             header.push(Span::raw(" ".repeat(pad)));
             header.push(Span::raw(right_text).fg(theme::text_muted()));
-        }
-        if let Some(spawn) = self.spawn {
-            header.push(Span::raw(format!(" · spawn {spawn}")).fg(theme::text_muted()));
         }
         let mut rows = vec![Line::from(header)];
         for line in command_lines.take(shown - 1) {
@@ -1409,7 +1354,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.into(), None, None, None);
+        let mut block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.into(), None);
         let first = block.cached_body(80, &env);
         let again = block.cached_body(80, &env);
         assert!(
@@ -1453,7 +1398,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.into(), None, None, None);
+        let mut block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.into(), None);
         let est = block.est();
         assert_eq!(
             est,
@@ -1481,14 +1426,7 @@ mod tests {
     /// One block of a batch that outran the scene's `tool_concurrency`: its call
     /// was announced but not started.
     fn queued_block(name: &str, args: &str) -> ToolBlock {
-        ToolBlock::new(
-            name.to_string(),
-            args.to_string(),
-            None,
-            None,
-            Some("c1".into()),
-        )
-        .queued()
+        ToolBlock::new(name.to_string(), args.to_string(), Some("c1".into())).queued()
     }
 
     /// A queued call holds a still `◇` where a running one spins: the block is in
@@ -1597,13 +1535,7 @@ mod tests {
     }
 
     fn finished_edit_block() -> ToolBlock {
-        let mut block = ToolBlock::new(
-            "edit_file",
-            r#"{"path":"src/main.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("edit_file", r#"{"path":"src/main.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: String::new(),
@@ -1680,13 +1612,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "run_shell",
-            r#"{"command":"ls"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.to_string(), None);
         block.update(ToolMessage::Output {
             stdout: "\tindented\nlet x\t= 1;".into(),
             stderr: String::new(),
@@ -1710,13 +1636,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "write_file",
-            r#"{"path":"a.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("write_file", r#"{"path":"a.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: String::new(),
@@ -1758,13 +1678,7 @@ mod tests {
         assert_eq!(lines[0].text, "    let value = new();\n");
         assert_eq!(lines[0].edits, vec![(8, 13)], "emphasis follows the tab");
 
-        let mut block = ToolBlock::new(
-            "edit_file",
-            r#"{"path":"a.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("edit_file", r#"{"path":"a.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: String::new(),
@@ -1789,13 +1703,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let block = ToolBlock::new(
-            "run_shell",
-            r#"{"command":"ls"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.to_string(), None);
         let text = block_text(&block, &env);
         assert!(text.contains("Elapsed "), "header/body: {text}");
         assert!(!text.contains("Took "));
@@ -1808,13 +1716,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "run_shell",
-            r#"{"command":"ls"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: "done".to_string(),
@@ -1848,6 +1750,7 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 65_400,
+            transcript: Vec::new(),
         });
         let text = block_text(&block, &env);
         assert!(text.contains("Took 1m 05s"), "header/body: {text}");
@@ -1875,6 +1778,7 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 4_200,
+            transcript: Vec::new(),
         };
         let block = ToolBlock::from_record(&record);
         assert!(!block.is_running(), "a killed record does not animate");
@@ -1908,6 +1812,7 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 30_100,
+            transcript: Vec::new(),
         };
         let block = ToolBlock::from_record(&record);
         assert!(!block.is_running());
@@ -1924,7 +1829,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new("grep", r#"{"pattern":"x"}"#.to_string(), None, None, None);
+        let mut block = ToolBlock::new("grep", r#"{"pattern":"x"}"#.to_string(), None);
         assert_eq!(block.est().tool_rows, 0);
         let running = block_text(&block, &env);
         assert!(
@@ -1957,8 +1862,6 @@ mod tests {
         let mut block = ToolBlock::new(
             "explore_workspace",
             r#"{"task":"find the config loader"}"#.to_string(),
-            Some(String::new()),
-            None,
             None,
         );
         assert_eq!(block.est().tool_rows, 1);
@@ -1996,8 +1899,6 @@ mod tests {
         let mut block = ToolBlock::new(
             "todo",
             r#"{"op":"add","text":"update UI"}"#.to_string(),
-            None,
-            None,
             None,
         );
         block.update(ToolMessage::Finish {
@@ -2041,7 +1942,8 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 90,
-        });
+        transcript: Vec::new(),
+    });
         let text = block_text(&block, &env);
         assert!(text.contains("✓ set up schema"), "header/body: {text}");
         assert!(text.contains("● write migration"), "header/body: {text}");
@@ -2079,8 +1981,6 @@ mod tests {
             "todo",
             r#"{"op":"update","id":9,"status":"done"}"#.to_string(),
             None,
-            None,
-            None,
         );
         block.update(ToolMessage::Finish {
             ok: false,
@@ -2100,13 +2000,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "read_file",
-            r#"{"path":"src/main.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("read_file", r#"{"path":"src/main.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: "fn main() {}\nfn second() {}\nfn third() {}\nfn fourth() {}".to_string(),
@@ -2141,8 +2035,6 @@ mod tests {
                 name,
                 format!(r#"{{"path":"{path}","extra":"ignore me"}}"#),
                 None,
-                None,
-                None,
             );
             block.update(ToolMessage::Finish {
                 ok: true,
@@ -2171,8 +2063,6 @@ mod tests {
             "apply_patch",
             r#"{"patch":"*** Begin Patch\n*** Add File: new.txt\n+hi\n*** End Patch"}"#.to_string(),
             None,
-            None,
-            None,
         );
         block.update(ToolMessage::Finish {
             ok: true,
@@ -2193,13 +2083,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "read_file",
-            r#"{"path":"src/main.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("read_file", r#"{"path":"src/main.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: "fn main() {}\nfn second() {}".to_string(),
@@ -2220,13 +2104,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "list_dir",
-            r#"{"path":"crates"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("list_dir", r#"{"path":"crates"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: "core/\nllm/\nmain.rs".to_string(),
@@ -2248,13 +2126,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "skill",
-            r#"{"skill":"tokio"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("skill", r#"{"skill":"tokio"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: "# Tokio\nYou are an expert in async runtime internals.".to_string(),
@@ -2279,13 +2151,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "read_file",
-            r#"{"path":"src/main.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("read_file", r#"{"path":"src/main.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: false,
             output: "'src/main.rs' is a directory, not a file".to_string(),
@@ -2311,7 +2177,7 @@ mod tests {
     }
 
     fn finished_block(name: &str, args: &str, output: String) -> ToolBlock {
-        let mut block = ToolBlock::new(name, args.to_string(), None, None, None);
+        let mut block = ToolBlock::new(name, args.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output,
@@ -2619,8 +2485,6 @@ mod tests {
             "codemode",
             serde_json::json!({ "script": script }).to_string(),
             None,
-            None,
-            None,
         );
         assert!(
             !block_text(&block, &env).contains("killed"),
@@ -2655,6 +2519,7 @@ mod tests {
             original_content: None,
             new_content: None,
             duration_ms: 40,
+            transcript: Vec::new(),
         });
         assert!(block.title_collapsible());
         let text = block_text(&block, &env);
@@ -2746,13 +2611,7 @@ mod tests {
             .map(|i| format!("fn generated_{i}() {{}}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut block = ToolBlock::new(
-            "write_file",
-            r#"{"path":"gen.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("write_file", r#"{"path":"gen.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: String::new(),
@@ -2791,13 +2650,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "delete_file",
-            r#"{"path":"old.txt"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("delete_file", r#"{"path":"old.txt"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: "deleted old.txt".to_string(),
@@ -2835,13 +2688,7 @@ mod tests {
                 edits: Vec::new(),
             })
             .collect();
-        let mut block = ToolBlock::new(
-            "edit_file",
-            r#"{"path":"a.rs"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("edit_file", r#"{"path":"a.rs"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: true,
             output: String::new(),
@@ -2878,13 +2725,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = ToolBlock::new(
-            "run_shell",
-            r#"{"command":"ls"}"#.to_string(),
-            None,
-            None,
-            None,
-        );
+        let mut block = ToolBlock::new("run_shell", r#"{"command":"ls"}"#.to_string(), None);
         block.update(ToolMessage::Finish {
             ok: false,
             output: "exit 1:\n".to_string() + big_output(300).as_str(),
