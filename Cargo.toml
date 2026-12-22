@@ -116,7 +116,7 @@ exclude = [
     "vendor/frameplay",
     "vendor/riglite",
     "vendor/selune",
-    "vendor/turso_core",
+    "vendor/turso",
 ]
 
 [workspace.package]
@@ -194,9 +194,11 @@ yaml_serde = "0.10"
 # code fails to type-check. Upstream fixed the call site in
 # `core/index_method/fts/directory.rs` (tursodatabase/turso commit 28972ff382,
 # "call TursoVecInExt::new_in explicitly so fts builds on nightly"), but the fix
-# is not in any 0.8.x release yet. The `vendor/turso_core` submodule
-# (shuvarie/turso, branch `vendor/0.8.4`) carries the crates.io 0.8.4 source
-# with that fix backported; drop the submodule and the `[patch]` block once the
-# fix ships in a release the driver accepts.
+# is not in any 0.8.x release yet. The `vendor/turso` submodule (shuvarie/turso,
+# branch `vendor/0.8.4`) is based on the fork's `main` with `core/` pinned to
+# the crates.io 0.8.4 source and that fix backported — main itself is the
+# 0.9.0-pre line, which `turso` 0.8.4's `turso_core ^0.8.4` requirement refuses.
+# Drop the submodule and the `[patch]` block once the fix ships in a release
+# the driver accepts.
 [patch.crates-io]
-turso_core = { path = "vendor/turso_core" }
+turso_core = { path = "vendor/turso/core" }
