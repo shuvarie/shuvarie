@@ -364,6 +364,10 @@ pub enum Event {
     /// file's directory for the session.
     PermissionRequested {
         id: u64,
+        /// The `/btw` side-question fork that asked, when one did: the TUI
+        /// routes the prompt to that fork's tab rather than the main turn.
+        /// `None` for the main turn's own tools.
+        side: Option<u64>,
         description: String,
         allow_session: bool,
         allow_dir: bool,
@@ -377,6 +381,9 @@ pub enum Event {
     /// with [`Command::PassphraseAnswer`].
     PassphraseRequested {
         id: u64,
+        /// The `/btw` side-question fork that asked, when one did (see
+        /// [`Event::PermissionRequested::side`]).
+        side: Option<u64>,
         prompt: String,
         command: String,
         /// 1-based attempt number for the command run.
@@ -478,6 +485,83 @@ pub enum Event {
     ModelUsed {
         session_id: uuid::Uuid,
         models: Vec<crate::session::ModelUsage>,
+    },
+    /// A `/btw` side question's update. `id` names the fork (see
+    /// [`Command::SideQuestion`]) whose own tab draws the event; the side run
+    /// forks the conversation in memory and never writes to the store or the
+    /// main session.
+    SideQuestion {
+        id: u64,
+        event: SideQuestionEvent,
+    },
+}
+
+/// One update from a `/btw` side-question run. These mirror the main turn's
+/// stream events, but they belong to a detached fork: the TUI renders them in
+/// the side-question panel and never commits them to the chat or the store.
+#[derive(Debug, Clone)]
+pub enum SideQuestionEvent {
+    Started {
+        question: String,
+    },
+    Token {
+        content: String,
+    },
+    Reasoning {
+        content: String,
+    },
+    ToolStarted {
+        name: String,
+        args: serde_json::Value,
+        parent: Option<String>,
+        call_id: String,
+        waiting: bool,
+    },
+    ToolRunning {
+        name: String,
+        parent: Option<String>,
+        call_id: String,
+    },
+    ToolFinished {
+        name: String,
+        ok: bool,
+        output: String,
+        parent: Option<String>,
+        file_change: Option<FileChange>,
+        streams: Option<ShellStreams>,
+        duration_ms: u64,
+        call_id: String,
+    },
+    ToolOutput {
+        tool: String,
+        parent: Option<String>,
+        call_id: Option<String>,
+        stdout: String,
+        stderr: String,
+    },
+    SubagentStarted {
+        instruction: String,
+        call_id: String,
+        waiting: bool,
+    },
+    SubagentFinished {
+        ok: bool,
+        output: String,
+        duration_ms: u64,
+        call_id: String,
+    },
+    SubagentText {
+        parent: String,
+        text: String,
+    },
+    SubagentReasoning {
+        parent: String,
+        text: String,
+    },
+    Done,
+    Cancelled,
+    Error {
+        error: String,
     },
 }
 

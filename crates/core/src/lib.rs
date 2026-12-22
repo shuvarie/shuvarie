@@ -35,7 +35,7 @@ pub use command::Command;
 pub use core_task::{StartupSession, run};
 pub use custom_commands::{CustomCommand, CustomCommandWarning, CustomCommands};
 pub use decisions::Decisions;
-pub use event::Event;
+pub use event::{Event, SideQuestionEvent};
 pub use passphrase::{PassphraseGate, PassphraseRequest};
 pub use permissions::{
     Access, AskScope, Decision, PathKind, PermissionAnswer, PermissionGate, PermissionRequest,

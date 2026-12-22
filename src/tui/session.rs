@@ -24,7 +24,7 @@ use super::slash::{SlashMenu, SlashMessage};
 use super::spinner::SpinnerKind;
 use super::theme;
 use super::unstaged::{PendingSend, UnstagedGuard, UnstagedMessage};
-use shuvarie_core::Skill;
+use shuvarie_core::{SideQuestionEvent, Skill};
 
 pub mod bash;
 pub mod blocks;
@@ -33,6 +33,7 @@ pub mod md_cache;
 pub mod media;
 pub mod search;
 pub mod segment;
+pub mod side_question;
 pub mod tree;
 pub mod virtualizer;
 
@@ -47,6 +48,17 @@ const FOCUS_BAR: &str = "│";
 
 /// The width of the left column reserved for the focus bar.
 const FOCUS_BAR_WIDTH: u16 = 1;
+
+/// What kind of page a [`SessionScreen`] paints: a full session (sidebar,
+/// chat, composer), or a `/btw` side question's own read-only tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScreenMode {
+    #[default]
+    Session,
+    /// A `/btw` side question in its own tab: the side panel fills the page
+    /// and there is no composer or sidebar.
+    SideQuestion,
+}
 
 /// Paint the focused-item vertical bar over the left margin column `x` for
 /// rows `top..bottom`.
@@ -241,6 +253,11 @@ pub enum SessionMessage {
     /// The slash-command guardrail prompt: `Enter` sends the held submit
     /// anyway, `Esc` aborts it and hands the text back to the composer.
     SlashGuard(SlashGuardMessage),
+    /// A `/btw` side question's stream update. It drives the side panel only
+    /// and leaves the main chat, busy status, and session untouched.
+    SideQuestion(SideQuestionEvent),
+    /// A key routed to the open `/btw` side-question panel.
+    Side(side_question::SideQuestionMessage),
     /// The unstaged-files guard prompt: `s` stages and sends, `c` sends anyway,
     /// `Esc` aborts.
     Unstaged(UnstagedMessage),
@@ -457,6 +474,8 @@ fn workspace_footer_budget(footer_width: u16, hints_width: usize) -> Option<usiz
 /// history pane (a [`chat::Chat`] TEA model), input, question prompt, slash
 /// menu, status row, and footer.
 pub struct SessionScreen {
+    /// Whether this is a full session or a `/btw` side-question tab.
+    mode: ScreenMode,
     pub input: TextArea,
     pub question: QuestionUI,
     pub permission: PermissionUI,
@@ -469,6 +488,10 @@ pub struct SessionScreen {
     /// worktree has changes that are not staged (see [`UnstagedGuard`]).
     unstaged: UnstagedGuard,
     pub chat: chat::Chat,
+    /// The `/btw` side-question panel: a detached fork's streaming answer,
+    /// rendered in the history pane while it is open. Never feeds the main
+    /// chat, the sidebar, or the busy status row.
+    side: side_question::SideQuestionPanel,
     /// Floating display-only window for the latest bash-mode run.
     pub bash: bash::BashPopup,
     /// Chat search mode: the floating needle tooltip and its state.
@@ -516,6 +539,7 @@ pub struct SessionScreen {
 impl SessionScreen {
     pub fn new() -> Self {
         Self {
+            mode: ScreenMode::Session,
             input: TextArea::with_max_height("Type a message", 8),
             question: QuestionUI::new(),
             permission: PermissionUI::new(),
@@ -524,6 +548,7 @@ impl SessionScreen {
             slash_guard: SlashGuard::new(),
             unstaged: UnstagedGuard::new(),
             chat: chat::Chat::new(),
+            side: side_question::SideQuestionPanel::new(),
             bash: bash::BashPopup::new(),
             search: SearchPrompt::new(),
             busy_kind: BusyKind::Idle,
@@ -554,6 +579,22 @@ impl SessionScreen {
         }
     }
 
+    /// A screen for a `/btw` side question's own tab: the side panel opens on
+    /// `question` and fills the page, with no composer or sidebar. `title` is
+    /// the tab/window title (the question summary).
+    pub fn new_side_question(question: String, title: String) -> Self {
+        let mut screen = Self::new();
+        screen.mode = ScreenMode::SideQuestion;
+        screen.session_title = Some(title);
+        screen.side.start(question);
+        screen
+    }
+
+    #[cfg(test)]
+    pub fn is_side_question_tab(&self) -> bool {
+        self.mode == ScreenMode::SideQuestion
+    }
+
     pub fn is_streaming(&self) -> bool {
         self.chat.is_streaming()
     }
@@ -565,7 +606,23 @@ impl SessionScreen {
     /// The wall-clock delay until the chat scrollbar's idle fade, so the render
     /// loop repaints once the bar has to disappear.
     pub fn scrollbar_wake(&self) -> Option<Duration> {
-        self.chat.scrollbar_wake()
+        if self.side.is_open() {
+            self.side.scrollbar_wake()
+        } else {
+            self.chat.scrollbar_wake()
+        }
+    }
+
+    /// Whether the `/btw` side-question panel has work animating (a running
+    /// side turn or a running tool block inside it), for the render loop's
+    /// spinner wake.
+    pub fn side_question_running(&self) -> bool {
+        self.side.is_running() || self.side.has_running_tool_blocks()
+    }
+
+    #[cfg(test)]
+    pub fn side_question_open(&self) -> bool {
+        self.side.is_open()
     }
 
     /// The wide status-row spinner currently animating, if any.
@@ -774,6 +831,13 @@ impl SessionScreen {
                 .slash_guard
                 .map_event(key)
                 .map(SessionMessage::SlashGuard);
+        }
+        // The `/btw` side-question panel replaces the history pane and takes
+        // the keyboard while it is open: Escape stops a running side question
+        // (and closes the panel), scroll keys walk it, and every other key is
+        // swallowed so the main composer behind it never sees input.
+        if self.side.is_open() {
+            return self.side.map_event(key).map(SessionMessage::Side);
         }
         // The subagent drawer is modal over the chat and composer: Escape (or
         // Ctrl+O again) closes it, scroll keys move its viewport, and every
@@ -986,6 +1050,9 @@ impl SessionScreen {
                 text.to_string(),
             )));
         }
+        if self.side.is_open() {
+            return None;
+        }
         if self.search.is_open() {
             return Some(SessionMessage::Search(SearchMessage::Paste(
                 text.to_string(),
@@ -1076,10 +1143,14 @@ impl SessionScreen {
                 self.sync_slash();
                 return Some(SessionEffect::OpenAttachFinder { dir: cmd.args });
             }
-            if cmd.action == CommandAction::ManageAttachments {
-                // Likewise a dialog over the strip rather than a send: hand the
-                // chips back instead of consuming them, and dispatch the action
-                // the way a menu launch would.
+            if matches!(
+                cmd.action,
+                CommandAction::ManageAttachments | CommandAction::Btw
+            ) {
+                // A dialog over the strip, or a side question that leaves the
+                // composer's attachments for the next main send: hand the chips
+                // back instead of consuming them, and dispatch the action the
+                // way a menu launch would.
                 self.pending = chips;
                 self.requested_probes = probed;
             }
@@ -1288,6 +1359,10 @@ impl SessionScreen {
                 self.handle_mouse(kind, column, row)
             }
             SessionMessage::Wheel { up, column, row } => {
+                if self.side.is_open() {
+                    self.side.wheel(up);
+                    return None;
+                }
                 self.chat.update(ChatMessage::Pointer { column, row });
                 if self.chat.is_drawer_open() {
                     self.chat.update(ChatMessage::Drawer(if up {
@@ -1315,6 +1390,9 @@ impl SessionScreen {
                 None
             }
             SessionMessage::Hover { column, row } => {
+                if self.side.is_open() {
+                    return None;
+                }
                 self.chat.update(ChatMessage::Pointer { column, row });
                 None
             }
@@ -1338,6 +1416,17 @@ impl SessionScreen {
                 self.bash.update(m);
                 None
             }
+            SessionMessage::SideQuestion(event) => {
+                self.side.update(event);
+                None
+            }
+            SessionMessage::Side(m) => match self.side.update_key(m) {
+                Some(side_question::SideQuestionEffect::Cancel)
+                | Some(side_question::SideQuestionEffect::Close) => {
+                    Some(SessionEffect::CloseSideQuestionTab)
+                }
+                None => None,
+            },
             SessionMessage::Search(SearchMessage::Exit) => {
                 self.close_search();
                 None
@@ -1383,7 +1472,9 @@ impl SessionScreen {
                         if !matches!(
                             action,
                             CommandRef::Builtin(
-                                CommandAction::Attach | CommandAction::ManageAttachments
+                                CommandAction::Attach
+                                    | CommandAction::ManageAttachments
+                                    | CommandAction::Btw
                             )
                         ) {
                             self.clear_pending();
@@ -1556,8 +1647,12 @@ impl SessionScreen {
             } => {
                 self.permission
                     .open(id, description, allow_session, allow_dir);
-                self.busy_kind = BusyKind::Waiting;
-                self.status = Some("Waiting for permission...".to_string());
+                // A side-question tool can ask for permission while the main
+                // turn is idle; that ask must not arm the main busy row.
+                if self.chat.is_streaming() || self.is_busy() {
+                    self.busy_kind = BusyKind::Waiting;
+                    self.status = Some("Waiting for permission...".to_string());
+                }
                 None
             }
             SessionMessage::Permission(m) => {
@@ -1565,8 +1660,13 @@ impl SessionScreen {
                     match effect {
                         PermissionEffect::Decide { id, decision } => {
                             self.permission.close();
-                            self.busy_kind = BusyKind::Tool;
-                            self.status = Some("Calling tool".to_string());
+                            if self.chat.is_streaming() || self.is_busy() {
+                                self.busy_kind = BusyKind::Tool;
+                                self.status = Some("Calling tool".to_string());
+                            } else {
+                                self.busy_kind = BusyKind::Idle;
+                                self.status = None;
+                            }
                             return Some(SessionEffect::PermissionDecide { id, decision });
                         }
                     }
@@ -1714,6 +1814,7 @@ impl SessionScreen {
             }
             SessionMessage::Reset => {
                 self.chat.update(ChatMessage::Reset);
+                self.side.reset();
                 self.reset_search();
                 self.busy_kind = BusyKind::Idle;
                 self.status = None;
@@ -1736,6 +1837,7 @@ impl SessionScreen {
             SessionMessage::Loaded { id, title, session } => {
                 let usage = session.usage();
                 let cost = session.cost;
+                self.side.reset();
                 self.session_id = Some(id);
                 self.session_title = Some(title);
                 self.status = None;
@@ -1759,6 +1861,7 @@ impl SessionScreen {
             SessionMessage::Forked { session, prompt } => {
                 let usage = session.usage();
                 let cost = session.cost;
+                self.side.reset();
                 self.retry = None;
                 self.last_escape = None;
                 self.reset_search();
@@ -1823,11 +1926,16 @@ impl SessionScreen {
             }
             SessionMessage::SpinnerUpdate => {
                 self.chat.update(ChatMessage::SpinnerUpdate);
+                self.side.spinner_tick();
                 self.sidebar.update(SidebarMessage::SpinnerUpdate);
                 None
             }
             SessionMessage::ScrollbarTick => {
-                self.chat.update(ChatMessage::ScrollbarTick);
+                if self.side.is_open() {
+                    self.side.scrollbar_tick();
+                } else {
+                    self.chat.update(ChatMessage::ScrollbarTick);
+                }
                 None
             }
             SessionMessage::PeakTick => {
@@ -1836,6 +1944,7 @@ impl SessionScreen {
             }
             SessionMessage::ThemeChanged => {
                 self.chat.update(ChatMessage::ThemeChanged);
+                self.side.theme_changed();
                 self.sidebar.update(SidebarMessage::ThemeChanged);
                 None
             }
@@ -2041,6 +2150,11 @@ impl SessionScreen {
             // The drawer covers the chat: a click lands on nothing behind it.
             return None;
         }
+        if self.side.is_open() {
+            // The side-question panel covers the history pane: clicks behind
+            // it land on nothing.
+            return None;
+        }
         let input_area = self.input_area.get();
         if input_area.contains(ratatui::layout::Position::new(column, row)) {
             if !self.question.open && !self.permission.open && !self.passphrase.open {
@@ -2083,6 +2197,10 @@ impl SessionScreen {
     }
 
     pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
+        if self.mode == ScreenMode::SideQuestion {
+            self.view_side_question(frame, area);
+            return;
+        }
         let collapsed = self.sidebar.collapsed_at(area.width);
         let content_area = if collapsed {
             area
@@ -2168,7 +2286,11 @@ impl SessionScreen {
         let history_block = Block::new().padding(Padding::horizontal(2));
         let history_inner = history_block.inner(history_area);
         frame.render_widget(history_block, history_area);
-        self.chat.view(frame, history_inner, self.focused_block());
+        if self.side.is_open() {
+            self.side.view(frame, history_inner);
+        } else {
+            self.chat.view(frame, history_inner, self.focused_block());
+        }
 
         // The pending-attachment strip sits directly above the composer,
         // aligned with the content column's left padding so the chips line
@@ -2332,6 +2454,13 @@ impl SessionScreen {
                 ])
             } else if self.slash_guard.active() {
                 theme::help_line(&[("Enter", "send anyway"), ("Esc", "keep editing")])
+            } else if self.side.is_open() {
+                let escape = if self.side.is_running() {
+                    ("Esc", "stop")
+                } else {
+                    ("Esc", "close")
+                };
+                theme::help_line(&[escape, ("↑↓", "scroll"), ("PgUp/PgDn", "page")])
             } else if !self.question.open && !self.passphrase.open && self.slash.active() {
                 theme::help_line(&[("Tab", "complete"), ("↑↓", "select"), ("Esc", "dismiss")])
             } else if self.chat.is_streaming() {
@@ -2406,6 +2535,44 @@ impl SessionScreen {
         // composer and the history behind it.
         self.unstaged.view(frame, area);
     }
+
+    /// A `/btw` side question's own tab: the side panel filled across the
+    /// column, with its permission/passphrase prompt over the footer when a
+    /// fork tool pauses on one.
+    fn view_side_question(&self, frame: &mut Frame<'_>, area: Rect) {
+        let block = Block::new().padding(Padding::horizontal(2));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let prompt_height = if self.permission.open {
+            self.permission.desired_height(inner.width as usize)
+        } else if self.passphrase.open {
+            self.passphrase.desired_height(inner.width as usize)
+        } else {
+            0
+        };
+        let [body_area, prompt_area, footer_area] =
+            Layout::vertical([Min(0), Length(prompt_height), Length(1)]).areas(inner);
+        self.side.view(frame, body_area);
+        if self.permission.open {
+            self.permission.view(frame, prompt_area);
+        } else if self.passphrase.open {
+            self.passphrase.view(frame, prompt_area);
+        }
+        if let Some(error) = &self.error {
+            frame.render_widget(
+                Paragraph::new(error.as_str()).fg(theme::error()),
+                footer_area,
+            );
+            return;
+        }
+        let escape = if self.side.is_running() {
+            ("Esc", "stop & close")
+        } else {
+            ("Esc", "close")
+        };
+        let hints = theme::help_line(&[escape, ("Alt+←/→", "tabs"), ("↑↓", "scroll")]);
+        frame.render_widget(Paragraph::new(hints).fg(theme::text_muted()), footer_area);
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -2429,6 +2596,9 @@ pub enum SessionEffect {
         command: String,
     },
     CancelStream,
+    /// Close the `/btw` side-question tab the screen belongs to (Escape): the
+    /// app stops its fork if still running and removes the tab.
+    CloseSideQuestionTab,
     AnswerQuestion {
         id: u64,
         answers: Option<Vec<Vec<String>>>,
@@ -2813,6 +2983,13 @@ mod tests {
             .draw(|frame| screen.view(frame, frame.area()))
             .unwrap();
         terminal.backend().buffer().clone()
+    }
+
+    fn key(screen: &SessionScreen, code: KeyCode) -> Option<SessionMessage> {
+        screen.map_event(&termina::event::KeyEvent::new(
+            code,
+            termina::event::Modifiers::NONE,
+        ))
     }
 
     fn row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
@@ -5465,6 +5642,158 @@ mod tests {
         ));
         screen.update(msg);
         assert!(!screen.chat.is_drawer_open());
+    }
+
+    #[test]
+    fn btw_submit_dispatches_the_side_question_and_keeps_pending_chips() {
+        let mut screen = SessionScreen::new();
+        screen.attach_picked("docs/plan.pdf".into());
+        screen.take_deferred_effects();
+        screen.input.buffer.set("/btw why is this slow?");
+        let effect = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
+        assert!(
+            matches!(
+                effect,
+                Some(SessionEffect::RunCommand {
+                    action: CommandRef::Builtin(CommandAction::Btw),
+                    args: Some(ref question),
+                }) if question == "why is this slow?"
+            ),
+            "{effect:?}"
+        );
+        assert_eq!(
+            screen.pending_paths(),
+            vec!["docs/plan.pdf".to_string()],
+            "a side question leaves the composer's attachments for the main send"
+        );
+    }
+
+    /// A `/btw` side question's own tab renders the fork's answer and status,
+    /// and Escape on the finished answer asks the app to close that tab.
+    #[test]
+    fn side_question_tab_renders_the_fork_answer_and_closes_on_escape() {
+        let mut screen =
+            SessionScreen::new_side_question("side question?".into(), "btw: side".into());
+        assert!(screen.is_side_question_tab());
+        assert!(screen.side.is_open());
+        assert!(screen.side.is_running());
+        screen.update(SessionMessage::SideQuestion(SideQuestionEvent::Token {
+            content: "side answer".into(),
+        }));
+
+        let buf = draw(&screen, 100, 24);
+        let (_, header) = find_row(&buf, "Side question");
+        assert!(header.contains("running"), "header: {header:?}");
+        assert!(header.contains("not saved"), "header: {header:?}");
+        find_row(&buf, "side question?");
+        let (_, answer) = find_row(&buf, "side answer");
+        assert!(answer.contains("side answer"), "body: {answer:?}");
+
+        screen.update(SessionMessage::SideQuestion(SideQuestionEvent::Done));
+        assert!(!screen.side.is_running());
+        assert!(screen.side.is_open(), "the finished answer stays up");
+        let buf = draw(&screen, 100, 24);
+        let (_, header) = find_row(&buf, "Side question");
+        assert!(header.contains("done"), "header: {header:?}");
+        find_row(&buf, "Esc close");
+
+        let msg = key(&screen, KeyCode::Escape).expect("Escape maps");
+        assert!(matches!(msg, SessionMessage::Side(_)));
+        let effect = screen.update(msg);
+        assert!(matches!(effect, Some(SessionEffect::CloseSideQuestionTab)));
+        assert!(!screen.side.is_open());
+    }
+
+    #[test]
+    fn side_question_tab_escape_also_closes_a_running_fork() {
+        let mut screen = SessionScreen::new_side_question("side?".into(), "btw: side".into());
+        let msg = key(&screen, KeyCode::Escape).expect("Escape maps");
+        assert!(matches!(msg, SessionMessage::Side(_)));
+        let effect = screen.update(msg);
+        assert!(matches!(effect, Some(SessionEffect::CloseSideQuestionTab)));
+        assert!(!screen.side.is_open());
+    }
+
+    #[test]
+    fn side_question_tab_swallows_keys_and_paste() {
+        let mut screen = SessionScreen::new_side_question("why?".into(), "btw: why".into());
+        assert!(matches!(
+            key(&screen, KeyCode::Char('x')),
+            Some(SessionMessage::Side(
+                side_question::SideQuestionMessage::Swallow
+            ))
+        ));
+        assert!(
+            screen.map_paste("typed").is_none(),
+            "paste cannot leak into the hidden composer"
+        );
+        assert_eq!(
+            screen
+                .side
+                .update_key(side_question::SideQuestionMessage::Dismiss),
+            Some(side_question::SideQuestionEffect::Cancel)
+        );
+    }
+
+    #[test]
+    fn a_closed_side_question_screen_ignores_late_events() {
+        let mut screen = SessionScreen::new_side_question("why?".into(), "btw: why".into());
+        let msg = key(&screen, KeyCode::Escape).expect("Escape maps");
+        screen.update(msg);
+        assert!(!screen.side.is_open());
+        // A straggler from the cancelled fork cannot repopulate the closed tab.
+        screen.update(SessionMessage::SideQuestion(SideQuestionEvent::Token {
+            content: "late".into(),
+        }));
+        assert!(!screen.side.is_open());
+        let buf = draw(&screen, 100, 24);
+        assert!(
+            !(0..buf.area().height).any(|y| row_text(&buf, y).contains("late")),
+            "the closed tab paints no straggler text"
+        );
+    }
+
+    #[test]
+    fn side_question_tab_renders_its_error() {
+        let mut screen = SessionScreen::new_side_question("why?".into(), "btw: why".into());
+        screen.update(SessionMessage::SideQuestion(SideQuestionEvent::Error {
+            error: "no active provider".into(),
+        }));
+        assert!(!screen.side.is_running());
+        let buf = draw(&screen, 100, 24);
+        let (_, header) = find_row(&buf, "Side question");
+        assert!(header.contains("error"), "header: {header:?}");
+        let (_, error) = find_row(&buf, "no active provider");
+        assert!(error.contains("no active provider"), "footer: {error:?}");
+    }
+
+    /// A permission ask in a side-question tab opens that tab's prompt first
+    /// (keys go to it, not the panel) and does not arm the main busy row.
+    #[test]
+    fn side_question_tab_routes_permission_keys_first_and_stays_idle() {
+        let mut screen = SessionScreen::new_side_question("why?".into(), "btw: why".into());
+        screen.update(SessionMessage::PermissionRequested {
+            id: 1,
+            description: "Read `secret.txt`".into(),
+            allow_session: true,
+            allow_dir: true,
+        });
+        assert_eq!(screen.busy_kind, BusyKind::Idle);
+        assert!(screen.status.is_none());
+        assert!(screen.permission.open);
+        let buf = draw(&screen, 100, 24);
+        find_row(&buf, "Permission required");
+        let msg = key(&screen, KeyCode::Char('y')).expect("allow key maps");
+        assert!(matches!(
+            msg,
+            SessionMessage::Permission(PermissionMessage::Allow)
+        ));
+        let effect = screen.update(msg);
+        assert!(matches!(
+            effect,
+            Some(SessionEffect::PermissionDecide { id: 1, .. })
+        ));
+        assert!(!screen.permission.open);
     }
 }
 

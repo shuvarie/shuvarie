@@ -56,7 +56,7 @@ use super::session_picker::{SessionPicker, SessionPickerEffect, SessionPickerMes
 use super::sidebar::SidebarMessage;
 use super::spinner::SpinnerKind;
 use super::sync_from::{SyncFromEffect, SyncFromMessage, SyncFromPicker};
-use super::tabs::{self, Staged, Tab, TabBarEntry, TabId};
+use super::tabs::{self, Staged, Tab, TabBarEntry, TabId, TabKind};
 use super::theme;
 use super::theme_picker::{ThemePicker, ThemePickerEffect, ThemePickerMessage};
 use super::title::{TitleEffect, TitleMessage, TitlePopup};
@@ -364,6 +364,10 @@ pub struct App {
     /// The next id to hand out. Ids are never reused, so a message still in
     /// flight for a closed tab can never land in its successor.
     next_tab_id: usize,
+    /// The next `/btw` fork id. Handed to the core with the side-question
+    /// command and carried by every side update and ask, so several forks can
+    /// run at once and each lands in its own tab.
+    next_side_id: u64,
     /// Set while a background tab's message is being applied: its state has been
     /// staged into the working slots, so `active` no longer describes what is
     /// there. Handlers that would act on app-wide UI — a picker, a popup — check
@@ -752,6 +756,7 @@ impl App {
             session: screen,
             tabs: vec![Tab {
                 id: first_tab,
+                kind: TabKind::Session,
                 root,
                 scene: None,
                 scenes: Vec::new(),
@@ -761,6 +766,7 @@ impl App {
             }],
             active: first_tab,
             next_tab_id: 1,
+            next_side_id: 0,
             staged_tab: None,
             ui,
             image_protocol,
@@ -949,7 +955,18 @@ impl App {
         self.staged_tab = Some(tab);
         let effect = self.update(msg);
         self.staged_tab = None;
-        self.restore(position, staged);
+        if self.tabs.iter().any(|candidate| candidate.id == tab) {
+            self.restore(position, staged);
+        } else {
+            // The staged tab closed itself while its state was in the working
+            // slots (a `/btw` tab's Escape): there is no slot left to hand the
+            // outer state back to, so put it in place directly.
+            self.session = staged.screen;
+            self.current_scene = staged.scene;
+            self.scene_entries = staged.scenes;
+            self.scene_default = staged.scene_default;
+            self.ctx.cmd_tx = staged.cmd_tx;
+        }
         effect
     }
 
@@ -994,6 +1011,7 @@ impl App {
         );
         self.tabs.push(Tab {
             id,
+            kind: TabKind::Session,
             root,
             scene: self.scene_default.clone(),
             // The new core re-reports its own set (`ScenesLoaded`) once its
@@ -1007,6 +1025,86 @@ impl App {
         id
     }
 
+    /// Adds a `/btw` side-question tab for fork `side_id` and makes it the
+    /// active tab. The tab shares the current tab's core (`ctx.cmd_tx`) — the
+    /// fork is a snapshot of that core's conversation, running on the same
+    /// model, permissions, sandbox, and MCP connections — and carries no core
+    /// of its own.
+    fn open_side_question_tab(&mut self, side_id: u64, question: &str) -> TabId {
+        let parent = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == self.active)
+            .map(|tab| match &tab.kind {
+                TabKind::Session => tab.id,
+                TabKind::SideQuestion { parent, .. } => *parent,
+            })
+            .unwrap_or(self.active);
+        let label = side_question_label(question);
+        let screen = SessionScreen::new_side_question(question.to_string(), label.clone());
+        let id = TabId::new(self.next_tab_id);
+        self.next_tab_id += 1;
+        let root = self.active_root();
+        self.tabs.push(Tab {
+            id,
+            kind: TabKind::SideQuestion {
+                id: side_id,
+                parent,
+                label,
+            },
+            root,
+            scene: self.current_scene.clone(),
+            scenes: self.scene_entries.clone(),
+            scene_default: self.scene_default.clone(),
+            cmd_tx: self.ctx.cmd_tx.clone(),
+            screen: Some(screen),
+        });
+        self.save_scroll();
+        self.set_active(id);
+        id
+    }
+
+    /// The tab showing the `/btw` fork `side_id`, if it is still open. Side
+    /// updates and asks are routed here by fork id rather than by the core
+    /// tab that carried them.
+    fn side_question_tab(&self, side_id: u64) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find_map(|tab| (tab.side_question_id() == Some(side_id)).then_some(tab.id))
+    }
+
+    /// Whether the tab on screen (or the one being applied for) is a `/btw`
+    /// side-question tab.
+    fn active_is_side_question(&self) -> bool {
+        let id = self.staged_tab.unwrap_or(self.active);
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(Tab::is_side_question)
+    }
+
+    /// Every tab that leaves with `id`: the tab itself, plus — when it is a
+    /// session tab — the side-question tabs that share its core.
+    fn closing_tab_ids(&self, id: TabId) -> std::collections::HashSet<TabId> {
+        let mut closing = std::collections::HashSet::new();
+        closing.insert(id);
+        if self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == id)
+            .is_some_and(|tab| !tab.is_side_question())
+        {
+            for tab in &self.tabs {
+                if let TabKind::SideQuestion { parent, .. } = &tab.kind
+                    && *parent == id
+                {
+                    closing.insert(tab.id);
+                }
+            }
+        }
+        closing
+    }
+
     /// Drops `id` from the strip, switching away first when it is the tab on
     /// screen. Its core is stopped by the render loop, which removes the App's
     /// sender here and then drops its own.
@@ -1014,22 +1112,32 @@ impl App {
         let Some(position) = self.tabs.iter().position(|tab| tab.id == id) else {
             return;
         };
-        if id == self.active {
-            // The loop refuses to close the last tab, so there is always a
-            // neighbour to hand the screen to. Leaving first matters: the App
-            // must not still be holding this tab's command sender when the loop
-            // stops its core.
-            let neighbour = if position + 1 < self.tabs.len() {
-                position + 1
-            } else {
-                position.saturating_sub(1)
-            };
+        let closing = self.closing_tab_ids(id);
+        // Cancel every side fork going away through its core sender before the
+        // tab is dropped (its sender is a clone of the parent core's).
+        for tab in &self.tabs {
+            if closing.contains(&tab.id)
+                && let Some(side_id) = tab.side_question_id()
+            {
+                let _ = tab
+                    .cmd_tx
+                    .try_send(shuvarie_core::Command::CancelSideQuestion { id: side_id });
+            }
+        }
+        if closing.contains(&self.active) {
+            // Hand the screen to a neighbour that is staying. Leaving first
+            // matters: the App must not still be holding a closing tab's
+            // command sender when the loop stops its core.
+            let next = (position + 1..self.tabs.len())
+                .chain((0..position).rev())
+                .map(|idx| self.tabs[idx].id)
+                .find(|candidate| !closing.contains(candidate));
             self.save_scroll();
-            if let Some(next) = self.tabs.get(neighbour).map(|tab| tab.id) {
+            if let Some(next) = next {
                 self.set_active(next);
             }
         }
-        self.tabs.retain(|tab| tab.id != id);
+        self.tabs.retain(|tab| !closing.contains(&tab.id));
     }
 
     /// The status-row state a newly built screen starts with (see
@@ -1053,7 +1161,9 @@ impl App {
     /// longer shows.
     fn send_all(&self, cmd: shuvarie_core::Command) {
         for tab in &self.tabs {
-            if tab.id != self.active {
+            // A `/btw` tab shares its parent's core, so the sender check keeps
+            // that core from receiving the same command twice.
+            if tab.id != self.active && !tab.cmd_tx.same_channel(&self.ctx.cmd_tx) {
                 let _ = tab.cmd_tx.try_send(cmd.clone());
             }
         }
@@ -1550,6 +1660,36 @@ impl App {
                     }
 
                     // App key event
+                    // A `/btw` side-question tab is read-only: only the tab
+                    // chords and quit stay app-level, and everything else
+                    // drives its side panel (or the prompt above it, which the
+                    // session screen routes first). The shared core is never
+                    // asked to start a session, switch scene, or open a picker
+                    // from a fork's tab.
+                    if self.active_is_side_question() {
+                        if key.kind == KeyEventKind::Press {
+                            if ctrl(&key) && key.code == KeyCode::Char('c') {
+                                return Some(AppMessage::RequestQuit);
+                            }
+                            if alt(&key) && self.tabs.len() > 1 {
+                                match key.code {
+                                    KeyCode::Left => {
+                                        return Some(AppMessage::CycleTab { forward: false });
+                                    }
+                                    KeyCode::Right => {
+                                        return Some(AppMessage::CycleTab { forward: true });
+                                    }
+                                    KeyCode::Char(digit @ '1'..='9') => {
+                                        return Some(AppMessage::GotoTab {
+                                            position: usize::from(digit as u8 - b'1'),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        return self.session.map_event(&key).map(AppMessage::Session);
+                    }
                     #[allow(clippy::single_match)]
                     match key.kind {
                         KeyEventKind::Press => match key.code {
@@ -1645,10 +1785,22 @@ impl App {
     /// events about the *user's* setup rather than a tab's agent stay app-wide
     /// (see [`core_event_is_global`]).
     fn map_core_event(&self, tab: TabId, event: CoreEvent) -> Option<AppMessage> {
-        let scoped = !core_event_is_global(&event);
-        let msg = self.map_core_message(tab, event)?;
+        // A `/btw` fork's updates and asks arrive on its parent core's stream
+        // but belong to the fork's own tab.
+        let side = match &event {
+            CoreEvent::SideQuestion { id, .. } => Some(*id),
+            CoreEvent::PermissionRequested { side: Some(id), .. }
+            | CoreEvent::PassphraseRequested { side: Some(id), .. } => Some(*id),
+            _ => None,
+        };
+        let target = match side {
+            Some(id) => self.side_question_tab(id)?,
+            None => tab,
+        };
+        let scoped = target != tab || !core_event_is_global(&event);
+        let msg = self.map_core_message(target, event)?;
         Some(if scoped {
-            AppMessage::for_tab(tab, msg)
+            AppMessage::for_tab(target, msg)
         } else {
             msg
         })
@@ -1694,6 +1846,9 @@ impl App {
             }
             CoreEvent::SessionTitleChanged { id, title } => {
                 Some(AppMessage::SessionTitleChanged { id, title })
+            }
+            CoreEvent::SideQuestion { event, .. } => {
+                Some(AppMessage::Session(SessionMessage::SideQuestion(event)))
             }
             CoreEvent::TokenReceived { content } => Some(AppMessage::Session(
                 SessionMessage::Chat(ChatMessage::TokenReceived { content }),
@@ -1981,6 +2136,7 @@ impl App {
             }
             CoreEvent::PermissionRequested {
                 id,
+                side: _,
                 description,
                 allow_session,
                 allow_dir,
@@ -1992,6 +2148,7 @@ impl App {
             })),
             CoreEvent::PassphraseRequested {
                 id,
+                side: _,
                 prompt,
                 command,
                 attempt,
@@ -3420,6 +3577,7 @@ impl App {
     pub fn active_spinners(&self) -> impl Iterator<Item = SpinnerKind> + '_ {
         let inline = self.session.is_busy()
             || self.session.chat.has_running_tool_blocks()
+            || self.session.side_question_running()
             || self.session.bash.running()
             || self.history_search.loading
             || self.session_picker.loading
@@ -3682,7 +3840,9 @@ impl App {
                 });
             }
             CommandAction::CloseTab => {
-                if self.tabs.len() < 2 {
+                let closing = self.closing_tab_ids(self.active);
+                let remaining = self.tabs.iter().any(|tab| !closing.contains(&tab.id));
+                if !remaining {
                     // The last tab is the app: closing it would leave nothing to
                     // draw, and `/quit` already means what the user meant.
                     self.session.update(SessionMessage::ShowError {
@@ -3754,6 +3914,28 @@ impl App {
                     });
                 } else {
                     self.ctx.send(shuvarie_core::Command::RestoreCompaction);
+                }
+            }
+            CommandAction::Btw => {
+                match args
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|question| !question.is_empty())
+                {
+                    Some(question) => {
+                        let side_id = self.next_side_id;
+                        self.next_side_id += 1;
+                        self.ctx.send(shuvarie_core::Command::SideQuestion {
+                            id: side_id,
+                            question: question.to_string(),
+                        });
+                        self.open_side_question_tab(side_id, question);
+                    }
+                    None => {
+                        self.session.update(SessionMessage::ShowError {
+                            error: "usage: /btw <question>".into(),
+                        });
+                    }
                 }
             }
             CommandAction::Reload => {
@@ -4022,6 +4204,18 @@ impl App {
             }
             SessionEffect::CancelStream => {
                 self.ctx.send(shuvarie_core::Command::CancelStream);
+                None
+            }
+            SessionEffect::CloseSideQuestionTab => {
+                let tab = self.staged_tab.unwrap_or(self.active);
+                if self
+                    .tabs
+                    .iter()
+                    .find(|candidate| candidate.id == tab)
+                    .is_some_and(Tab::is_side_question)
+                {
+                    self.close_tab(tab);
+                }
                 None
             }
             SessionEffect::RecallSteered { stacked } => {
@@ -4307,10 +4501,20 @@ impl App {
             .map(|(position, tab)| {
                 let active_screen = (tab.id == self.active).then_some(&self.session);
                 let screen = active_screen.or(tab.screen.as_ref());
+                let label = match &tab.kind {
+                    TabKind::Session => tabs::tab_label(screen, &tab.root),
+                    TabKind::SideQuestion { label, .. } => label.clone(),
+                };
+                let busy = match &tab.kind {
+                    TabKind::Session => screen.is_some_and(SessionScreen::is_busy),
+                    TabKind::SideQuestion { .. } => {
+                        screen.is_some_and(SessionScreen::side_question_running)
+                    }
+                };
                 TabBarEntry {
                     position,
-                    label: tabs::tab_label(screen, &tab.root),
-                    busy: screen.is_some_and(SessionScreen::is_busy),
+                    label,
+                    busy,
                     active: tab.id == self.active,
                 }
             })
@@ -4334,6 +4538,18 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let x = area.x + (area.width.saturating_sub(pop_w)) / 2;
     let y = area.y + (area.height.saturating_sub(pop_h)) / 2;
     Rect::new(x, y, pop_w, pop_h)
+}
+
+/// The tab label for a `/btw` side question: a one-line preview of the
+/// question, marked so it reads apart from the session tabs around it.
+fn side_question_label(question: &str) -> String {
+    const MAX_CHARS: usize = 24;
+    let flat: String = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut preview: String = flat.chars().take(MAX_CHARS).collect();
+    if flat.chars().count() > MAX_CHARS {
+        preview.push('…');
+    }
+    format!("btw: {preview}")
 }
 
 /// The overlay a welcome stage paints under: the interstitial pages own the
@@ -7945,5 +8161,402 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn btw_command_sends_the_side_question_and_bare_btw_explains_usage() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        let main_tab = app.tabs[0].id;
+
+        app.run_command(CommandAction::Btw, Some("  why is this failing?  ".into()));
+        let commands = take_commands(&mut rx);
+        let sent: Vec<(u64, String)> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                shuvarie_core::Command::SideQuestion { id, question } => {
+                    Some((*id, question.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            sent == vec![(0, "why is this failing?".to_string())],
+            "{commands:?}"
+        );
+        assert_eq!(app.tabs.len(), 2, "the side question opens in a new tab");
+        let side_tab = app.tabs[1].id;
+        assert_eq!(app.active, side_tab, "and the new tab is focused");
+        assert_eq!(
+            app.tabs[1].kind,
+            TabKind::SideQuestion {
+                id: 0,
+                parent: main_tab,
+                label: "btw: why is this failing?".into(),
+            }
+        );
+        assert!(app.session.is_side_question_tab());
+        assert!(
+            app.tabs[1].cmd_tx.same_channel(&app.tabs[0].cmd_tx),
+            "the side tab shares its parent's core"
+        );
+
+        app.run_command(CommandAction::Btw, None);
+        assert!(take_commands(&mut rx).is_empty(), "no question, no command");
+        assert_eq!(app.session.error.as_deref(), Some("usage: /btw <question>"));
+    }
+
+    #[test]
+    fn side_question_events_and_asks_are_routed_by_fork_id_to_their_own_tab() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        let main_tab = app.tabs[0].id;
+        app.run_command(CommandAction::Btw, Some("side?".into()));
+        let side_tab = app.tabs[1].id;
+        app.update(AppMessage::GotoTab { position: 0 });
+        assert_eq!(app.active, main_tab, "back on the main session");
+        let _ = take_commands(&mut rx);
+
+        // The side update arrives on the parent core's stream and lands in the
+        // fork's parked tab, not the main session the user is looking at.
+        let msg = app
+            .map_event(Event::Core {
+                tab: main_tab,
+                event: CoreEvent::SideQuestion {
+                    id: 0,
+                    event: shuvarie_core::SideQuestionEvent::Token {
+                        content: "side answer".into(),
+                    },
+                },
+            })
+            .expect("the side event maps");
+        assert!(matches!(
+            &msg,
+            AppMessage::Tab { tab, msg }
+                if *tab == side_tab
+                    && matches!(**msg, AppMessage::Session(SessionMessage::SideQuestion(_)))
+        ));
+        app.update(msg);
+        assert!(
+            app.tabs[1]
+                .screen
+                .as_ref()
+                .is_some_and(SessionScreen::side_question_open),
+            "a background tab keeps its own side-question panel"
+        );
+        assert!(
+            !app.session.side_question_open(),
+            "the active tab is untouched"
+        );
+
+        // A side permission ask carries the fork id and routes the same way;
+        // the main turn's own ask (side: None) stays on the main tab.
+        let msg = app
+            .map_event(Event::Core {
+                tab: main_tab,
+                event: CoreEvent::PermissionRequested {
+                    id: 3,
+                    side: Some(0),
+                    description: "Read `secret.txt`".into(),
+                    allow_session: true,
+                    allow_dir: false,
+                },
+            })
+            .expect("the side ask maps");
+        assert!(matches!(&msg, AppMessage::Tab { tab, .. } if *tab == side_tab));
+        app.update(msg);
+        assert!(app.tabs[1].screen.as_ref().unwrap().permission.open);
+        assert!(!app.session.permission.open, "the main screen stays clear");
+
+        let msg = app
+            .map_event(Event::Core {
+                tab: main_tab,
+                event: CoreEvent::PermissionRequested {
+                    id: 4,
+                    side: None,
+                    description: "Run `cargo test`".into(),
+                    allow_session: true,
+                    allow_dir: false,
+                },
+            })
+            .expect("the main ask maps");
+        assert!(matches!(&msg, AppMessage::Tab { tab, .. } if *tab == main_tab));
+
+        // An update for a fork that has no tab is dropped instead of landing
+        // in the main session.
+        assert!(
+            app.map_event(Event::Core {
+                tab: main_tab,
+                event: CoreEvent::SideQuestion {
+                    id: 99,
+                    event: shuvarie_core::SideQuestionEvent::Done,
+                },
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn escape_on_a_running_side_question_tab_closes_it_and_cancels_the_fork() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        let main_tab = app.tabs[0].id;
+        app.run_command(CommandAction::Btw, Some("side?".into()));
+        assert_eq!(app.tabs.len(), 2);
+        let _ = take_commands(&mut rx);
+
+        let key = termina::event::KeyEvent::new(KeyCode::Escape, termina::event::Modifiers::NONE);
+        let msg = app
+            .map_event(Event::Terminal(TermEvent::Key(key)))
+            .expect("Escape maps");
+        app.update(msg);
+        assert_eq!(app.tabs.len(), 1, "the side tab closes");
+        assert_eq!(app.active, main_tab, "and the main session is shown again");
+        assert!(!app.session.is_side_question_tab());
+        let commands = take_commands(&mut rx);
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, shuvarie_core::Command::CancelSideQuestion { id: 0 })),
+            "{commands:?}"
+        );
+        assert!(
+            app.map_event(Event::Core {
+                tab: main_tab,
+                event: CoreEvent::SideQuestion {
+                    id: 0,
+                    event: shuvarie_core::SideQuestionEvent::Done,
+                },
+            })
+            .is_none(),
+            "late events from the closed fork are dropped"
+        );
+    }
+
+    /// Each `/btw` gets its own tab with its own fork id, so several side
+    /// questions can run at once and each update lands on the right one.
+    #[test]
+    fn several_side_question_tabs_coexist_and_navigate() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        let main_tab = app.tabs[0].id;
+
+        app.run_command(CommandAction::Btw, Some("first?".into()));
+        let side1 = app.tabs[1].id;
+        app.update(AppMessage::GotoTab { position: 0 });
+        app.run_command(CommandAction::Btw, Some("second?".into()));
+        let side2 = app.tabs[2].id;
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs[1].side_question_id(), Some(0));
+        assert_eq!(app.tabs[2].side_question_id(), Some(1));
+        assert_eq!(app.active, side2);
+        let sent: Vec<(u64, String)> = take_commands(&mut rx)
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                shuvarie_core::Command::SideQuestion { id, question } => Some((id, question)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![(0, "first?".to_string()), (1, "second?".to_string())]
+        );
+        assert!(app.tabs.iter().all(|tab| tab.root == app.tabs[0].root));
+        assert!(
+            app.tabs[2].cmd_tx.same_channel(&app.tabs[0].cmd_tx),
+            "both forks share the main tab's core"
+        );
+
+        // While side2 is on screen, an update for side1 routes to side1's
+        // parked screen and leaves side2's fork running.
+        let msg = app
+            .map_event(Event::Core {
+                tab: main_tab,
+                event: CoreEvent::SideQuestion {
+                    id: 0,
+                    event: shuvarie_core::SideQuestionEvent::Token {
+                        content: "one".into(),
+                    },
+                },
+            })
+            .expect("maps");
+        assert!(matches!(&msg, AppMessage::Tab { tab, .. } if *tab == side1));
+        app.update(msg);
+        assert!(app.tabs[1].screen.as_ref().unwrap().side_question_running());
+        assert!(app.session.side_question_running());
+
+        // Closing side1 leaves side2 and the main tab alone.
+        app.update(AppMessage::GotoTab { position: 1 });
+        let key = termina::event::KeyEvent::new(KeyCode::Escape, termina::event::Modifiers::NONE);
+        let msg = app
+            .map_event(Event::Terminal(TermEvent::Key(key)))
+            .expect("Escape maps");
+        app.update(msg);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[0].id, main_tab);
+        assert_eq!(app.tabs[1].id, side2);
+        assert_eq!(app.active, side2, "the neighbour takes the screen");
+    }
+
+    /// A side-question tab is read-only: the app-level command menu, search,
+    /// and scene chords are not reachable from it (they share the parent core).
+    #[test]
+    fn side_question_tab_keeps_the_main_session_chords_out() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        let main_tab = app.tabs[0].id;
+        app.run_command(CommandAction::Btw, Some("side?".into()));
+        let side_tab = app.active;
+        let _ = take_commands(&mut rx);
+
+        let ctrl_m = termina::event::KeyEvent::new(KeyCode::Char('m'), Modifiers::CONTROL);
+        let msg = app
+            .map_event(Event::Terminal(TermEvent::Key(ctrl_m)))
+            .expect("the key maps to the side panel");
+        assert!(matches!(msg, AppMessage::Session(SessionMessage::Side(_))));
+        app.update(msg);
+        assert!(!app.command_menu.open, "no command menu on a side tab");
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(
+            app.map_event(Event::Core {
+                tab: main_tab,
+                event: CoreEvent::SessionStarted,
+            })
+            .is_some()
+        );
+
+        // Alt+Left still navigates back to the main session tab.
+        let alt_left = termina::event::KeyEvent::new(KeyCode::Left, Modifiers::ALT);
+        let msg = app
+            .map_event(Event::Terminal(TermEvent::Key(alt_left)))
+            .expect("Alt+Left maps while on a side tab");
+        assert!(matches!(msg, AppMessage::CycleTab { forward: false }));
+        app.update(msg);
+        assert_eq!(app.active, main_tab);
+        assert_ne!(app.active, side_tab);
+    }
+
+    /// Closing the main session tab while its side questions are open takes
+    /// them with it (they share its core), and refuses when nothing would
+    /// remain.
+    #[test]
+    fn closing_the_main_tab_closes_its_side_question_tabs() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        app.run_command(CommandAction::Btw, Some("side?".into()));
+        let main_tab = app.tabs[0].id;
+        app.update(AppMessage::GotoTab { position: 0 });
+        assert_eq!(app.active, main_tab);
+        let _ = take_commands(&mut rx);
+
+        // Only the main tab and its side tab exist: closing would leave none.
+        assert!(app.run_command(CommandAction::CloseTab, None).is_none());
+        assert_eq!(app.tabs.len(), 2);
+        assert!(
+            app.session
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("last tab"))
+        );
+
+        // With another session tab around, closing the main one closes its side
+        // tabs too and cancels their forks.
+        let (mut app, mut receivers) = app_with_tabs(2);
+        let first = app.tabs[0].id;
+        let second = app.tabs[1].id;
+        app.run_command(CommandAction::Btw, Some("side?".into()));
+        assert_eq!(app.tabs.len(), 3);
+        let side_tab = app.tabs[2].id;
+        app.update(AppMessage::GotoTab { position: 0 });
+        let _ = take_commands(&mut receivers[0]);
+        let effect = app.run_command(CommandAction::CloseTab, None);
+        assert!(matches!(effect, Some(AppEffect::CloseTab { id }) if id == first));
+        let _ = take_commands(&mut receivers[0]);
+        // The loop answers `TabClosed` after stopping the core; applying it here
+        // removes the main tab and its side tab together, cancelling the fork
+        // through the shared core on the way out.
+        app.update(AppMessage::TabClosed { id: first });
+        let commands = take_commands(&mut receivers[0]);
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, shuvarie_core::Command::CancelSideQuestion { id: 0 })),
+            "{commands:?}"
+        );
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].id, second);
+        assert_eq!(app.active, second);
+        assert!(app.tabs.iter().all(|tab| tab.id != side_tab));
+    }
+
+    #[test]
+    fn side_question_label_previews_one_line() {
+        assert_eq!(
+            side_question_label("  why is\nthis   failing?  "),
+            "btw: why is this failing?"
+        );
+        let long = "a".repeat(40);
+        let label = side_question_label(&long);
+        assert!(label.starts_with("btw: aaaa"), "{label}");
+        assert!(label.ends_with('…'), "{label}");
+    }
+
+    /// A background `/btw` tab that closes itself (its Escape routed through
+    /// `apply_to_tab`) must not leave the working slots holding a removed tab's
+    /// state: the active tab's screen, sender, and session come back intact.
+    #[test]
+    fn a_background_side_question_tab_closing_restores_the_active_tab() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        app.session.session_title = Some("main".into());
+        let main_tab = app.tabs[0].id;
+        app.run_command(CommandAction::Btw, Some("side?".into()));
+        let side_tab = app.tabs[1].id;
+        app.update(AppMessage::GotoTab { position: 0 });
+        let _ = take_commands(&mut rx);
+        assert_eq!(app.active, main_tab);
+
+        let effect = app.update(AppMessage::Tab {
+            tab: side_tab,
+            msg: Box::new(AppMessage::Session(SessionMessage::Side(
+                crate::tui::session::side_question::SideQuestionMessage::Dismiss,
+            ))),
+        });
+        assert!(
+            effect.is_none(),
+            "closing a side tab is carried out in the app loop"
+        );
+        assert_eq!(app.tabs.len(), 1, "the side tab is gone");
+        assert_eq!(app.active, main_tab);
+        assert_eq!(
+            app.session.session_title.as_deref(),
+            Some("main"),
+            "the working slots still hold the active tab"
+        );
+        assert!(
+            app.ctx.cmd_tx.same_channel(&app.tabs[0].cmd_tx),
+            "and its core sender"
+        );
+        assert!(
+            app.session_picker.active_id.is_none(),
+            "nothing of the removed tab's staging lingers"
+        );
+    }
+
+    /// A connection-scoped command reaches each core once even with `/btw`
+    /// tabs sharing a parent's core.
+    #[test]
+    fn global_commands_dedupe_shared_side_question_cores() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        app.run_command(CommandAction::Btw, Some("side?".into()));
+        app.update(AppMessage::GotoTab { position: 0 });
+        let _ = take_commands(&mut rx);
+        app.run_command(CommandAction::Reload, None);
+        let reloads = take_commands(&mut rx)
+            .into_iter()
+            .filter(|cmd| matches!(cmd, shuvarie_core::Command::Reload))
+            .count();
+        assert_eq!(reloads, 1, "the shared core gets one Reload, not two");
     }
 }

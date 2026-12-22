@@ -185,6 +185,10 @@ impl SessionGrants {
 pub struct PermissionRequest {
     pub description: String,
     pub scope: Option<AskScope>,
+    /// The `/btw` side-question fork that asked, when one did: the core
+    /// forwards the ask as a side-question event for that fork's tab, while
+    /// the permissions and grants stay the main session's.
+    pub side: Option<u64>,
     pub respond: oneshot::Sender<PermissionAnswer>,
 }
 
@@ -223,6 +227,9 @@ impl DenyCut {
 pub struct PermissionGate {
     tx: mpsc::Sender<PermissionRequest>,
     grants: SessionGrants,
+    /// The side-question fork this gate belongs to (`None` for the main
+    /// session's turn): tagged onto every ask it sends.
+    side: Option<u64>,
 }
 
 impl PermissionGate {
@@ -230,6 +237,18 @@ impl PermissionGate {
         Self {
             tx,
             grants: SessionGrants::default(),
+            side: None,
+        }
+    }
+
+    /// A gate for one `/btw` side-question fork: the same ask channel and
+    /// session grants (permission settings are shared), with its asks tagged
+    /// with the fork's id so the TUI shows them in that fork's tab.
+    pub fn tagged(&self, side: u64) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            grants: self.grants.clone(),
+            side: Some(side),
         }
     }
 
@@ -255,6 +274,7 @@ impl PermissionGate {
             .send(PermissionRequest {
                 description,
                 scope: scope.clone(),
+                side: self.side,
                 respond,
             })
             .await
@@ -806,6 +826,18 @@ impl Access {
     pub fn with_decisions(mut self, decisions: crate::decisions::SharedDecisions) -> Self {
         self.decisions = Some(decisions);
         self
+    }
+
+    /// A clone for one `/btw` side-question fork: the same permission rules,
+    /// ask channel, and session grants, but its own deny-cut signal and asks
+    /// tagged with `id`. A denial in the side run then cuts only that run,
+    /// never the main turn, and its prompts land in the fork's own tab.
+    pub fn for_side_question(&self, id: u64) -> Self {
+        Self {
+            deny_cut: DenyCut::default(),
+            gate: self.gate.tagged(id),
+            ..self.clone()
+        }
     }
 
     /// Clones the access for one tool, applying the scene's ask overlay: a

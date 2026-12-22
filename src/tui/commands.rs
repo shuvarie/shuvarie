@@ -40,6 +40,9 @@ pub enum CommandAction {
     /// Undo the newest compaction: the transcript was never rewritten, so this
     /// is a pointer write.
     Uncompact,
+    /// Ask a side question in a detached fork of the conversation: the main
+    /// turn keeps running and nothing from the fork is saved (`/btw <question>`).
+    Btw,
     Reload,
     McpServers,
     McpReconnect,
@@ -51,7 +54,7 @@ pub enum CommandAction {
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 34] = [
+    pub const ALL: [CommandAction; 35] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -78,6 +81,7 @@ impl CommandAction {
         CommandAction::Replay,
         CommandAction::Compact,
         CommandAction::Uncompact,
+        CommandAction::Btw,
         CommandAction::Reload,
         CommandAction::McpServers,
         CommandAction::McpReconnect,
@@ -116,6 +120,7 @@ impl CommandAction {
             CommandAction::Replay => "replay",
             CommandAction::Compact => "compact",
             CommandAction::Uncompact => "uncompact",
+            CommandAction::Btw => "btw",
             CommandAction::Reload => "reload",
             CommandAction::McpServers => "mcp",
             CommandAction::McpReconnect => "mcp-reconnect",
@@ -133,6 +138,7 @@ impl CommandAction {
         matches!(
             self,
             CommandAction::Attach
+                | CommandAction::Btw
                 | CommandAction::Compact
                 | CommandAction::EditTitle
                 | CommandAction::Export
@@ -331,6 +337,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "Uncompact context",
             "Undo the newest compaction; the full history comes back",
             CommandAction::Uncompact,
+        ),
+        CommandEntry::builtin(
+            "Side question",
+            "Ask a side question without interrupting the main turn (never saved)",
+            CommandAction::Btw,
         ),
         CommandEntry::builtin(
             "Reload skills",
@@ -861,6 +872,26 @@ mod tests {
                 args: Some("foo bar".into())
             })
         );
+    }
+
+    #[test]
+    fn parse_recognizes_btw_command() {
+        assert_eq!(
+            parse_command("/btw why is this failing?"),
+            Some(ParsedCommand {
+                action: CommandAction::Btw,
+                args: Some("why is this failing?".into())
+            })
+        );
+        assert_eq!(
+            parse_command(":BTW"),
+            Some(ParsedCommand {
+                action: CommandAction::Btw,
+                args: None
+            })
+        );
+        assert_eq!(parse_command("//btw why"), None);
+        assert_eq!(parse_command("::btw why"), None);
     }
 
     #[test]

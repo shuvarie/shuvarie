@@ -92,6 +92,22 @@ pub enum Command {
         attachments: Vec<String>,
         model: Option<String>,
     },
+    /// Ask a side question (`/btw <question>`): fork the active conversation
+    /// in memory and run one side turn on a copy of the history, leaving the
+    /// main session, its in-flight turn, and the database untouched. Nothing
+    /// the side run produces is written back. `id` is the fork's identity,
+    /// assigned by the TUI (which puts the fork in its own tab) and carried
+    /// by every [`crate::Event::SideQuestion`] update and by the fork's
+    /// permission/passphrase asks. Several forks may run at once.
+    SideQuestion {
+        id: u64,
+        question: String,
+    },
+    /// Stop the side question `id`, if it is still running. The side run never
+    /// persists anything, so stopping it needs no cleanup.
+    CancelSideQuestion {
+        id: u64,
+    },
     /// Switch the core into headless (non-interactive) mode, as `shuvarie run`
     /// does: the `question` tool is dropped from every turn's roster and the
     /// system preamble tells the model nobody can answer, so it picks the

@@ -36,6 +36,9 @@ impl TabId {
 /// it is not the active tab.
 pub struct Tab {
     pub id: TabId,
+    /// What the tab is: a full agent (with its own core task and session), or a
+    /// `/btw` side question (a detached fork sharing its parent tab's core).
+    pub kind: TabKind,
     /// The workspace this tab's core resolves every path against, and what its
     /// sidebar shows.
     pub root: PathBuf,
@@ -51,6 +54,48 @@ pub struct Tab {
     /// The tab's screen, parked while another tab is active. The active tab is
     /// staged into `App::session` instead, so its entry is `None`.
     pub screen: Option<SessionScreen>,
+}
+
+/// What kind of tab this is. A [`TabKind::SideQuestion`] tab has no core of its
+/// own: it shares its parent [`TabKind::Session`] tab's core, because the side
+/// question is a detached fork of that tab's conversation (same model,
+/// permissions, sandbox, and MCP connections) that only renders the fork's
+/// answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabKind {
+    /// A normal agent tab: its own core task, workspace, and session.
+    Session,
+    /// A `/btw` side question. `id` is the fork's identity (the core keys side
+    /// runs and their permission/passphrase asks by it), `parent` the session
+    /// tab whose core it shares, and `label` what the tab strip shows.
+    SideQuestion {
+        id: u64,
+        parent: TabId,
+        label: String,
+    },
+}
+
+impl TabKind {
+    pub fn is_side_question(&self) -> bool {
+        matches!(self, Self::SideQuestion { .. })
+    }
+
+    pub fn side_question_id(&self) -> Option<u64> {
+        match self {
+            Self::Session => None,
+            Self::SideQuestion { id, .. } => Some(*id),
+        }
+    }
+}
+
+impl Tab {
+    pub fn is_side_question(&self) -> bool {
+        self.kind.is_side_question()
+    }
+
+    pub fn side_question_id(&self) -> Option<u64> {
+        self.kind.side_question_id()
+    }
 }
 
 /// The per-tab state the App keeps in its working slots while that tab is

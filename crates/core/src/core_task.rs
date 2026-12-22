@@ -13,7 +13,7 @@ use shuvarie_llm::{ChatMsg, DeviceCodeHandler, FileChange, ProviderClient, Token
 use crate::command::Command;
 use crate::core_task::steer::SteerSignal;
 use crate::embeddings::{self, EmbeddingSetup};
-use crate::event::Event;
+use crate::event::{Event, SideQuestionEvent};
 use crate::passphrase::{PassphraseGate, PassphraseRequest};
 use crate::permissions::{
     Access, AskScope, DenyCut, PermissionAnswer, PermissionGate, PermissionRequest,
@@ -28,6 +28,21 @@ use shuvarie_config::{Connections, ProviderConfig, TitleConfig, TrustGrants};
 mod steer;
 #[cfg(test)]
 mod tests;
+
+/// A pending permission ask: the side-question fork that owns it (`None` for
+/// the main turn) and the responder the core answers through.
+type PendingPermission = (Option<u64>, oneshot::Sender<PermissionAnswer>);
+
+/// A pending GPG passphrase prompt: its side-question fork (`None` for the
+/// main turn) and the responder.
+type PendingPassphrase = (Option<u64>, oneshot::Sender<Option<String>>);
+
+/// One `/btw` side-question run: the control handle that asks the run to stop
+/// at its next boundary and the task forwarding its events.
+struct SideRun {
+    flow: shuvarie_llm::FlowControl,
+    task: tokio::task::JoinHandle<()>,
+}
 
 /// How a streamed turn ended, reported back to the run loop so it can decide
 /// whether to auto-continue after a context overflow.
@@ -251,6 +266,11 @@ struct CoreCtx {
     /// to stop at the next boundary, and only falls back to aborting the task
     /// when the run does not reach one.
     flow: Option<shuvarie_llm::FlowControl>,
+    /// The `/btw` side-question runs, keyed by the fork id the TUI assigned:
+    /// detached forks whose output goes only to their own tab. They never
+    /// touch `session`, `store`, `turn_state`, or `active_stream`, and several
+    /// may run at once (one per side-question tab).
+    side_runs: HashMap<u64, SideRun>,
     turn_state: Option<Arc<Mutex<TurnState>>>,
     /// Wall clock of the turn being dispatched: set when a new user turn is
     /// accepted ([`CoreCtx::start_user_turn`]) so the spawned turn's
@@ -346,14 +366,14 @@ pub async fn run(
     // the TUI as `Event::PermissionRequested`, resolved by
     // `Command::PermissionDecide`.
     let (permission_tx, mut permission_rx) = tokio::sync::mpsc::channel::<PermissionRequest>(8);
-    let mut pending_permissions: HashMap<u64, oneshot::Sender<PermissionAnswer>> = HashMap::new();
+    let mut pending_permissions: HashMap<u64, PendingPermission> = HashMap::new();
     let mut next_permission_id: u64 = 0;
 
     // GPG loopback passphrase prompts from `run_shell` children: forwarded to
     // the TUI as `Event::PassphraseRequested`, resolved by
     // `Command::PassphraseAnswer`.
     let (passphrase_tx, mut passphrase_rx) = tokio::sync::mpsc::channel::<PassphraseRequest>(8);
-    let mut pending_passphrases: HashMap<u64, oneshot::Sender<Option<String>>> = HashMap::new();
+    let mut pending_passphrases: HashMap<u64, PendingPassphrase> = HashMap::new();
     let mut next_passphrase_id: u64 = 0;
     // Decision models sit beside the completion path, not on it: compile the
     // configured decisions, the shell checks that consult them, and their own
@@ -534,6 +554,7 @@ pub async fn run(
         mcp,
         active_stream: None,
         flow: None,
+        side_runs: HashMap::new(),
         turn_state: None,
         turn_started: None,
         event_tx,
@@ -579,6 +600,7 @@ pub async fn run(
                     // dropped with the task. A turn already inside a terminal
                     // sequence is left to land — bounded, so a wedged worker
                     // cannot hold shutdown forever.
+                    stop_all_side_questions(&mut ctx).await;
                     let aborted = cut_running_stream(
                         &mut ctx,
                         &mut pending_questions,
@@ -951,6 +973,18 @@ pub async fn run(
                         turn_retries = 0;
                         ctx.active_stream = None;
                         ctx.start_user_turn(content, attachments, false, model).await;
+                    }
+                    Command::SideQuestion { id, question } => {
+                        ctx.start_side_question(id, question).await;
+                    }
+                    Command::CancelSideQuestion { id } => {
+                        stop_side_question(
+                            &mut ctx,
+                            id,
+                            &mut pending_permissions,
+                            &mut pending_passphrases,
+                        )
+                        .await;
                     }
                     Command::RunBash { command } => {
                         let id = next_bash_id;
@@ -1416,12 +1450,12 @@ pub async fn run(
                         }
                     }
                     Command::PermissionDecide { id, decision } => {
-                        if let Some(respond) = pending_permissions.remove(&id) {
+                        if let Some((_, respond)) = pending_permissions.remove(&id) {
                             let _ = respond.send(decision);
                         }
                     }
                     Command::PassphraseAnswer { id, passphrase } => {
-                        if let Some(respond) = pending_passphrases.remove(&id) {
+                        if let Some((_, respond)) = pending_passphrases.remove(&id) {
                             let _ = respond.send(passphrase);
                         }
                     }
@@ -1936,10 +1970,12 @@ pub async fn run(
                 let Some(req) = permission else { break };
                 let id = next_permission_id;
                 next_permission_id = next_permission_id.wrapping_add(1);
-                pending_permissions.insert(id, req.respond);
+                let side = req.side;
+                pending_permissions.insert(id, (side, req.respond));
                 let _ = ctx.event_tx
                     .send(Event::PermissionRequested {
                         id,
+                        side,
                         description: req.description,
                         allow_session: req.scope.is_some(),
                         allow_dir: matches!(&req.scope, Some(AskScope::Path(_))),
@@ -1950,10 +1986,12 @@ pub async fn run(
                 let Some(req) = passphrase else { break };
                 let id = next_passphrase_id;
                 next_passphrase_id = next_passphrase_id.wrapping_add(1);
-                pending_passphrases.insert(id, req.respond);
+                let side = req.side;
+                pending_passphrases.insert(id, (side, req.respond));
                 let _ = ctx.event_tx
                     .send(Event::PassphraseRequested {
                         id,
+                        side,
                         prompt: req.prompt,
                         command: req.command,
                         attempt: req.attempt,
@@ -2098,6 +2136,7 @@ pub async fn run(
         }
     }
 
+    stop_all_side_questions(&mut ctx).await;
     release_active_lock(&mut ctx).await;
 
     ctx.lsp.lock().await.shutdown_all().await;
@@ -2168,6 +2207,19 @@ a todo per step, keep exactly one in_progress while you work on it, and mark eac
 as it is finished. Start a new chapter when the work moves on to a new phase instead of \
 discarding a finished list. Todos are surfaced to the user in the chat pane and the sidebar, \
 so keep the list current.";
+
+/// Appended to the system preamble for a `/btw` side question. The fork shares
+/// the main model, permissions, sandbox, and MCP servers; staying read-only is
+/// an instruction on top of those controls, not a separate sandbox.
+const SIDE_QUESTION_PREAMBLE: &str = "\
+This is a side question asked through `/btw` while the main agent may be working. The \
+conversation above is a snapshot of the main conversation at the moment the question was \
+asked; the main agent continues separately and nothing you say is written back to it or saved. \
+You are answering the side question only. You may read files, search the code, and use the \
+other read-only context tools to answer. Stay read-only unless the user explicitly asks you to \
+make a change: do not edit files, change the workspace or external state, start subagents or \
+workflows, or schedule background tasks on your own. Finish with a direct answer to the side \
+question.";
 
 /// Appended to the system preamble in headless (`run`) mode, where the
 /// `question` tool is dropped from the roster and nobody can answer.
@@ -3073,6 +3125,19 @@ impl CoreCtx {
         &self,
         has_configured_tools: bool,
     ) -> Option<crate::tools::codemode::Wiring> {
+        self.codemode_wiring_with_store(
+            has_configured_tools,
+            std::sync::Arc::clone(&self.codemode_store),
+        )
+    }
+
+    /// [`Self::codemode_wiring`] over an explicit script store: the main turn
+    /// shares the session's store, while a side question gets its own fork.
+    fn codemode_wiring_with_store(
+        &self,
+        has_configured_tools: bool,
+        store: std::sync::Arc<shuvarie_codemode::Store>,
+    ) -> Option<crate::tools::codemode::Wiring> {
         let config = &self.config.codemode;
         // `auto` only offers the tool when this turn has configured sources for
         // it to orchestrate; `on`/`off` ignore the roster.
@@ -3105,8 +3170,228 @@ impl CoreCtx {
             // read where the script's own calls are gated (`install`), so the
             // model's direct access to them is untouched.
             tool_scene: crate::scenes::ToolScene::build(Some(&config.tools)),
-            store: std::sync::Arc::clone(&self.codemode_store),
+            store,
         })
+    }
+
+    async fn side_question_error(&self, id: u64, error: String) {
+        let _ = self
+            .event_tx
+            .send(Event::SideQuestion {
+                id,
+                event: SideQuestionEvent::Error { error },
+            })
+            .await;
+    }
+
+    /// Start a `/btw` side question: fork the active conversation in memory
+    /// and run one detached agentic turn on it. Nothing here touches the main
+    /// session's messages, `turn_state`, `active_stream`, or the store; the
+    /// side run's events go out as [`Event::SideQuestion`] under `id` for the
+    /// TUI's side-question tab. Several forks may run at once.
+    async fn start_side_question(&mut self, id: u64, question: String) {
+        let _ = self
+            .event_tx
+            .send(Event::SideQuestion {
+                id,
+                event: SideQuestionEvent::Started {
+                    question: question.clone(),
+                },
+            })
+            .await;
+        let Some(active) = self.connections.active.clone() else {
+            self.side_question_error(id, "no active provider".into())
+                .await;
+            return;
+        };
+        let provider_name = active.provider;
+        let Some(model) = active.model else {
+            self.side_question_error(id, "no active model".into()).await;
+            return;
+        };
+        let client = match client_for(
+            &mut self.clients,
+            &mut self.connections,
+            &self.event_tx,
+            &provider_name,
+        ) {
+            Ok(client) => client.clone(),
+            Err(error) => {
+                self.side_question_error(id, error).await;
+                return;
+            }
+        };
+        // The fork: a snapshot of the active path, with the in-flight turn's
+        // pending prompt included when there is one. The main session keeps
+        // running independently.
+        let (mut prior, stored_scene, todo_records, seed_usage) = match &self.session {
+            Some(s) => {
+                let guard = s.lock().await;
+                let end = guard.messages.len();
+                (
+                    guard.history_for_send_until(end),
+                    guard.scene.clone(),
+                    guard.tool_records.clone(),
+                    guard.last_usage,
+                )
+            }
+            None => (Vec::new(), None, Vec::new(), None),
+        };
+        let scene = crate::scenes::Scene::resolve(&self.scenes, stored_scene.as_deref());
+        let agents_md = crate::context::load_agents_md(&self.workspace_root, &self.trust);
+        let agents_budget = agents_md.remaining_budget();
+        let loaded_context = agents_md.merged(crate::context::load_context_dir(
+            &self.workspace_root,
+            agents_budget,
+            &self.trust,
+        ));
+        let base = match scene.prelude() {
+            Some(prelude) => match self.skills.preamble_section() {
+                Some(section) => format!("{prelude}\n\n{section}"),
+                None => prelude.to_string(),
+            },
+            None => match self.skills.preamble_section() {
+                Some(section) => format!("{AGENT_PREAMBLE}\n\n{section}"),
+                None => AGENT_PREAMBLE.to_string(),
+            },
+        };
+        let base = format!("{base}\n\n{SIDE_QUESTION_PREAMBLE}");
+        // A side question never parks on the `question` tool: it is a one-shot
+        // answer, and the main turn's prompt stays the only one the user is
+        // expected to answer. Everything else keeps the main turn's controls.
+        let passphrase_gate =
+            (!self.headless).then(|| PassphraseGate::new(self.passphrase_tx.clone()).tagged(id));
+        let (shell_tx, shell_rx) = tokio::sync::mpsc::channel::<crate::tools::ShellChunk>(64);
+        let file_locks = crate::tools::FileLocks::new();
+        let tool_scene = scene.tools();
+        let mcp_roster = {
+            let mut manager = self.mcp.lock().await;
+            for name in manager.specs().keys().cloned().collect::<Vec<_>>() {
+                let _ = manager.ensure_connected(&name).await;
+            }
+            manager.roster()
+        };
+        let providers = crate::catalog::providers();
+        let catalog_provider = self
+            .connections
+            .providers
+            .get(&provider_name)
+            .and_then(|pc| pc.catalog_id())
+            .and_then(|id| crate::catalog::find_provider(&providers, id))
+            .cloned();
+        let catalog_model = catalog_provider
+            .as_ref()
+            .and_then(|p| crate::catalog::find_model(p, &model));
+        let accepts_tool_images =
+            crate::attachments::supports_images(client.provider_type(), catalog_model);
+        let has_configured_tools = !self.config.tools.tools.is_empty()
+            || mcp_roster.values().any(|roster| !roster.is_empty());
+        let codemode = self.codemode_wiring_with_store(
+            has_configured_tools,
+            std::sync::Arc::new(shuvarie_codemode::Store::new()),
+        );
+        let web_search_config = self.config.tools.effective_web_search();
+        let web_search = web_search_config.as_ref();
+        let base = preamble_notes(
+            base,
+            web_search.is_some(),
+            self.headless,
+            codemode.as_ref().map(|wiring| wiring.mode),
+        );
+        let preamble = crate::context::build_preamble(&base, &loaded_context);
+        // A separate deny-cut keeps a permission denial in the side run from
+        // cutting the main turn (and the main turn's denials from cutting it);
+        // the fork's asks carry its id so their prompts land in its tab.
+        let side_access = self.access.for_side_question(id);
+        let side_cut = side_access.turn_cut().clone();
+        side_cut.reset();
+        let todo_state = crate::tools::todos::TodoState::from_records(&todo_records);
+        let settings = crate::attachments::AttachmentSettings::from(&self.config.attachments);
+        let tools = crate::tools::all_tools(
+            self.lsp.clone(),
+            file_locks.clone(),
+            crate::tools::ReadCache::new(),
+            self.max_output_chars,
+            self.max_output_bytes,
+            None,
+            passphrase_gate.clone(),
+            side_access.clone(),
+            crate::tools::ShellOutputTx::new(shell_tx.clone()),
+            self.shell.clone(),
+            todo_state,
+            &tool_scene,
+            web_search,
+            &settings,
+            accepts_tool_images,
+            &self.skills,
+            &self.config.tools.tools,
+            Some(&self.mcp),
+            &mcp_roster,
+            codemode,
+        );
+        if let Err(error) = crate::attachments::prepare_for_send(
+            &mut prior,
+            &[],
+            &model,
+            accepts_tool_images,
+            &settings,
+        ) {
+            self.side_question_error(id, error).await;
+            return;
+        }
+        let blobs = crate::attachments::collect_blobs(&mut self.store, &prior, &[]).await;
+        let prior = crate::scenes::inject_history(&scene, &prior, Some(&question), false);
+        let budget = context_budget(&self.config, catalog_provider.as_ref(), &model)
+            .map(|b| b.preamble(shuvarie_llm::estimate_text_tokens(&preamble)));
+        let crate::agents::SubagentSet { subagent, usage: _ } = crate::agents::build_subagent(
+            client.clone(),
+            &model,
+            self.lsp.clone(),
+            file_locks,
+            self.worker_turns,
+            self.max_output_chars,
+            self.max_output_bytes,
+            budget,
+            crate::tools::ShellOutputTx::new(shell_tx),
+            self.shell.clone(),
+            side_access,
+            passphrase_gate,
+            &scene,
+            web_search,
+            &settings,
+            accepts_tool_images,
+            &self.skills,
+        );
+        let tool_concurrency = scene.tool_concurrency();
+        let prompt = ChatMsg::user(question);
+        let turn_spec = shuvarie_llm::TurnSpec {
+            max_turns: Some(self.manager_turns),
+            ..shuvarie_llm::TurnSpec::new()
+        };
+        let controlled = client
+            .stream_controlled(
+                &model,
+                Some(&preamble),
+                &prompt,
+                &prior,
+                &blobs,
+                tools,
+                subagent,
+                shuvarie_llm::TurnSettings {
+                    spec: turn_spec,
+                    context_budget: budget,
+                    seed_usage,
+                    tool_concurrency,
+                },
+            )
+            .await;
+        let flow = controlled.control;
+        let stream = merge_turn_channels(controlled.stream, shell_rx);
+        let tx = self.event_tx.clone();
+        let task = tokio::spawn(async move {
+            stream_side_question_to_events(id, stream, tx, tool_concurrency, side_cut).await;
+        });
+        self.side_runs.insert(id, SideRun { flow, task });
     }
 
     /// Persist and start streaming a new user turn: an accepted `SendMessage`
@@ -3957,6 +4242,37 @@ async fn stream_busy(active_stream: &Option<AbortHandle>, event_tx: &Sender<Even
     false
 }
 
+/// Stop one `/btw` side-question run and dismiss any asks it left pending.
+/// The side run never persists anything, so aborting it outright is safe:
+/// there is no row to settle and no partial to write.
+async fn stop_side_question(
+    ctx: &mut CoreCtx,
+    id: u64,
+    pending_permissions: &mut HashMap<u64, PendingPermission>,
+    pending_passphrases: &mut HashMap<u64, PendingPassphrase>,
+) {
+    pending_permissions.retain(|_, (side, _)| *side != Some(id));
+    pending_passphrases.retain(|_, (side, _)| *side != Some(id));
+    if let Some(run) = ctx.side_runs.remove(&id) {
+        run.flow.cancel();
+        run.task.abort();
+        let _ = run.task.await;
+    }
+}
+
+/// Stop every `/btw` side-question run (shutdown): the core is going away and
+/// no side tab can outlive it.
+async fn stop_all_side_questions(ctx: &mut CoreCtx) {
+    let runs: Vec<SideRun> = ctx.side_runs.drain().map(|(_, run)| run).collect();
+    for run in &runs {
+        run.flow.cancel();
+        run.task.abort();
+    }
+    for run in runs {
+        let _ = run.task.await;
+    }
+}
+
 /// Cut the running stream and settle its in-flight state: persist the
 /// partial turn as interrupted, dismiss pending asks, and surface the
 /// cancellation. Returns `true` when a running stream was cut (the caller
@@ -3966,8 +4282,8 @@ async fn stream_busy(active_stream: &Option<AbortHandle>, event_tx: &Sender<Even
 async fn cut_running_stream(
     ctx: &mut CoreCtx,
     pending_questions: &mut HashMap<u64, oneshot::Sender<AnswerResponse>>,
-    pending_permissions: &mut HashMap<u64, oneshot::Sender<PermissionAnswer>>,
-    pending_passphrases: &mut HashMap<u64, oneshot::Sender<Option<String>>>,
+    pending_permissions: &mut HashMap<u64, PendingPermission>,
+    pending_passphrases: &mut HashMap<u64, PendingPassphrase>,
 ) -> bool {
     let Some(handle) = ctx.active_stream.take() else {
         return false;
@@ -4040,17 +4356,13 @@ fn dismiss_pending_questions(
 
 /// Settle all pending permission asks as denied (dropping the responder makes
 /// the awaiting tool error out with a user-denied message).
-fn dismiss_pending_permissions(
-    pending_permissions: &mut HashMap<u64, oneshot::Sender<PermissionAnswer>>,
-) {
+fn dismiss_pending_permissions(pending_permissions: &mut HashMap<u64, PendingPermission>) {
     pending_permissions.clear();
 }
 
 /// Settle all pending GPG passphrase prompts as cancelled (dropping the
 /// responder makes the terminal driver interrupt its command).
-fn dismiss_pending_passphrases(
-    pending_passphrases: &mut HashMap<u64, oneshot::Sender<Option<String>>>,
-) {
+fn dismiss_pending_passphrases(pending_passphrases: &mut HashMap<u64, PendingPassphrase>) {
     pending_passphrases.clear();
 }
 
@@ -4214,6 +4526,318 @@ fn merge_turn_channels(
         ))
     });
     Box::pin(futures_util::stream::select_all([stream, Box::pin(chunks)]))
+}
+
+/// Reset a promoted side-question call's timer: the wait in the concurrency
+/// queue is not time the call spent running.
+fn restart_side_pending_clock(
+    call: &QueuedCall,
+    pending_tool_args: &mut HashMap<String, PendingTool>,
+    pending_subagent_tools: &mut HashMap<String, PendingTool>,
+    pending_subagents: &mut HashMap<String, PendingSubagent>,
+) {
+    let now = std::time::Instant::now();
+    for pending in [
+        pending_tool_args.get_mut(&call.call_id),
+        pending_subagent_tools.get_mut(&call.call_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        pending.started = now;
+    }
+    if let Some(pending) = pending_subagents.get_mut(&call.call_id) {
+        pending.started = now;
+    }
+}
+
+/// Forward one `/btw` side-question stream to the TUI as
+/// [`Event::SideQuestion`]. This is the main turn loop's event mapping without
+/// any persistence, session mutation, usage accounting, or compaction: a side
+/// question is a detached fork whose only output is the panel.
+async fn stream_side_question_to_events(
+    id: u64,
+    mut stream: shuvarie_llm::StreamStream,
+    event_tx: Sender<Event>,
+    tool_concurrency: usize,
+    deny_cut: crate::permissions::DenyCut,
+) {
+    use futures_util::StreamExt;
+
+    let mut pending_tool_args: HashMap<String, PendingTool> = HashMap::new();
+    let mut pending_subagent_tools: HashMap<String, PendingTool> = HashMap::new();
+    let mut pending_subagents: HashMap<String, PendingSubagent> = HashMap::new();
+    let mut tool_gate = ToolGate::new(tool_concurrency);
+    let mut streamed_text = false;
+    let mut done = false;
+
+    while let Some(item) = stream.next().await {
+        match item {
+            shuvarie_llm::StreamItem::Delta { text, parent } if !text.is_empty() => {
+                if parent.is_none() {
+                    streamed_text = true;
+                }
+                let event = match parent {
+                    Some(parent) => SideQuestionEvent::SubagentText { parent, text },
+                    None => SideQuestionEvent::Token { content: text },
+                };
+                let _ = event_tx.send(Event::SideQuestion { id, event }).await;
+            }
+            shuvarie_llm::StreamItem::Delta { .. } => {}
+            shuvarie_llm::StreamItem::Reasoning { text, parent } if !text.is_empty() => {
+                let event = match parent {
+                    Some(parent) => SideQuestionEvent::SubagentReasoning { parent, text },
+                    None => SideQuestionEvent::Reasoning { content: text },
+                };
+                let _ = event_tx.send(Event::SideQuestion { id, event }).await;
+            }
+            shuvarie_llm::StreamItem::Reasoning { .. } => {}
+            shuvarie_llm::StreamItem::ToolStart {
+                name,
+                args,
+                parent,
+                call_id,
+            } => {
+                let started = std::time::Instant::now();
+                let args_json = args.to_string();
+                let waiting = match &parent {
+                    Some(parent) => {
+                        pending_subagent_tools.insert(
+                            call_id.clone(),
+                            PendingTool {
+                                name: name.clone(),
+                                parent: Some(parent.clone()),
+                                args_json,
+                                started,
+                            },
+                        );
+                        !tool_gate.start(
+                            ToolBatch::Subagent(parent.clone()),
+                            QueuedCall {
+                                call_id: call_id.clone(),
+                                name: name.clone(),
+                                parent: Some(parent.clone()),
+                            },
+                        )
+                    }
+                    None => {
+                        pending_tool_args.insert(
+                            call_id.clone(),
+                            PendingTool {
+                                name: name.clone(),
+                                parent: None,
+                                args_json,
+                                started,
+                            },
+                        );
+                        !tool_gate.start(
+                            ToolBatch::Manager,
+                            QueuedCall {
+                                call_id: call_id.clone(),
+                                name: name.clone(),
+                                parent: None,
+                            },
+                        )
+                    }
+                };
+                let _ = event_tx
+                    .send(Event::SideQuestion {
+                        id,
+                        event: SideQuestionEvent::ToolStarted {
+                            name,
+                            args,
+                            parent,
+                            call_id,
+                            waiting,
+                        },
+                    })
+                    .await;
+            }
+            shuvarie_llm::StreamItem::ToolResult {
+                name,
+                output,
+                ok,
+                parent,
+                file_change,
+                streams,
+                call_id,
+            } => {
+                let duration_ms = if parent.is_some() {
+                    pending_subagent_tools
+                        .remove(&call_id)
+                        .map(|pending| pending.started.elapsed().as_millis() as u64)
+                        .unwrap_or_default()
+                } else if name == shuvarie_llm::SUBAGENT_TOOL_NAME {
+                    pending_subagents
+                        .remove(&call_id)
+                        .map(|pending| pending.started.elapsed().as_millis() as u64)
+                        .unwrap_or_default()
+                } else {
+                    pending_tool_args
+                        .remove(&call_id)
+                        .map(|pending| pending.started.elapsed().as_millis() as u64)
+                        .unwrap_or_default()
+                };
+                let batch = match &parent {
+                    Some(parent) => ToolBatch::Subagent(parent.clone()),
+                    None => ToolBatch::Manager,
+                };
+                let promoted = tool_gate.settle(batch, &call_id);
+                let event = if parent.is_none() && name == shuvarie_llm::SUBAGENT_TOOL_NAME {
+                    SideQuestionEvent::SubagentFinished {
+                        ok,
+                        output,
+                        duration_ms,
+                        call_id: call_id.clone(),
+                    }
+                } else {
+                    SideQuestionEvent::ToolFinished {
+                        name: name.clone(),
+                        ok,
+                        output,
+                        parent,
+                        file_change,
+                        streams,
+                        duration_ms,
+                        call_id: call_id.clone(),
+                    }
+                };
+                let _ = event_tx.send(Event::SideQuestion { id, event }).await;
+                if let Some(call) = promoted {
+                    restart_side_pending_clock(
+                        &call,
+                        &mut pending_tool_args,
+                        &mut pending_subagent_tools,
+                        &mut pending_subagents,
+                    );
+                    let _ = event_tx
+                        .send(Event::SideQuestion {
+                            id,
+                            event: SideQuestionEvent::ToolRunning {
+                                name: call.name,
+                                parent: call.parent,
+                                call_id: call.call_id,
+                            },
+                        })
+                        .await;
+                }
+            }
+            shuvarie_llm::StreamItem::SubagentStart {
+                instruction,
+                call_id,
+            } => {
+                let started = std::time::Instant::now();
+                let args_json = serde_json::json!({ "instruction": instruction }).to_string();
+                pending_subagents.insert(call_id.clone(), PendingSubagent { args_json, started });
+                let waiting = !tool_gate.start(
+                    ToolBatch::Manager,
+                    QueuedCall {
+                        call_id: call_id.clone(),
+                        name: shuvarie_llm::SUBAGENT_TOOL_NAME.to_string(),
+                        parent: None,
+                    },
+                );
+                let _ = event_tx
+                    .send(Event::SideQuestion {
+                        id,
+                        event: SideQuestionEvent::SubagentStarted {
+                            instruction,
+                            call_id,
+                            waiting,
+                        },
+                    })
+                    .await;
+            }
+            shuvarie_llm::StreamItem::ShellOutput {
+                parent,
+                command,
+                stdout,
+                stderr,
+            } => {
+                let call_id = resolve_shell_call(
+                    &parent,
+                    &command,
+                    &pending_tool_args,
+                    &pending_subagent_tools,
+                );
+                let _ = event_tx
+                    .send(Event::SideQuestion {
+                        id,
+                        event: SideQuestionEvent::ToolOutput {
+                            tool: "run_shell".to_string(),
+                            parent,
+                            call_id,
+                            stdout,
+                            stderr,
+                        },
+                    })
+                    .await;
+            }
+            shuvarie_llm::StreamItem::Usage { .. } => {}
+            shuvarie_llm::StreamItem::Done { text, .. } => {
+                // A provider that reports its reply only in the final item
+                // still reaches the panel: the fork has no persisted row to
+                // fall back on.
+                if !streamed_text && !text.is_empty() {
+                    streamed_text = true;
+                    let _ = event_tx
+                        .send(Event::SideQuestion {
+                            id,
+                            event: SideQuestionEvent::Token { content: text },
+                        })
+                        .await;
+                }
+                done = true;
+            }
+            shuvarie_llm::StreamItem::Cancelled { .. } => {
+                let _ = event_tx
+                    .send(Event::SideQuestion {
+                        id,
+                        event: SideQuestionEvent::Cancelled,
+                    })
+                    .await;
+                return;
+            }
+            shuvarie_llm::StreamItem::Error { message, .. } => {
+                let _ = event_tx
+                    .send(Event::SideQuestion {
+                        id,
+                        event: SideQuestionEvent::Error { error: message },
+                    })
+                    .await;
+                return;
+            }
+            shuvarie_llm::StreamItem::Overflow => {
+                let _ = event_tx
+                    .send(Event::SideQuestion {
+                        id,
+                        event: SideQuestionEvent::Error {
+                            error: "side question exceeded the context budget".into(),
+                        },
+                    })
+                    .await;
+                return;
+            }
+        }
+        if deny_cut.is_set() {
+            deny_cut.take();
+            let _ = event_tx
+                .send(Event::SideQuestion {
+                    id,
+                    event: SideQuestionEvent::Cancelled,
+                })
+                .await;
+            return;
+        }
+    }
+    if done {
+        let _ = event_tx
+            .send(Event::SideQuestion {
+                id,
+                event: SideQuestionEvent::Done,
+            })
+            .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

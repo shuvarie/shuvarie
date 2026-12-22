@@ -28,6 +28,9 @@ pub const MAX_PASSPHRASE_ATTEMPTS: usize = 3;
 pub struct PassphraseRequest {
     pub prompt: String,
     pub command: String,
+    /// The `/btw` side-question fork that asked, when one did: the core
+    /// forwards the prompt as a side-question event for that fork's tab.
+    pub side: Option<u64>,
     /// 1-based attempt number for the command run: bumped when the command is
     /// re-run after gpg rejected the previous passphrase.
     pub attempt: usize,
@@ -42,6 +45,9 @@ pub struct PassphraseGate {
     tx: mpsc::Sender<PassphraseRequest>,
     attempt: usize,
     max_attempts: usize,
+    /// The side-question fork this gate belongs to (`None` for the main
+    /// session's turn): tagged onto every prompt it sends.
+    side: Option<u64>,
     /// Prompts on this gate that were answered with a passphrase (cancelled or
     /// dismissed prompts do not count). Each attempt gets its own count so the
     /// runner can tell whether a passphrase was supplied before retrying.
@@ -54,6 +60,20 @@ impl PassphraseGate {
             tx,
             attempt: 1,
             max_attempts: 1,
+            side: None,
+            answers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// A gate for one `/btw` side-question fork: the same prompt channel, with
+    /// its prompts tagged with the fork's id so the TUI shows them in that
+    /// fork's tab.
+    pub fn tagged(&self, side: u64) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            attempt: 1,
+            max_attempts: 1,
+            side: Some(side),
             answers: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -66,6 +86,7 @@ impl PassphraseGate {
             tx: self.tx.clone(),
             attempt,
             max_attempts,
+            side: self.side,
             answers: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -84,6 +105,7 @@ impl PassphraseGate {
             .send(PassphraseRequest {
                 prompt,
                 command,
+                side: self.side,
                 attempt: self.attempt,
                 max_attempts: self.max_attempts,
                 respond,

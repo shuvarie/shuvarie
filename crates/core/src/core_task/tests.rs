@@ -3274,6 +3274,7 @@ async fn resume_ctx(store: Store, session: Session) -> (CoreCtx, Receiver<Event>
         mcp: crate::mcp_manager::mcp_manager(&config.tools.mcp),
         active_stream: None,
         flow: None,
+        side_runs: HashMap::new(),
         turn_state: None,
         turn_started: None,
         event_tx,
@@ -4306,4 +4307,343 @@ fn saving_a_config_edit_never_writes_the_builtin_permissions() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("theme"), "{text}");
     assert!(!text.contains("permissions"), "{text}");
+}
+
+fn side_stream(items: Vec<StreamItem>) -> shuvarie_llm::StreamStream {
+    Box::pin(futures_util::stream::iter(items))
+}
+
+async fn collect_side_events(items: Vec<StreamItem>) -> Vec<crate::event::SideQuestionEvent> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(64);
+    stream_side_question_to_events(
+        7,
+        side_stream(items),
+        tx,
+        2,
+        crate::permissions::DenyCut::default(),
+    )
+    .await;
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            Event::SideQuestion { id, event } => {
+                assert_eq!(id, 7, "the fork's id rides every side event");
+                out.push(event);
+            }
+            other => panic!("side stream must emit only SideQuestion events, got {other:?}"),
+        }
+    }
+    out
+}
+
+/// A side-question stream mirrors the main turn's tool, subagent, reasoning
+/// and text events, but every event rides `Event::SideQuestion`: the side run
+/// has no path to the main chat, its busy status, usage, or the store.
+#[tokio::test]
+async fn side_question_stream_maps_tools_and_subagents() {
+    use crate::event::SideQuestionEvent;
+
+    let events = collect_side_events(vec![
+        StreamItem::Delta {
+            text: "looking".into(),
+            parent: None,
+        },
+        StreamItem::Reasoning {
+            text: "hmm".into(),
+            parent: None,
+        },
+        StreamItem::ToolStart {
+            name: "read_file".into(),
+            args: serde_json::json!({ "path": "a.rs" }),
+            parent: None,
+            call_id: "c1".into(),
+        },
+        StreamItem::ToolResult {
+            name: "read_file".into(),
+            output: "ok".into(),
+            ok: true,
+            parent: None,
+            file_change: None,
+            streams: None,
+            call_id: "c1".into(),
+        },
+        StreamItem::SubagentStart {
+            instruction: "check".into(),
+            call_id: "s1".into(),
+        },
+        StreamItem::Delta {
+            text: "working".into(),
+            parent: Some("s1".into()),
+        },
+        StreamItem::Reasoning {
+            text: "why".into(),
+            parent: Some("s1".into()),
+        },
+        StreamItem::ToolStart {
+            name: "grep".into(),
+            args: serde_json::json!({}),
+            parent: Some("s1".into()),
+            call_id: "inner".into(),
+        },
+        StreamItem::ToolResult {
+            name: "grep".into(),
+            output: "hit".into(),
+            ok: true,
+            parent: Some("s1".into()),
+            file_change: None,
+            streams: None,
+            call_id: "inner".into(),
+        },
+        StreamItem::ToolResult {
+            name: "subagent".into(),
+            output: "report".into(),
+            ok: true,
+            parent: None,
+            file_change: None,
+            streams: None,
+            call_id: "s1".into(),
+        },
+        StreamItem::Done {
+            text: "done".into(),
+            usage: TokenUsage::default(),
+        },
+    ])
+    .await;
+
+    let mut iter = events.iter();
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::Token { content }) if content == "looking"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::Reasoning { content }) if content == "hmm"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::ToolStarted { name, parent: None, call_id, waiting: false, .. })
+            if name == "read_file" && call_id == "c1"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::ToolFinished { name, ok: true, parent: None, call_id, .. })
+            if name == "read_file" && call_id == "c1"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::SubagentStarted { instruction, call_id, waiting: false })
+            if instruction == "check" && call_id == "s1"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::SubagentText { parent, text })
+            if parent == "s1" && text == "working"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::SubagentReasoning { parent, text })
+            if parent == "s1" && text == "why"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::ToolStarted { name, parent: Some(parent), call_id, waiting: false, .. })
+            if name == "grep" && parent == "s1" && call_id == "inner"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::ToolFinished { name, ok: true, parent: Some(parent), call_id, .. })
+            if name == "grep" && parent == "s1" && call_id == "inner"
+    ));
+    assert!(matches!(
+        iter.next(),
+        Some(SideQuestionEvent::SubagentFinished { ok: true, output, call_id, .. })
+            if output == "report" && call_id == "s1"
+    ));
+    assert!(matches!(iter.next(), Some(SideQuestionEvent::Done)));
+    assert!(iter.next().is_none(), "no trailing events: {events:?}");
+}
+
+/// A provider that reports its answer only in the final item still fills the
+/// panel, since the fork has no persisted row to fall back on.
+#[tokio::test]
+async fn side_question_final_only_reply_becomes_a_token_before_done() {
+    use crate::event::SideQuestionEvent;
+
+    let events = collect_side_events(vec![StreamItem::Done {
+        text: "the answer".into(),
+        usage: TokenUsage::default(),
+    }])
+    .await;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            SideQuestionEvent::Token { content },
+            SideQuestionEvent::Done,
+        ] if content == "the answer"
+    ));
+}
+
+#[tokio::test]
+async fn side_question_stream_reports_terminal_failures() {
+    use crate::event::SideQuestionEvent;
+
+    let cancelled = collect_side_events(vec![StreamItem::Cancelled {
+        reason: "cancelled by the user".into(),
+    }])
+    .await;
+    assert!(matches!(
+        cancelled.as_slice(),
+        [SideQuestionEvent::Cancelled]
+    ));
+
+    let failed = collect_side_events(vec![StreamItem::Error {
+        message: "boom".into(),
+        reason: "Turn error".into(),
+    }])
+    .await;
+    assert!(matches!(
+        failed.as_slice(),
+        [SideQuestionEvent::Error { error }] if error == "boom"
+    ));
+
+    let overflow = collect_side_events(vec![StreamItem::Overflow]).await;
+    assert!(matches!(
+        overflow.as_slice(),
+        [SideQuestionEvent::Error { error }] if error.contains("context budget")
+    ));
+}
+
+/// With no active provider the side question still opens its panel (Started)
+/// and then reports why it could not run, without touching the main session.
+#[tokio::test]
+async fn side_question_without_active_provider_starts_then_reports_error() {
+    use crate::event::SideQuestionEvent;
+
+    let store = Store::open_in_memory().await.unwrap();
+    let (mut ctx, mut rx) = resume_ctx(store, Session::new()).await;
+    ctx.start_side_question(9, "why is the sky blue?".into())
+        .await;
+
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(matches!(
+        events.first(),
+        Some(Event::SideQuestion { id: 9, event: SideQuestionEvent::Started { question } })
+            if question == "why is the sky blue?"
+    ));
+    assert!(matches!(
+        events.last(),
+        Some(Event::SideQuestion { id: 9, event: SideQuestionEvent::Error { error } })
+            if error.contains("no active provider")
+    ));
+    assert!(
+        ctx.session
+            .as_ref()
+            .expect("session")
+            .lock()
+            .await
+            .messages
+            .is_empty(),
+        "the fork never writes to the main session"
+    );
+    assert!(
+        ctx.store.list_sessions().await.unwrap().is_empty(),
+        "the side question never creates a session row"
+    );
+}
+
+/// Several `/btw` forks may run at once: each starts and fails under its own
+/// id, and one starting does not replace the other.
+#[tokio::test]
+async fn two_side_questions_keep_their_own_ids() {
+    use crate::event::SideQuestionEvent;
+
+    let store = Store::open_in_memory().await.unwrap();
+    let (mut ctx, mut rx) = resume_ctx(store, Session::new()).await;
+    ctx.start_side_question(1, "first?".into()).await;
+    ctx.start_side_question(2, "second?".into()).await;
+
+    let mut started = HashMap::new();
+    let mut errors = HashMap::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            Event::SideQuestion {
+                id,
+                event: SideQuestionEvent::Started { question },
+            } => {
+                started.insert(id, question);
+            }
+            Event::SideQuestion {
+                id,
+                event: SideQuestionEvent::Error { error },
+            } => {
+                errors.insert(id, error);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert_eq!(started.get(&1).map(String::as_str), Some("first?"));
+    assert_eq!(started.get(&2).map(String::as_str), Some("second?"));
+    assert!(
+        errors
+            .get(&1)
+            .is_some_and(|error| error.contains("no active provider"))
+    );
+    assert!(
+        errors
+            .get(&2)
+            .is_some_and(|error| error.contains("no active provider"))
+    );
+    assert!(
+        ctx.side_runs.is_empty(),
+        "failed starts leave no run behind"
+    );
+}
+
+/// Stopping one fork removes only that fork's run and dismisses only the
+/// permission/passphrase asks it left pending; other forks and the main turn's
+/// asks stay untouched.
+#[tokio::test]
+async fn stopping_a_side_question_dismisses_only_its_asks() {
+    let store = Store::open_in_memory().await.unwrap();
+    let (mut ctx, _rx) = resume_ctx(store, Session::new()).await;
+    for id in [1_u64, 2] {
+        let flow = shuvarie_llm::FlowControl::new();
+        let task = tokio::spawn(std::future::pending::<()>());
+        ctx.side_runs.insert(id, SideRun { flow, task });
+    }
+    let (perm_tx, _perm_rx) = tokio::sync::oneshot::channel();
+    let (pass_tx, _pass_rx) = tokio::sync::oneshot::channel();
+    let mut pending_permissions: HashMap<u64, PendingPermission> = HashMap::from([
+        (10, (Some(1), perm_tx)),
+        (11, (Some(2), oneshot::channel().0)),
+        (12, (None, oneshot::channel().0)),
+    ]);
+    let mut pending_passphrases: HashMap<u64, PendingPassphrase> = HashMap::from([
+        (20, (Some(1), pass_tx)),
+        (21, (Some(2), tokio::sync::oneshot::channel().0)),
+        (22, (None, tokio::sync::oneshot::channel().0)),
+    ]);
+
+    stop_side_question(
+        &mut ctx,
+        1,
+        &mut pending_permissions,
+        &mut pending_passphrases,
+    )
+    .await;
+
+    assert!(!ctx.side_runs.contains_key(&1));
+    assert!(
+        ctx.side_runs.contains_key(&2),
+        "the other fork keeps running"
+    );
+    assert!(!pending_permissions.contains_key(&10));
+    assert!(pending_permissions.contains_key(&11));
+    assert!(pending_permissions.contains_key(&12));
+    assert!(!pending_passphrases.contains_key(&20));
+    assert!(pending_passphrases.contains_key(&21));
+    assert!(pending_passphrases.contains_key(&22));
 }
