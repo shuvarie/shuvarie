@@ -1,0 +1,4 @@
+[submodule "vendor/turso_core"]
+	path = vendor/turso_core
+	url = git@github.com:shuvarie/turso.git
+	branch = vendor/0.8.4
