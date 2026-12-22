@@ -198,5 +198,4 @@ yaml_serde = "0.10"
 # exactly that patch applied; drop the `[patch]` block once the fix ships in a
 # release the driver accepts.
 [patch.crates-io]
-riglite = { path = "vendor/riglite" }
 turso_core = { path = "vendor/turso_core" }
