@@ -20,7 +20,7 @@ use shuvarie_core::DiagnosticInfo;
 use super::media::MediaStore;
 use super::segment::Segment;
 use super::virtualizer::TurnEst;
-use crate::tui::{spinner, theme};
+use crate::tui::theme;
 
 /// Format a duration in milliseconds for block display: seconds with one
 /// decimal below a minute, `Xm YYs` at or above it.
@@ -104,7 +104,6 @@ pub enum Block {
     Media(Box<MediaBlock>),
     Summary,
     Interrupted,
-    Working,
     ToolOnlyNote,
 }
 
@@ -199,9 +198,7 @@ impl Block {
             Block::Reasoning(block) => block.est(),
             Block::Context(block) => block.est(),
             Block::Media(block) => block.est(),
-            Block::Summary | Block::Interrupted | Block::Working | Block::ToolOnlyNote => {
-                TurnEst::deco(1)
-            }
+            Block::Summary | Block::Interrupted | Block::ToolOnlyNote => TurnEst::deco(1),
         }
     }
 
@@ -226,11 +223,6 @@ impl Block {
             Block::Interrupted => vec![Segment::plain(vec![Line::from(
                 Span::raw("(interrupted)").fg(theme::warning()).italic(),
             )])],
-            Block::Working => vec![Segment::plain(vec![Line::from(vec![
-                spinner::spinner(),
-                Span::raw(" "),
-                Span::raw("(Working...)").fg(theme::text_muted()),
-            ])])],
             Block::ToolOnlyNote => vec![Segment::plain(vec![Line::from(
                 Span::raw("(tool output only — no text reply)").fg(theme::text_muted()),
             )])],
@@ -322,10 +314,6 @@ impl Block {
             Block::Subagent(subagent) => subagent.is_running(),
             _ => false,
         }
-    }
-
-    pub fn is_thinking(&self) -> bool {
-        matches!(self, Block::Reasoning(reasoning) if reasoning.is_thinking())
     }
 
     pub fn set_expanded(&mut self, expanded: bool) {

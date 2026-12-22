@@ -302,8 +302,8 @@ pub struct TurnCache {
     /// navigation and the focused-block bar read the span of one block.
     pub block_spans: Vec<BlockSpan>,
     /// Segments whose content animates per spinner frame (a thinking header,
-    /// a running tool header, the working placeholder): re-rendered in place
-    /// by [`TurnData::refresh_spinners`] without invalidating the cache.
+    /// a running tool header): re-rendered in place by
+    /// [`TurnData::refresh_spinners`] without invalidating the cache.
     pub spinners: Vec<SpinnerSlot>,
 }
 
@@ -314,23 +314,15 @@ pub struct BlockSpan {
     pub end: u32,
 }
 
-/// Where a spinner-bearing segment's content comes from at repaint time.
-#[derive(Clone)]
-pub enum SpinnerSource {
-    /// Re-render `blocks[i]`'s `sub`-th segment.
-    Block(usize),
-    /// Re-render the synthesized working placeholder.
-    Working,
-}
-
 #[derive(Clone)]
 pub struct SpinnerSlot {
     /// Index of the segment in [`TurnCache::segs`].
     pub seg: usize,
     /// Index of the segment within the source block's view (0 for the
-    /// single-segment tool/reasoning/working segments).
+    /// single-segment tool/reasoning segments).
     sub: usize,
-    source: SpinnerSource,
+    /// Index of the block whose `sub`-th segment re-renders into this slot.
+    block: usize,
 }
 
 impl TurnCache {
@@ -635,15 +627,12 @@ impl TurnData {
         if !stale {
             let blocks = self.blocks.as_deref().expect("checked above");
             for slot in slots {
-                let view = match &slot.source {
-                    SpinnerSource::Working => Block::Working.view(width, env),
-                    SpinnerSource::Block(block_idx) => match blocks.get(*block_idx) {
-                        Some(block) => block.view(width, env),
-                        None => {
-                            stale = true;
-                            break;
-                        }
-                    },
+                let view = match blocks.get(slot.block) {
+                    Some(block) => block.view(width, env),
+                    None => {
+                        stale = true;
+                        break;
+                    }
                 };
                 let Some(segment) = view.into_iter().nth(slot.sub) else {
                     stale = true;
@@ -675,10 +664,10 @@ impl TurnData {
 }
 
 /// Render the turn's blocks into segments with per-segment layout: spacer
-/// rows between consecutive backgrounded blocks, the working/tool-only
-/// placeholder for text-less assistant turns, the interrupted marker, and a
-/// trailing spacer separating turns. Hit regions are recorded here so clicks
-/// resolve without re-rendering.
+/// rows between consecutive backgrounded blocks, the tool-only note for
+/// text-less assistant turns, the interrupted marker, and a trailing spacer
+/// separating turns. Hit regions are recorded here so clicks resolve without
+/// re-rendering.
 pub fn render_turn_cache(
     turn: &TurnData,
     turn_idx: usize,
@@ -777,7 +766,7 @@ pub fn render_turn_cache(
             spinners.push(SpinnerSlot {
                 seg: first_seg,
                 sub: 0,
-                source: SpinnerSource::Block(block_idx),
+                block: block_idx,
             });
         }
         block_spans.push(BlockSpan {
@@ -786,23 +775,9 @@ pub fn render_turn_cache(
         });
     }
     let has_text = blocks.iter().any(Block::is_text);
-    let thinking_now = flags.in_flight && blocks.last().is_some_and(Block::is_thinking);
-    if turn.role == Role::Assistant && !has_text && !thinking_now {
-        let placeholder = if flags.in_flight {
-            Block::Working
-        } else {
-            Block::ToolOnlyNote
-        };
-        for segment in placeholder.view(width, env) {
-            let seg_idx = segs.len();
+    if turn.role == Role::Assistant && !has_text && !flags.in_flight {
+        for segment in Block::ToolOnlyNote.view(width, env) {
             y = push_measured(&mut segs, segment, y, width);
-            if matches!(placeholder, Block::Working) && seg_idx < segs.len() {
-                spinners.push(SpinnerSlot {
-                    seg: seg_idx,
-                    sub: 0,
-                    source: SpinnerSource::Working,
-                });
-            }
         }
     }
     if flags.interrupted_marker && turn.role == Role::Assistant {

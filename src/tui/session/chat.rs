@@ -3992,7 +3992,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn working_placeholder_hidden_while_thinking() {
+    fn tool_only_note_renders_only_after_turn_ends() {
         let mut chat = Chat::new();
         chat.update(ChatMessage::ReasoningReceived {
             content: "hmm".into(),
@@ -4001,7 +4001,7 @@ pub(crate) mod tests {
         assert!(thinking.contains("Thinking..."));
         assert!(
             !thinking.contains("(Working...)"),
-            "no placeholder while thinking"
+            "no working placeholder while thinking"
         );
 
         chat.update(ChatMessage::ToolStarted {
@@ -4012,7 +4012,18 @@ pub(crate) mod tests {
             waiting: false,
         });
         let tool_only = render_turn_lines(&chat, None, 80).unwrap();
-        assert!(tool_only.contains("(Working...)"));
+        assert!(
+            !tool_only.contains("(Working...)"),
+            "no working placeholder during the turn"
+        );
+        assert!(
+            !tool_only.contains("tool output only"),
+            "the tool-only note waits for the turn to end"
+        );
+
+        chat.update(ChatMessage::StreamDone);
+        let done = render_turn_lines(&chat, Some(0), 80).unwrap();
+        assert!(done.contains("(tool output only — no text reply)"));
     }
 
     #[test]
