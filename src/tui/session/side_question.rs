@@ -129,13 +129,7 @@ impl SideQuestionPanel {
         if !self.open {
             return;
         }
-        for _ in 0..3 {
-            self.chat.update(if up {
-                ChatMessage::ScrollUp
-            } else {
-                ChatMessage::ScrollDown
-            });
-        }
+        self.chat.wheel(up);
     }
 
     /// Apply one core side-question event. Only a new `Started` can open a

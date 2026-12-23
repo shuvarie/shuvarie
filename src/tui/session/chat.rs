@@ -37,6 +37,12 @@ const BAR_THUMB: &str = "┃";
 /// fading never re-wraps the history.
 const BAR_IDLE: Duration = Duration::from_secs(2);
 
+/// Rows a mouse-wheel event scrolls the history. One row per event: on a
+/// touchscreen or trackpad the terminal reports a wheel event per line of
+/// finger travel, so the usual three-row step makes the history outrun the
+/// finger instead of tracking it.
+const WHEEL_ROWS: u32 = 1;
+
 /// Auto-repeat while a track press is held: the first repeat waits this long
 /// (so a plain click pages exactly once), then the page repeats at this
 /// interval until the button is released or the view reaches the end.
@@ -922,6 +928,20 @@ impl Chat {
         self.viewport.get().saturating_sub(1).max(1)
     }
 
+    /// Scroll the history one mouse-wheel event's worth toward the start
+    /// (`up`) or the end. The caller hit-tests the pointer: this moves the
+    /// viewport unconditionally.
+    pub fn wheel(&mut self, up: bool) {
+        let mut scroll = self.scroll.borrow_mut();
+        if up {
+            scroll.offset = scroll.offset.saturating_sub(WHEEL_ROWS);
+            scroll.sticky_bottom = false;
+        } else {
+            scroll.offset = scroll.offset.saturating_add(WHEEL_ROWS);
+        }
+        scroll.touch();
+    }
+
     pub fn update(&mut self, msg: ChatMessage) {
         match msg {
             ChatMessage::BeginUserTurn {
@@ -1306,16 +1326,7 @@ impl Chat {
             }
             ChatMessage::Wheel { up, column, row } => {
                 if self.in_history(column, row) {
-                    let mut scroll = self.scroll.borrow_mut();
-                    for _ in 0..3 {
-                        if up {
-                            scroll.offset = scroll.offset.saturating_sub(1);
-                            scroll.sticky_bottom = false;
-                        } else {
-                            scroll.offset = scroll.offset.saturating_add(1);
-                        }
-                    }
-                    scroll.touch();
+                    self.wheel(up);
                 }
             }
             ChatMessage::ScrollbarTick => {
@@ -2582,11 +2593,11 @@ impl Chat {
                 state.sticky_bottom = state.offset >= max_scroll;
             }
             DrawerMove::WheelUp => {
-                state.offset = state.offset.saturating_sub(3);
+                state.offset = state.offset.saturating_sub(WHEEL_ROWS);
                 state.sticky_bottom = false;
             }
             DrawerMove::WheelDown => {
-                state.offset = state.offset.saturating_add(3).min(max_scroll);
+                state.offset = state.offset.saturating_add(WHEEL_ROWS).min(max_scroll);
                 state.sticky_bottom = state.offset >= max_scroll;
             }
             DrawerMove::HalfUp => {
@@ -4974,7 +4985,29 @@ pub(crate) mod tests {
             column: rect.x + 1,
             row: rect.y + 1,
         });
-        assert_eq!(chat.scroll.borrow().offset, 3, "wheel-down scrolls 3 rows");
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            WHEEL_ROWS,
+            "wheel-down scrolls one row per event"
+        );
+        chat.update(ChatMessage::Wheel {
+            up: false,
+            column: rect.x + 1,
+            row: rect.y + 1,
+        });
+        assert_eq!(
+            chat.scroll.borrow().offset,
+            2 * WHEEL_ROWS,
+            "each wheel event adds its step, so a stream of events tracks the finger"
+        );
+        for _ in 0..2 {
+            chat.update(ChatMessage::Wheel {
+                up: true,
+                column: rect.x + 1,
+                row: rect.y + 1,
+            });
+        }
+        assert_eq!(chat.scroll.borrow().offset, 0);
 
         chat.update(ChatMessage::Wheel {
             up: true,
