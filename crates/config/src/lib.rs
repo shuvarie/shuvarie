@@ -1576,7 +1576,8 @@ pub struct SceneConfig {
 
     /// How many tool calls the agent may run concurrently within one
     /// assistant message (`tool-concurrency N`); `None` inherits the lower
-    /// layer, and the unset default is sequential (`1`).
+    /// layer, and the unset default is parallel (`5`). `0` and `1` mean
+    /// sequential.
     pub tool_concurrency: Option<usize>,
 }
 
@@ -7097,11 +7098,7 @@ Now we're in Plan mode: plan first, no edits.
         let council = parsed.scene("Council").unwrap();
         assert_eq!(council.tool_concurrency, Some(4));
         let zero = parsed.scene("Zero").unwrap();
-        assert_eq!(
-            zero.tool_concurrency,
-            Some(1),
-            "0 means sequential, like the unset default"
-        );
+        assert_eq!(zero.tool_concurrency, Some(1), "0 clamps to sequential (1)");
 
         let out = config_kdl::to_kdl(&config_with_scenes(parsed.clone())).unwrap();
         assert!(out.contains("tool-concurrency 4"), "body: {out}");

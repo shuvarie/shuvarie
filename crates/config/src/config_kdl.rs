@@ -3174,8 +3174,9 @@ fn parse_scene(node: &KdlNode, input: &str) -> Result<(String, SceneConfig)> {
 }
 
 /// `tool-concurrency N`: how many tool calls the agent may run concurrently
-/// within one assistant message. `0` means sequential — same as the unset
-/// default — and is accepted to spare callers a clamp on their side.
+/// within one assistant message. `0` means sequential (clamped to `1`) and is
+/// accepted to spare callers a clamp on their side; unset means the built-in
+/// parallel default.
 fn parse_tool_concurrency(input: &str, node: &KdlNode) -> Result<Option<usize>> {
     match scalar_usize(input, node)? {
         None => Ok(None),

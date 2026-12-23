@@ -57,6 +57,11 @@ pub const ORCHESTRATOR_SCENE_NAME: &str = "Orchestrator";
 pub const ORCHESTRATOR_SCENE_DESCRIPTION: &str =
     "Agent orchestration: decompose the task, delegate to subagent workers, verify, integrate";
 
+/// How many tool calls of one assistant message run at a time when a scene
+/// does not set `tool-concurrency`: parallel by default, so a model that
+/// batches independent calls gets them fanned out.
+pub const DEFAULT_TOOL_CONCURRENCY: usize = 5;
+
 /// The inspection tool roster kept in the read-only builtin scenes. It is
 /// the `read` worker toolset plus the scene-independent bookkeeping tools
 /// (`question`, `todo`); write, edit, and command tools stay disabled.
@@ -209,16 +214,13 @@ fn reviewer_config() -> SceneConfig {
 }
 
 /// The Orchestrator builtin scene: the orchestration protocol, a planning
-/// bench of three contrasting members, and parallel delegation
-/// (`tool-concurrency 4`). The orchestrator keeps the full tool roster, so
-/// integration, fix-ups, and verification also run through its own tools.
+/// bench of three contrasting members, and parallel delegation (the scene's
+/// tool concurrency, like every other scene's, defaults to
+/// [`DEFAULT_TOOL_CONCURRENCY`]). The orchestrator keeps the full tool roster,
+/// so integration, fix-ups, and verification also run through its own tools.
 fn orchestrator_config() -> SceneConfig {
     SceneConfig {
         description: Some(ORCHESTRATOR_SCENE_DESCRIPTION.into()),
-        // Independent `subagent` spawns in one reply run at the same time
-        // whatever `tool_concurrency` is (the tool never waits for a slot);
-        // the concurrency bound still covers the scene's own batched tools.
-        tool_concurrency: Some(4),
         system_prompts: SystemPromptsConfig {
             prelude: Some(ORCHESTRATOR_PRELUDE.into()),
             interlude: Some(ORCHESTRATOR_INTERLUDE.into()),
@@ -352,14 +354,15 @@ impl Scene {
     /// The scene's tool-concurrency setting: how many tool calls the agent
     /// may run concurrently within one assistant message (a batch of worker
     /// spawns, or an otherwise parallel-capable tool). The unset default is
-    /// sequential (`1`); a configured `0` clamps to it. rig announces a whole
-    /// batch up front, so the calls past this limit are queued rather than
-    /// running — the core tracks that split to show a queued call as waiting.
+    /// [`DEFAULT_TOOL_CONCURRENCY`]; a configured `0` clamps to the sequential
+    /// `1`. rig announces a whole batch up front, so the calls past this limit
+    /// are queued rather than running — the core tracks that split to show a
+    /// queued call as waiting.
     pub fn tool_concurrency(&self) -> usize {
         self.config
             .as_ref()
             .and_then(|c| c.tool_concurrency)
-            .unwrap_or(1)
+            .unwrap_or(DEFAULT_TOOL_CONCURRENCY)
             .max(1)
     }
 
@@ -1045,7 +1048,7 @@ mod tests {
         let scene = resolve_builtin(ORCHESTRATOR_SCENE_NAME, None);
         assert_eq!(
             scene.tool_concurrency(),
-            4,
+            DEFAULT_TOOL_CONCURRENCY,
             "the scene's own batched tools still run concurrently"
         );
         assert!(
@@ -1061,9 +1064,10 @@ mod tests {
     }
 
     #[test]
-    fn tool_concurrency_resolves_to_sequential_by_default() {
+    fn tool_concurrency_resolves_to_parallel_by_default() {
         let resolved = Scene::resolve(&ScenesConfig::default(), None);
-        assert_eq!(resolved.tool_concurrency(), 1);
+        assert_eq!(resolved.tool_concurrency(), DEFAULT_TOOL_CONCURRENCY);
+        assert_eq!(DEFAULT_TOOL_CONCURRENCY, 5);
     }
 
     #[test]

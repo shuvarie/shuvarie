@@ -2325,15 +2325,26 @@ script per piece of work instead of a call per step. A tool that still appears o
 one a script may not run — is called directly as usual. Your answer is the script's value, so \
 report through `text(...)` or its last expression.";
 
+/// Appended to the system preamble when a turn's tool calls may run more than
+/// one at a time (the scene's `tool-concurrency` above the sequential `1`): the
+/// model must not assume the calls it batches in one message execute one
+/// after another.
+const CONCURRENCY_NOTE: &str = "\
+The tool calls you issue together in one message are not guaranteed to run sequentially: several of \
+them may run at the same time and finish in any order. Batch only calls that are independent of one \
+another — a call that needs another call's result must wait for that result in a later message.";
+
 /// Appends the per-turn capability notes to the base preamble: the web-search
 /// note when the tool is available, the codemode note when the script tool is
 /// offered (in its `only` form when a script is the only route to the roster),
-/// and the headless note in `run` mode.
+/// the concurrency note when a batch may run calls in parallel, and the
+/// headless note in `run` mode.
 fn preamble_notes(
     base: String,
     web_search: bool,
     headless: bool,
     codemode: Option<crate::tools::codemode::Mode>,
+    tool_concurrency: usize,
 ) -> String {
     let mut base = base;
     if web_search {
@@ -2353,6 +2364,10 @@ fn preamble_notes(
             base.push_str(CODEMODE_NOTE);
         }
         None => {}
+    }
+    if tool_concurrency > 1 {
+        base.push_str("\n\n");
+        base.push_str(CONCURRENCY_NOTE);
     }
     if headless {
         base.push_str("\n\n");
@@ -3375,6 +3390,7 @@ impl CoreCtx {
             web_search.is_some(),
             self.headless,
             codemode.as_ref().map(|wiring| wiring.mode),
+            scene.tool_concurrency(),
         );
         let preamble = crate::context::build_preamble(&base, &loaded_context);
         // A separate deny-cut keeps a permission denial in the side run from
@@ -3948,6 +3964,7 @@ impl CoreCtx {
             web_search.is_some(),
             self.headless,
             codemode.as_ref().map(|wiring| wiring.mode),
+            scene.tool_concurrency(),
         );
         let preamble = crate::context::build_preamble(&base, &loaded_context);
         let tools = crate::tools::all_tools(

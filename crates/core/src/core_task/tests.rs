@@ -4185,15 +4185,15 @@ async fn turn_retry_resume_keeps_the_turn_after_an_empty_retry_tip() {
 
 #[test]
 fn headless_preamble_note_is_appended() {
-    let base = preamble_notes("Base".to_string(), false, false, None);
+    let base = preamble_notes("Base".to_string(), false, false, None, 1);
     assert_eq!(base, "Base");
 
-    let headless = preamble_notes("Base".to_string(), false, true, None);
+    let headless = preamble_notes("Base".to_string(), false, true, None, 1);
     assert!(headless.starts_with("Base\n\n"), "{headless}");
     assert!(headless.contains(HEADLESS_NOTE), "{headless}");
 
     // Both notes can coexist (web search available and headless).
-    let both = preamble_notes("Base".to_string(), true, true, None);
+    let both = preamble_notes("Base".to_string(), true, true, None, 1);
     assert!(both.contains("Web search is available"), "{both}");
     assert!(both.contains(HEADLESS_NOTE), "{both}");
 }
@@ -4203,10 +4203,16 @@ fn headless_preamble_note_is_appended() {
 /// script-only work, a direct call for the straightforward case.
 #[test]
 fn codemode_preamble_note_is_appended() {
-    let off = preamble_notes("Base".to_string(), false, false, None);
+    let off = preamble_notes("Base".to_string(), false, false, None, 1);
     assert!(!off.contains(CODEMODE_NOTE), "{off}");
 
-    let on = preamble_notes("Base".to_string(), false, false, Some(Mode::DeclareBuiltin));
+    let on = preamble_notes(
+        "Base".to_string(),
+        false,
+        false,
+        Some(Mode::DeclareBuiltin),
+        1,
+    );
     assert!(on.starts_with("Base\n\n"), "{on}");
     assert!(on.contains(CODEMODE_NOTE), "{on}");
     assert!(on.contains("complex, multi-step work"), "{on}");
@@ -4220,13 +4226,31 @@ fn codemode_preamble_note_is_appended() {
 
     // `only` mode leaves a script as the only route, so the direct-call escape
     // hatch is replaced rather than repeated.
-    let only = preamble_notes("Base".to_string(), false, false, Some(Mode::Only));
+    let only = preamble_notes("Base".to_string(), false, false, Some(Mode::Only), 1);
     assert!(only.contains(CODEMODE_ONLY_NOTE), "{only}");
     assert!(
         only.contains("reachable only from inside a script"),
         "{only}"
     );
     assert!(!only.contains(CODEMODE_NOTE), "{only}");
+}
+
+/// A turn whose batch may run calls in parallel tells the model so: the calls
+/// it batches in one message need not run one after another, so only
+/// independent ones belong together. A sequential scene (`tool-concurrency 1`)
+/// leaves that note off.
+#[test]
+fn concurrency_preamble_note_is_appended() {
+    let sequential = preamble_notes("Base".to_string(), false, false, None, 1);
+    assert_eq!(sequential, "Base", "no note when the batch is sequential");
+
+    let parallel = preamble_notes("Base".to_string(), false, false, None, 5);
+    assert!(parallel.starts_with("Base\n\n"), "{parallel}");
+    assert!(parallel.contains(CONCURRENCY_NOTE), "{parallel}");
+    assert!(
+        parallel.contains("not guaranteed to run sequentially"),
+        "{parallel}"
+    );
 }
 
 /// A config save writes the target file's own layer, never the chain merge the
