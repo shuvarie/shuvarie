@@ -307,8 +307,8 @@ mod tests {
             "  ✓ read_file (12ms)"
         );
         assert_eq!(
-            tool_finished_line("run_tests", Some("call-1"), false, 340),
-            "  ✗ [subagent call-1] run_tests (340ms)"
+            tool_finished_line("subagent", Some("call-1"), false, 340),
+            "  ✗ [subagent call-1] subagent (340ms)"
         );
     }
 }

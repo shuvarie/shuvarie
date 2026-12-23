@@ -7327,7 +7327,6 @@ dependencies = [
  "shuvarie-mcp",
  "similar",
  "tempfile",
- "thiserror 2.0.24",
  "tokio",
  "unicode-normalization",
  "uuid",
@@ -7342,7 +7341,6 @@ dependencies = [
  "base64 0.23.1",
  "jiff",
  "kdl",
- "selune",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -7401,7 +7399,6 @@ dependencies = [
  "futures-core",
  "futures-util",
  "http",
- "httpmock",
  "reqwest",
  "riglite",
  "selune",
@@ -7419,7 +7416,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
  "tokio",
  "tokio-util",
  "tower",
@@ -7431,9 +7427,7 @@ version = "0.6.7"
 dependencies = [
  "http",
  "rmcp",
- "serde",
  "serde_json",
- "thiserror 2.0.24",
  "tokio",
 ]
 

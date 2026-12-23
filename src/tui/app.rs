@@ -2310,12 +2310,21 @@ impl App {
             Overlay::AddDecisionProvider => self.add_decision_provider_form.as_ref().map(|_| {
                 AppMessage::AddDecisionProvider(AddDecisionProviderMessage::Paste(text.to_string()))
             }),
+            // Every search row is a text-entry surface: a paste edits its
+            // query as one edit instead of being dropped.
+            Overlay::CommandMenu => Some(AppMessage::CommandMenu(CommandMenuMessage::Search(
+                SearchMessage::Paste(text.to_string()),
+            ))),
+            Overlay::SessionPicker => Some(AppMessage::SessionPicker(
+                SessionPickerMessage::Search(SearchMessage::Paste(text.to_string())),
+            )),
+            Overlay::ModelPicker => Some(AppMessage::ModelPicker(ModelPickerMessage::Search(
+                SearchMessage::Paste(text.to_string()),
+            ))),
             Overlay::Welcome
-            | Overlay::CommandMenu
             | Overlay::ConfirmQuit
             | Overlay::ProviderScan
             | Overlay::SyncFrom
-            | Overlay::SessionPicker
             | Overlay::Tree
             | Overlay::Scene
             | Overlay::Variant
@@ -2328,16 +2337,6 @@ impl App {
             | Overlay::Todos
             | Overlay::PeakTable
             | Overlay::ManageAttachments => None,
-            Overlay::ModelPicker => {
-                let flat = super::components::flatten_newlines(text);
-                let mut msg = None;
-                for c in flat.chars() {
-                    msg = Some(AppMessage::ModelPicker(ModelPickerMessage::Search(
-                        SearchMessage::Input(c),
-                    )));
-                }
-                msg
-            }
             Overlay::TitleEdit => Some(AppMessage::TitlePopup(TitleMessage::Paste(
                 text.to_string(),
             ))),

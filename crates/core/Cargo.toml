@@ -34,7 +34,6 @@ shuvarie-lsp.workspace = true
 shuvarie-mcp.workspace = true
 similar = { version = "3", features = ["inline", "unicode"] }
 tempfile.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "time"] }
 uuid.workspace = true
 yaml_serde.workspace = true
@@ -45,11 +44,7 @@ chrono.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
-base64.workspace = true
 http.workspace = true
 httpmock = "0.9"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jiff.workspace = true
-shuvarie-lsp.workspace = true
 shuvarie-mcp = { workspace = true, features = ["test-util"] }
-tokio.workspace = true

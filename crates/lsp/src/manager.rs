@@ -399,6 +399,10 @@ impl LspManager {
         }
     }
 
+    /// Tell the server serving `path` that the file is gone: close the
+    /// document (only when the server was shown it) and drop whatever
+    /// diagnostics were published for it, queueing an empty update so the
+    /// consumers clear the path too.
     pub async fn on_file_close(&mut self, path: &Path) {
         if !self.enabled {
             return;
@@ -411,6 +415,19 @@ impl LspManager {
         };
         if let Some(uri) = self.file_url(path) {
             server.did_close(&uri).await;
+        }
+        let key = self.diagnostics_key(path);
+        let mut dropped = false;
+        for published in self.diagnostics.values_mut() {
+            if published.remove(&key).is_some() {
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.pending_updates.push(DiagnosticUpdate {
+                path: key,
+                diagnostics: Vec::new(),
+            });
         }
     }
 
@@ -717,6 +734,45 @@ mod tests {
         );
         wait_for_epoch(&mut manager, &key, 1).await;
         assert!(manager.diagnostics_for(&key).is_empty());
+    }
+
+    /// Closing a file the server was shown drops its published diagnostics and
+    /// queues an empty update, so a deleted file does not keep showing stale
+    /// diagnostics.
+    #[tokio::test]
+    async fn closing_a_file_drops_its_diagnostics() {
+        let Some(bin) = fake_server() else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "fake".to_string(),
+            LspServerSpec {
+                command: vec![bin],
+                extensions: vec![".fake".into()],
+                auto_start: true,
+                root_markers: Vec::new(),
+            },
+        );
+        let mut manager = LspManager::new(root.clone(), true, specs);
+        std::fs::write(root.join("a.fake"), "BROKEN\n").expect("write file");
+        manager
+            .on_file_change(Path::new("a.fake"), "clean\nBROKEN\n")
+            .await;
+        let key = manager.diagnostics_key(Path::new("a.fake"));
+        wait_for_epoch(&mut manager, &key, 0).await;
+        assert_eq!(manager.diagnostics_for(&key).len(), 1);
+        let _ = manager.take_updates();
+
+        manager.on_file_close(Path::new("a.fake")).await;
+
+        assert!(manager.diagnostics_for(&key).is_empty());
+        let updates = manager.take_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].path, key);
+        assert!(updates[0].diagnostics.is_empty());
     }
 
     /// No server serves the file when LSP is off: `on_file_change` reports it

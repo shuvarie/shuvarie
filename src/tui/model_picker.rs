@@ -809,6 +809,16 @@ mod tests {
     }
 
     #[test]
+    fn pasting_a_model_id_keeps_every_character() {
+        let mut p = picker();
+        p.update(ModelPickerMessage::Search(SearchMessage::Paste(
+            "acme-big".to_string(),
+        )));
+        assert_eq!(p.search.query, "acme-big");
+        assert!(matches!(p.rows[0], Row::Custom));
+    }
+
+    #[test]
     fn raw_input_row_selects_query_for_active_provider() {
         let mut p = picker();
         p.update(ModelPickerMessage::Search(SearchMessage::Input('x')));

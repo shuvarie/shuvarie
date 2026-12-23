@@ -2271,18 +2271,6 @@ suite after editing code) instead of guessing. When a tool reports an error, fix
 retry rather than stopping. After finishing the work, summarize what you did and any results in \
 a short reply. Keep the reply concise.
 
-You can also delegate work to three specialist worker agents, exposed as tools:
-- explore_workspace: locates, reads, and summarizes existing code (list/read/grep). Use it for \
-  research and understanding before changes.
-- run_tests: runs the project's build, test, and lint commands and iterates on failures. Use it \
-  to verify changes or diagnose failing commands.
-- edit_files: implements changes by reading, writing, and editing files.
-
-Delegate a task to a worker when it is long, multi-step, or self-contained — the worker runs its \
-  own agent loop and returns a summary. Keep doing your own work for quick, single tool calls. \
-You remain responsible for the final answer: synthesize worker results and verify the overall \
-outcome (for example, delegate to run_tests after edit_files).
-
 You can maintain a session todo list with the `todo` tool (ops: add, update, remove, list, \
 new, switch, rename, chapters; statuses: pending, in_progress, done). Todos live in chapters, \
 one list per phase of work: `new` names the empty starting chapter, or starts a fresh one and \
@@ -2305,6 +2293,19 @@ other read-only context tools to answer. Stay read-only unless the user explicit
 make a change: do not edit files, change the workspace or external state, start subagents or \
 workflows, or schedule background tasks on your own. Finish with a direct answer to the side \
 question.";
+
+/// Appended to the system preamble when the turn offers the `subagent` tool:
+/// when delegating is worth it, and what a subagent can and cannot see.
+const SUBAGENT_NOTE: &str = "\
+You can also delegate work to subagents, exposed as the `subagent` tool: each spawn is a fresh \
+agent with its own conversation and the workspace tools (read, edit, search, shell) that carries \
+out one self-contained instruction and reports back. A subagent cannot see this conversation, \
+does not remember any other subagent run, and cannot spawn subagents. Give it a complete brief — \
+what to do, the context and constraints it needs, and what to report — and spawn as many as the \
+work needs: several `subagent` calls in one reply run at the same time. Delegate a task when it is \
+long, multi-step, or self-contained, and keep quick single tool calls for yourself. You remain \
+responsible for the final answer: synthesize the subagents' reports and verify the overall \
+outcome.";
 
 /// Appended to the system preamble in headless (`run`) mode, where the
 /// `question` tool is dropped from the roster and nobody can answer.
@@ -2342,13 +2343,15 @@ them may run at the same time and finish in any order. Batch only calls that are
 another — a call that needs another call's result must wait for that result in a later message.";
 
 /// Appends the per-turn capability notes to the base preamble: the web-search
-/// note when the tool is available, the codemode note when the script tool is
-/// offered (in its `only` form when a script is the only route to the roster),
-/// the concurrency note when a batch may run calls in parallel, and the
-/// headless note in `run` mode.
+/// note when the tool is available, the subagent note when the scene offers
+/// delegation, the codemode note when the script tool is offered (in its
+/// `only` form when a script is the only route to the roster), the concurrency
+/// note when a batch may run calls in parallel, and the headless note in
+/// `run` mode.
 fn preamble_notes(
     base: String,
     web_search: bool,
+    subagents: bool,
     headless: bool,
     codemode: Option<crate::tools::codemode::Mode>,
     tool_concurrency: usize,
@@ -2360,6 +2363,10 @@ fn preamble_notes(
              information and documentation beyond your training data, then read a specific \
              result page with `webfetch`.",
         );
+    }
+    if subagents {
+        base.push_str("\n\n");
+        base.push_str(SUBAGENT_NOTE);
     }
     match codemode {
         Some(crate::tools::codemode::Mode::Only) => {
@@ -3404,6 +3411,9 @@ impl CoreCtx {
         let base = preamble_notes(
             base,
             web_search.is_some(),
+            !scene
+                .subagents()
+                .is_some_and(|subagents| subagents.disabled),
             self.headless,
             codemode.as_ref().map(|wiring| wiring.mode),
             scene.tool_concurrency(),
@@ -3988,6 +3998,9 @@ impl CoreCtx {
         let base = preamble_notes(
             base,
             web_search.is_some(),
+            !scene
+                .subagents()
+                .is_some_and(|subagents| subagents.disabled),
             self.headless,
             codemode.as_ref().map(|wiring| wiring.mode),
             scene.tool_concurrency(),

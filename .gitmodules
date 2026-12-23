@@ -5,3 +5,4 @@
 [submodule "vendor/riglite"]
 	path = vendor/riglite
 	url = git@github.com:shuvarie/riglite.git
+	branch = main

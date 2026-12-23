@@ -159,7 +159,7 @@ async fn worker_sessions_are_hidden_from_list_and_most_recent() {
         .await
         .unwrap();
     store
-        .create_worker_session("explore_workspace", Some("ollama"), Some("model-x"), main)
+        .create_worker_session("subagent", Some("ollama"), Some("model-x"), main)
         .await
         .unwrap();
 

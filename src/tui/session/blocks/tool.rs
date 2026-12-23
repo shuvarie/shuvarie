@@ -1572,7 +1572,7 @@ mod tests {
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
-        let mut block = queued_block("explore_workspace", r#"{"task":"map it"}"#);
+        let mut block = queued_block("subagent", r#"{"instruction":"map it"}"#);
         let text = block_text(&block, &env);
         assert!(!text.contains("Queued"), "no wait row: {text}");
         assert!(!text.contains("Elapsed"), "no clock yet: {text}");
@@ -2033,15 +2033,15 @@ mod tests {
     }
 
     #[test]
-    fn worker_block_shows_elapsed_and_took() {
+    fn subagent_block_shows_elapsed_and_took() {
         let env = ChatEnv {
             rev: 0,
             lsp_diagnostics: &BTreeMap::new(),
             media: crate::tui::session::media::shared_test_store(),
         };
         let mut block = ToolBlock::new(
-            "explore_workspace",
-            r#"{"task":"find the config loader"}"#.to_string(),
+            "subagent",
+            r#"{"instruction":"find the config loader"}"#.to_string(),
             None,
         );
         assert_eq!(block.est().tool_rows, 1);

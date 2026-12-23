@@ -7706,7 +7706,7 @@ Now we're in Plan mode: plan first, no edits.
 
         let grants =
             crate::trusts::TrustGrants::from_categories([crate::trusts::Category::Configs]);
-        // SAFETY: isolated global dir for this test.
+        // SAFETY: serialized behind `global_dir_lock`.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", global_home.path()) };
         let config = Config::load_trusted(workspace.path(), &grants).unwrap();
         let set = Config::load_scenes(&config, workspace.path(), &grants, None).unwrap();

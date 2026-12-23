@@ -12,6 +12,9 @@ use super::theme;
 #[derive(Debug, PartialEq)]
 pub enum SearchMessage {
     Input(char),
+    /// Bracketed-paste text, flattened to a single line and appended to the
+    /// query as one edit.
+    Paste(String),
     Backspace,
     #[allow(dead_code)]
     Clear,
@@ -70,6 +73,10 @@ impl Search {
         match msg {
             SearchMessage::Input(c) => {
                 self.query.push(c);
+            }
+            SearchMessage::Paste(text) => {
+                self.query
+                    .push_str(&super::components::flatten_newlines(&text));
             }
             SearchMessage::Backspace => {
                 self.query.pop();
@@ -215,5 +222,17 @@ mod tests {
         search.query = "abc".into();
         search.update(SearchMessage::Clear);
         assert_eq!(search.query, "");
+    }
+
+    #[test]
+    fn paste_appends_the_whole_text_as_one_edit() {
+        let mut search = Search::new();
+        search.update(SearchMessage::Paste("gpt-4o".to_string()));
+        assert_eq!(search.query, "gpt-4o");
+
+        // A multi-line paste keeps every character, flattened onto the query
+        // row instead of dropping all but the last one.
+        search.update(SearchMessage::Paste("\nclaude\r\n3".to_string()));
+        assert_eq!(search.query, "gpt-4o claude 3");
     }
 }
