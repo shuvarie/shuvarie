@@ -60,6 +60,20 @@ pub enum StreamItem {
         stdout: String,
         stderr: String,
     },
+    /// A file change a tool made, merged into the turn stream the moment the
+    /// write landed — before the call returns. The edit tools may still wait
+    /// (bounded) for the language server's diagnostics after writing; this
+    /// lets the UI show the diff right away instead of holding it behind that
+    /// wait. `tool` names the tool and `call_id` its provider call, so the
+    /// block it belongs to can be found while the call is still running.
+    ToolFileChange {
+        tool: String,
+        /// The subagent spawn the call happened inside (`None` for the main
+        /// agent's own calls).
+        parent: Option<String>,
+        call_id: String,
+        file_change: FileChange,
+    },
     /// Usage for one completed provider request within the run. Emitted once
     /// per agent iteration (main stream and subagents), so consumers can track
     /// token consumption before the run finishes. `parent` is `None` for the

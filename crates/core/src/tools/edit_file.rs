@@ -6,17 +6,31 @@ use shuvarie_llm::{FileChange, Tool, ToolContext, ToolExecutionError, ToolOutput
 use crate::lsp_manager::SharedManager;
 use crate::permissions::{Access, PathKind};
 
-use super::{FileLocks, arg_value, compute_diff};
+use super::{FileChangeTx, FileLocks, arg_value, compute_diff};
 
 pub(crate) struct EditFile {
     lsp: Option<SharedManager>,
     locks: FileLocks,
     access: Access,
+    file_changes: Option<FileChangeTx>,
 }
 
 impl EditFile {
     pub(crate) fn new(lsp: Option<SharedManager>, locks: FileLocks, access: Access) -> Self {
-        Self { lsp, locks, access }
+        Self {
+            lsp,
+            locks,
+            access,
+            file_changes: None,
+        }
+    }
+
+    /// Stream the change to the core task as soon as it is written, before
+    /// the (bounded) LSP diagnostics wait that follows: the TUI shows the
+    /// diff while the tool is still running.
+    pub(crate) fn with_file_changes(mut self, file_changes: FileChangeTx) -> Self {
+        self.file_changes = Some(file_changes);
+        self
     }
 }
 
@@ -75,28 +89,45 @@ impl Tool for EditFile {
         let lsp = self.lsp.clone();
         let locks = self.locks.clone();
         let access = self.access.clone();
+        let file_changes = self.file_changes.clone();
         let result: Result<ToolOutput, String> = async move {
             let path = arg_value(&args, "path")?;
             let edits = parse_edits(&args)?;
             let abs = access.resolve_read(&path)?;
             access.authorize_path(PathKind::Write, &abs, &path).await?;
-            let _file_lock = locks.lock(&abs).await;
-            let raw = tokio::fs::read_to_string(&abs)
-                .await
-                .map_err(|e| format!("read {path}: {e}"))?;
-            let (had_bom, content) = split_bom(&raw);
-            let ending = detect_line_ending(content);
-            let base = normalize_lf(content);
-            let edited = apply_edits(&base, &edits, &path)?;
-            let mut final_content = String::with_capacity(raw.len() + 16);
-            if had_bom {
-                final_content.push('\u{FEFF}');
-            }
-            final_content.push_str(&restore_line_endings(&edited, ending));
+            // The per-file lock covers only the read-modify-write: it is
+            // released before the (bounded) LSP diagnostics wait below, so a
+            // concurrent edit of the same file can start its own write while
+            // this call waits on the language server.
+            let (raw, final_content) = {
+                let _file_lock = locks.lock(&abs).await;
+                let raw = tokio::fs::read_to_string(&abs)
+                    .await
+                    .map_err(|e| format!("read {path}: {e}"))?;
+                let (had_bom, content) = split_bom(&raw);
+                let ending = detect_line_ending(content);
+                let base = normalize_lf(content);
+                let edited = apply_edits(&base, &edits, &path)?;
+                let mut final_content = String::with_capacity(raw.len() + 16);
+                if had_bom {
+                    final_content.push('\u{FEFF}');
+                }
+                final_content.push_str(&restore_line_endings(&edited, ending));
+                tokio::fs::write(&abs, &final_content)
+                    .await
+                    .map_err(|e| format!("write {path}: {e}"))?;
+                (raw, final_content)
+            };
             let diff = compute_diff(&raw, &final_content);
-            tokio::fs::write(&abs, &final_content)
-                .await
-                .map_err(|e| format!("write {path}: {e}"))?;
+            let file_change = FileChange::Edit {
+                path: path.clone(),
+                diff,
+                original: raw,
+                new: final_content.clone(),
+            };
+            if let Some(file_changes) = &file_changes {
+                file_changes.report(Self::NAME, ctx, file_change.clone());
+            }
             let mut summary = match edits.len() {
                 1 => format!("edited {path}: 1 edit applied"),
                 n => format!("edited {path}: {n} edits applied"),
@@ -112,12 +143,7 @@ impl Tool for EditFile {
                     summary.push_str(&diagnostics);
                 }
             }
-            let _ = ctx.insert_result(FileChange::Edit {
-                path,
-                diff,
-                original: raw,
-                new: final_content,
-            });
+            let _ = ctx.insert_result(file_change);
             Ok(ToolOutput::text(summary))
         }
         .await;
@@ -1162,6 +1188,131 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("No changes made"), "{}", err);
+        drop(dir);
+    }
+
+    /// The diff is streamed to the core (and so the TUI) the moment the write
+    /// lands, while the tool may still wait on the language server; and the
+    /// per-file lock is released before that wait, so a concurrent edit of the
+    /// same file can start its own write instead of queueing behind the LSP.
+    #[tokio::test]
+    async fn edit_streams_the_change_and_releases_the_lock_before_diagnostics() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use crate::lsp_manager::{ChangedFile, SharedManager};
+
+        let Some(bin) = crate::test_util::fake_lsp_server() else {
+            return;
+        };
+        let (dir, _guard) = tempdir();
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        // The fake server blocks its publish until this file exists, so the
+        // test can hold the diagnostics open while it inspects the tool.
+        let sentinel = dir.path().join("release-lsp");
+        let mut specs = std::collections::BTreeMap::new();
+        specs.insert(
+            "fake".to_string(),
+            shuvarie_lsp::LspServerSpec {
+                command: vec![
+                    bin,
+                    "--wait-for".into(),
+                    sentinel.to_string_lossy().into_owned(),
+                ],
+                extensions: vec![".fake".into()],
+                auto_start: true,
+                root_markers: Vec::new(),
+            },
+        );
+        let lsp: SharedManager = Arc::new(tokio::sync::Mutex::new(shuvarie_lsp::LspManager::new(
+            root.clone(),
+            true,
+            specs,
+        )));
+        std::fs::write("a.fake", "one\nBROKEN\n").unwrap();
+
+        // The first change starts the server (cold, so the tool would not wait
+        // on it); letting its first publish through warms the manager for the
+        // edit under test.
+        let changed = [ChangedFile {
+            path: std::path::Path::new("a.fake"),
+            content: "one\nBROKEN\n",
+        }];
+        crate::lsp_manager::diagnostics_after_changes(&lsp, &changed)
+            .await
+            .expect("the cold server yields a pending section");
+        std::fs::write(&sentinel, "").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut manager = lsp.lock().await;
+            manager.pump_diagnostics().await;
+            if manager.publish_epoch("a.fake") > 0 {
+                break;
+            }
+            drop(manager);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fake server never published"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::remove_file(&sentinel).unwrap();
+
+        let locks = FileLocks::new();
+        let (change_tx, mut change_rx) = tokio::sync::mpsc::channel(4);
+        let tool = EditFile::new(Some(lsp.clone()), locks.clone(), crate::test_util::access())
+            .with_file_changes(FileChangeTx::new(change_tx));
+        let edit = tokio::spawn(async move {
+            let mut ctx = new_ctx();
+            ctx.insert(shuvarie_llm::CallId::from_wire("call-1"))
+                .unwrap();
+            tool.call(
+                &mut ctx,
+                json!({ "path": "a.fake", "edits": [{ "oldText": "one", "newText": "two" }] }),
+            )
+            .await
+        });
+
+        // The write lands, and the tool then waits for the (still held)
+        // diagnostics publish.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string("a.fake").unwrap() != "two\nBROKEN\n" {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the edit never wrote the file"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The change was streamed before the call returned, tagged with its
+        // tool and call id so the TUI can paint the diff on the running block.
+        let chunk = tokio::time::timeout(Duration::from_secs(2), change_rx.recv())
+            .await
+            .expect("the change is streamed while the tool runs")
+            .expect("a chunk");
+        assert_eq!(chunk.tool, "edit_file");
+        assert_eq!(chunk.call_id, "call-1");
+        match &chunk.file_change {
+            FileChange::Edit { path, new, .. } => {
+                assert_eq!(path, "a.fake");
+                assert_eq!(new, "two\nBROKEN\n");
+            }
+            other => panic!("unexpected change: {other:?}"),
+        }
+
+        // The per-file lock is free while the diagnostics wait is pending.
+        let held =
+            tokio::time::timeout(Duration::from_millis(500), locks.lock(&root.join("a.fake")))
+                .await
+                .expect("the file lock is released before the diagnostics wait");
+        drop(held);
+
+        // Releasing the server lets the call finish with its diagnostics.
+        std::fs::write(&sentinel, "").unwrap();
+        let out = edit.await.unwrap().unwrap();
+        let text = out.as_text().unwrap();
+        assert!(text.contains("edited a.fake: 1 edit applied"), "{text}");
+        assert!(text.contains("a.fake:2:1: error: found BROKEN"), "{text}");
         drop(dir);
     }
 }

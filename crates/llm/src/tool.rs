@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use riglite::agent::hook::{HookContext, OutcomeEvent};
 use riglite::agent::{AgentHook, OutcomeAction, StepEventKind};
-use riglite::message::CallId;
+pub use riglite::message::CallId;
 use tokio::sync::mpsc::Sender;
 
 use crate::file_change::{FileChange, ShellStreams};

@@ -24,7 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use shuvarie_llm::{DiffLine, DiffLineKind, DynamicTool, Tool, ToolExecutionError, ToolOutput};
+use shuvarie_llm::{
+    DiffLine, DiffLineKind, DynamicTool, FileChange, Tool, ToolContext, ToolExecutionError,
+    ToolOutput,
+};
 
 use crate::Skills;
 use crate::WebSearchConfig;
@@ -179,6 +182,72 @@ impl FileLocks {
     }
 }
 
+/// One file change a tool made, streamed to the core task the moment the write
+/// lands — before the call returns. The edit tools may still wait (bounded)
+/// for the language server's diagnostics after writing; streaming the change
+/// lets the TUI show the diff right away instead of holding it behind that
+/// wait.
+#[derive(Clone)]
+pub struct FileChangeChunk {
+    /// The subagent spawn the change happened under (`None` for the main
+    /// agent's own calls).
+    pub parent: Option<String>,
+    /// The agent-facing tool name (the fallback block match, and the name the
+    /// core reports the change under).
+    pub tool: String,
+    /// The provider call id that ties the change to its own block while the
+    /// call is still running.
+    pub call_id: String,
+    pub file_change: FileChange,
+}
+
+/// Bounded channel sender carrying live file changes from the edit tools to
+/// the core task, mirroring [`ShellOutputTx`] for shell output. Each clone is
+/// tagged with the owning subagent spawn so a subagent's change lands in its
+/// own block.
+#[derive(Clone)]
+pub struct FileChangeTx {
+    tx: tokio::sync::mpsc::Sender<FileChangeChunk>,
+    parent: Option<String>,
+}
+
+impl FileChangeTx {
+    pub fn new(tx: tokio::sync::mpsc::Sender<FileChangeChunk>) -> Self {
+        Self { tx, parent: None }
+    }
+
+    /// The same sender tagged with the subagent spawn the call runs under.
+    pub fn tagged(&self, parent: &str) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            parent: Some(parent.to_string()),
+        }
+    }
+
+    /// Report a change for the call `ctx` serves. A call outside rig's
+    /// dispatch (a codemode script's nested call, a direct test call) carries
+    /// no call id and has no block of its own to draw the change in, so it
+    /// reports nothing; the final tool result still carries the change.
+    /// Delivery never blocks the tool: a full channel (the core task wedged)
+    /// drops the early update rather than stalling the write.
+    pub(crate) fn report(&self, tool: &str, ctx: &ToolContext, file_change: FileChange) {
+        let Some(call_id) = ctx
+            .get::<shuvarie_llm::CallId>()
+            .ok()
+            .flatten()
+            .map(|id| id.to_string())
+        else {
+            return;
+        };
+        let _ = self.tx.try_send(FileChangeChunk {
+            parent: self.parent.clone(),
+            tool: tool.to_string(),
+            call_id,
+            file_change,
+        });
+    }
+}
+
 pub(crate) fn arg_value(args: &Value, key: &str) -> Result<String, String> {
     args.get(key)
         .and_then(Value::as_str)
@@ -261,6 +330,7 @@ pub(crate) fn compute_diff(old: &str, new: &str) -> Vec<DiffLine> {
 pub fn all_tools(
     lsp: SharedManager,
     locks: FileLocks,
+    file_changes: FileChangeTx,
     read_cache: ReadCache,
     max_output_chars: usize,
     max_output_bytes: usize,
@@ -299,12 +369,15 @@ pub fn all_tools(
     }));
     tools.extend(scene_tool("write_file", scene, &access, true, |access| {
         WriteFile::new(read_cache.clone(), Some(lsp.clone()), locks.clone(), access)
+            .with_file_changes(file_changes.clone())
     }));
     tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
         EditFile::new(Some(lsp.clone()), locks.clone(), access)
+            .with_file_changes(file_changes.clone())
     }));
     tools.extend(scene_tool("apply_patch", scene, &access, true, |access| {
         crate::apply_patch::ApplyPatch::new(Some(lsp.clone()), locks.clone(), access)
+            .with_file_changes(file_changes.clone())
     }));
     tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
         DeleteFile::new(locks.clone(), access)
@@ -425,6 +498,7 @@ pub fn all_tools(
 pub fn subagent_tools(
     lsp: SharedManager,
     locks: FileLocks,
+    file_changes: FileChangeTx,
     max_output_chars: usize,
     max_output_bytes: usize,
     access: Access,
@@ -451,12 +525,15 @@ pub fn subagent_tools(
     }));
     tools.extend(scene_tool("write_file", scene, &access, true, |access| {
         WriteFile::new(read_cache.clone(), Some(lsp.clone()), locks.clone(), access)
+            .with_file_changes(file_changes.clone())
     }));
     tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
         EditFile::new(Some(lsp.clone()), locks.clone(), access)
+            .with_file_changes(file_changes.clone())
     }));
     tools.extend(scene_tool("apply_patch", scene, &access, true, |access| {
         crate::apply_patch::ApplyPatch::new(Some(lsp.clone()), locks.clone(), access)
+            .with_file_changes(file_changes.clone())
     }));
     tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
         DeleteFile::new(locks.clone(), access)
@@ -533,6 +610,7 @@ mod tests {
     ) -> Vec<String> {
         let (question_tx, _question_rx) = tokio::sync::mpsc::channel(1);
         let (shell_tx, _shell_rx) = tokio::sync::mpsc::channel(1);
+        let (file_change_tx, _file_change_rx) = tokio::sync::mpsc::channel(1);
         let lsp = std::sync::Arc::new(tokio::sync::Mutex::new(shuvarie_lsp::LspManager::new(
             std::path::PathBuf::from("."),
             false,
@@ -541,6 +619,7 @@ mod tests {
         all_tools(
             lsp,
             FileLocks::new(),
+            FileChangeTx::new(file_change_tx),
             ReadCache::new(),
             100,
             100,

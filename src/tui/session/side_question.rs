@@ -217,6 +217,19 @@ impl SideQuestionPanel {
                     stderr,
                 });
             }
+            SideQuestionEvent::ToolFileChange {
+                tool,
+                parent,
+                call_id,
+                file_change,
+            } => {
+                self.chat.update(ChatMessage::ToolFileChange {
+                    tool,
+                    parent,
+                    call_id: Some(call_id),
+                    file_change,
+                });
+            }
             SideQuestionEvent::SubagentStarted {
                 instruction,
                 call_id,

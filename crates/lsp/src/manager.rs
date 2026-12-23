@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +17,20 @@ use crate::util::{language_for_extension, matches_filter, to_file_url};
 /// A server that never answers would otherwise hold the manager lock — and
 /// every tool that needs it — for the rest of the session.
 const INITIALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What [`LspManager::on_file_change`] did with an edited file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileChangeOutcome {
+    /// No server serves the file, so no diagnostics will follow.
+    Unserved,
+    /// A server was told about the change and is warm (it has published
+    /// before): diagnostics for the new content usually publish promptly.
+    Notified,
+    /// A server was told about the change but is still starting or loading
+    /// the workspace: a publish can take many seconds, far longer than an
+    /// edit should wait for.
+    Warming,
+}
 
 pub struct LspManager {
     workspace_root: PathBuf,
@@ -39,6 +53,11 @@ pub struct LspManager {
     /// must stay available to the other (the core task, which forwards them to
     /// the TUI).
     pending_updates: Vec<DiagnosticUpdate>,
+    /// Servers that have published diagnostics at least once. A server that
+    /// has not is still loading the workspace (indexing, a cold start can take
+    /// many seconds), so an edit tool must not wait for its publish: the wait
+    /// would only burn its timeout and hold up the turn.
+    warm_servers: BTreeSet<String>,
     diagnostics_rx: tokio::sync::mpsc::UnboundedReceiver<DiagnosticEvent>,
     diagnostics_tx: tokio::sync::mpsc::UnboundedSender<DiagnosticEvent>,
     on_status: tokio::sync::mpsc::UnboundedSender<()>,
@@ -60,6 +79,7 @@ impl LspManager {
             diagnostics: BTreeMap::new(),
             publish_epochs: BTreeMap::new(),
             pending_updates: Vec::new(),
+            warm_servers: BTreeSet::new(),
             diagnostics_rx: diag_rx,
             diagnostics_tx: diag_tx,
             on_status: status_tx,
@@ -99,6 +119,9 @@ impl LspManager {
     /// drained the channel first.
     pub async fn pump_diagnostics(&mut self) {
         while let Ok((server, uri, diags)) = self.diagnostics_rx.try_recv() {
+            // Any publish proves the server is up and analyzing: later edits
+            // can expect a prompt publish for their own changes.
+            self.warm_servers.insert(server.clone());
             let path = uri
                 .to_file_path()
                 .ok()
@@ -277,6 +300,7 @@ impl LspManager {
         // A stopped server can publish nothing more: its diagnostics would
         // otherwise linger and keep counting toward `diagnostics_for`.
         self.diagnostics.remove(name);
+        self.warm_servers.remove(name);
         let _ = self.on_status.send(());
         Ok(())
     }
@@ -332,42 +356,47 @@ impl LspManager {
 
     /// Tell the server serving `path` that the file now holds `content`,
     /// opening the document when the server has not been shown it yet (only
-    /// opened documents get diagnostics). `false` when no server serves the
-    /// file — LSP is disabled, the extension matches no configured spec, the
-    /// spec opts out of auto-start and its server is not running, or the
-    /// server binary is missing — so no diagnostics will follow and there is
-    /// nothing to wait for.
-    pub async fn on_file_change(&mut self, path: &Path, content: &str) -> bool {
+    /// opened documents get diagnostics). The returned [`FileChangeOutcome`]
+    /// says whether a publish is expected promptly, whether the server that
+    /// would publish it is still starting, or whether no server serves the
+    /// file at all — LSP is disabled, the extension matches no configured
+    /// spec, the spec opts out of auto-start and its server is not running, or
+    /// the server binary is missing.
+    pub async fn on_file_change(&mut self, path: &Path, content: &str) -> FileChangeOutcome {
         if !self.enabled {
-            return false;
+            return FileChangeOutcome::Unserved;
         }
         let Some(lang) = language_for_extension(&self.specs, path) else {
-            return false;
+            return FileChangeOutcome::Unserved;
         };
         let Some(spec) = self.specs.get(&lang).cloned() else {
-            return false;
+            return FileChangeOutcome::Unserved;
         };
         if !self.servers.contains_key(&lang) {
             // `auto_start` governs starting a server, not notifying one the
             // user started explicitly.
             if !spec.auto_start {
-                return false;
+                return FileChangeOutcome::Unserved;
             }
             if registry::probe(&spec.command[0]).is_none() {
-                return false;
+                return FileChangeOutcome::Unserved;
             }
             if self.start(&lang).await.is_err() {
-                return false;
+                return FileChangeOutcome::Unserved;
             }
         }
         let Some(server) = self.servers.get(&lang) else {
-            return false;
+            return FileChangeOutcome::Unserved;
         };
         let Some(uri) = self.file_url(path) else {
-            return false;
+            return FileChangeOutcome::Unserved;
         };
         server.did_open(&uri, &lang, content).await;
-        true
+        if self.warm_servers.contains(&lang) {
+            FileChangeOutcome::Notified
+        } else {
+            FileChangeOutcome::Warming
+        }
     }
 
     pub async fn on_file_close(&mut self, path: &Path) {
@@ -658,11 +687,16 @@ mod tests {
         let mut manager = LspManager::new(root.clone(), true, specs);
         std::fs::write(root.join("a.fake"), "BROKEN\n").expect("write file");
 
+        // The server is auto-started by the first change, so it is not warm
+        // yet: a publish may be a whole workspace indexing away.
         assert!(
-            manager
-                .on_file_change(Path::new("a.fake"), "clean\nBROKEN\n")
-                .await,
-            "the fake server serves .fake files"
+            matches!(
+                manager
+                    .on_file_change(Path::new("a.fake"), "clean\nBROKEN\n")
+                    .await,
+                FileChangeOutcome::Warming
+            ),
+            "a freshly started server is still warming"
         );
         let key = manager.diagnostics_key(Path::new("a.fake"));
         assert_eq!(key, "a.fake", "keyed relative to the workspace root");
@@ -674,8 +708,13 @@ mod tests {
         assert_eq!(diags[0].message, "found BROKEN");
 
         // A clean rewrite republishes an empty set: the epoch moves and the
-        // file drops out of the map.
-        assert!(manager.on_file_change(Path::new("a.fake"), "clean\n").await);
+        // file drops out of the map. The server has published, so it is warm
+        // and the next edit can expect its own publish promptly.
+        assert_eq!(
+            manager.on_file_change(Path::new("a.fake"), "clean\n").await,
+            FileChangeOutcome::Notified,
+            "a server that has published is warm"
+        );
         wait_for_epoch(&mut manager, &key, 1).await;
         assert!(manager.diagnostics_for(&key).is_empty());
     }
@@ -685,10 +724,11 @@ mod tests {
     #[tokio::test]
     async fn on_file_change_reports_no_server_when_disabled() {
         let mut manager = LspManager::new(PathBuf::from("/ws"), false, BTreeMap::new());
-        assert!(
-            !manager
+        assert_eq!(
+            manager
                 .on_file_change(Path::new("a.rs"), "fn main() {}")
-                .await
+                .await,
+            FileChangeOutcome::Unserved
         );
     }
 }

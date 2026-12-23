@@ -357,6 +357,15 @@ pub enum ChatMessage {
         stdout: String,
         stderr: String,
     },
+    /// A file change a still-running tool made: its diff shows while the call
+    /// may still be waiting on the language server for diagnostics. The later
+    /// [`ChatMessage::ToolFinished`] carries the same change again.
+    ToolFileChange {
+        tool: String,
+        parent: Option<String>,
+        call_id: Option<String>,
+        file_change: FileChange,
+    },
     /// A `subagent` spawn opened: the main chat shows its block; its inner
     /// activity (text, reasoning, tool calls) carries the spawn's call id as
     /// its `parent`.
@@ -1109,6 +1118,32 @@ impl Chat {
                 }
                 let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::Output { stdout, stderr }))
+                });
+                if updated {
+                    self.touch_in_flight();
+                }
+            }
+            ChatMessage::ToolFileChange {
+                tool,
+                parent,
+                call_id,
+                file_change,
+            } => {
+                if let Some(parent) = parent {
+                    let applied = self.with_subagent(&parent, |subagent| {
+                        subagent.update(SubagentMessage::ToolFileChange {
+                            tool: tool.clone(),
+                            call_id: call_id.clone(),
+                            file_change: file_change.clone(),
+                        })
+                    });
+                    if applied {
+                        self.touch_in_flight();
+                    }
+                    return;
+                }
+                let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
+                    block.update(BlockMessage::Tool(ToolMessage::FileChange(file_change)))
                 });
                 if updated {
                     self.touch_in_flight();

@@ -20,7 +20,7 @@ use crate::lsp_manager::SharedManager;
 use crate::passphrase::PassphraseGate;
 use crate::scenes::Scene;
 use crate::shell::Shell;
-use crate::tools::{self, FileLocks, ShellOutputTx};
+use crate::tools::{self, FileChangeTx, FileLocks, ShellOutputTx};
 
 /// What the main agent sees as the `subagent` tool's description.
 pub const SUBAGENT_DESCRIPTION: &str = "Spawn a subagent: a fresh agent with its own conversation and the \
@@ -55,6 +55,7 @@ pub fn build_subagent(
     model: &str,
     lsp: SharedManager,
     locks: FileLocks,
+    file_changes: FileChangeTx,
     worker_max_turns: usize,
     max_output_chars: usize,
     max_output_bytes: usize,
@@ -87,6 +88,7 @@ pub fn build_subagent(
         tools::subagent_tools(
             lsp.clone(),
             locks.clone(),
+            file_changes.tagged(parent),
             max_output_chars,
             max_output_bytes,
             access.clone(),
@@ -131,6 +133,8 @@ mod tests {
 
     fn build(scene: &Scene) -> SubagentSet {
         let (tx, _rx) = tokio::sync::mpsc::channel::<crate::tools::ShellChunk>(4);
+        let (file_change_tx, _file_change_rx) =
+            tokio::sync::mpsc::channel::<crate::tools::FileChangeChunk>(4);
         build_subagent(
             ProviderClient::build(
                 ProviderKind::new(selune::ProviderType::Ollama, None),
@@ -145,6 +149,7 @@ mod tests {
                 Default::default(),
             ))),
             FileLocks::new(),
+            FileChangeTx::new(file_change_tx),
             1,
             100,
             100,

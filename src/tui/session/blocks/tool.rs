@@ -53,6 +53,10 @@ pub enum ToolMessage {
         stdout: String,
         stderr: String,
     },
+    /// The call wrote its change while still running (the edit tools stream
+    /// the diff before any post-write diagnostics wait): show it now, with
+    /// the live diagnostics column refreshing as the server publishes.
+    FileChange(FileChange),
     Finish {
         ok: bool,
         output: String,
@@ -413,6 +417,14 @@ impl ToolBlock {
                 }
                 self.output = stdout;
                 self.stderr = stderr;
+                self.body_rev += 1;
+                true
+            }
+            ToolMessage::FileChange(file_change) => {
+                if !self.is_active() || self.file_change == Some(file_change.clone()) {
+                    return false;
+                }
+                self.file_change = Some(file_change);
                 self.body_rev += 1;
                 true
             }
@@ -1586,6 +1598,59 @@ mod tests {
             duration_ms: 10,
         });
         block
+    }
+
+    /// A file change streamed while the call is still running (the edit tools
+    /// report the write before their LSP diagnostics wait) paints the diff on
+    /// the running block, and a late duplicate after the finish is ignored.
+    #[test]
+    fn a_running_block_shows_a_streamed_file_change() {
+        let env = ChatEnv {
+            rev: 0,
+            lsp_diagnostics: &BTreeMap::new(),
+            media: crate::tui::session::media::shared_test_store(),
+        };
+        let change = FileChange::Edit {
+            path: "src/main.rs".to_string(),
+            diff: vec![DiffLine {
+                kind: DiffLineKind::Add,
+                old_line: None,
+                new_line: Some(1),
+                text: "        let value = new();\n".to_string(),
+                edits: Vec::new(),
+            }],
+            original: String::new(),
+            new: String::new(),
+        };
+        let mut block = ToolBlock::new("edit_file", r#"{"path":"src/main.rs"}"#.to_string(), None);
+        assert!(block.update(ToolMessage::FileChange(change.clone())));
+        let text = block_text(&block, &env);
+        assert!(text.contains("let value = new();"), "{text}");
+        assert!(
+            block.is_running(),
+            "the call is still waiting on diagnostics"
+        );
+        assert!(
+            !block.update(ToolMessage::FileChange(change)),
+            "the same change again is a no-op"
+        );
+
+        block.update(ToolMessage::Finish {
+            ok: true,
+            output: String::new(),
+            stderr: String::new(),
+            file_change: None,
+            duration_ms: 10,
+        });
+        assert!(
+            !block.update(ToolMessage::FileChange(FileChange::Edit {
+                path: "src/main.rs".to_string(),
+                diff: Vec::new(),
+                original: String::new(),
+                new: String::new(),
+            })),
+            "a change arriving after the finish is ignored"
+        );
     }
 
     #[test]

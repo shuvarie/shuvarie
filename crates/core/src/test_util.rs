@@ -52,6 +52,19 @@ pub(crate) fn new_ctx() -> ToolContext {
     ToolContext::new()
 }
 
+/// The fake LSP server example binary (`cargo test --all-targets` builds it);
+/// `None` when the path is missing (unusual profile or target layout), so a
+/// caller can skip instead of fail.
+pub(crate) fn fake_lsp_server() -> Option<String> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../target/debug/examples/fake-lsp-server"
+    );
+    std::path::Path::new(path)
+        .exists()
+        .then(|| path.to_string())
+}
+
 /// Builtin-default permissions compiled against the current cwd. Ask
 /// verdicts fail fast: the gate's receiver is dropped, so a paused request
 /// resolves to a denial instead of hanging the test.

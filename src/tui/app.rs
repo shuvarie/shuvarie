@@ -1945,6 +1945,19 @@ impl App {
                     stderr,
                 },
             ))),
+            CoreEvent::ToolFileChange {
+                tool,
+                parent,
+                call_id,
+                file_change,
+            } => Some(AppMessage::Session(SessionMessage::Chat(
+                ChatMessage::ToolFileChange {
+                    tool,
+                    parent,
+                    call_id: Some(call_id),
+                    file_change,
+                },
+            ))),
             CoreEvent::BashStarted { id, command } => Some(AppMessage::Session(
                 SessionMessage::Bash(BashMessage::Started { id, command }),
             )),

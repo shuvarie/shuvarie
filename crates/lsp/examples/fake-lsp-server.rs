@@ -3,6 +3,10 @@
 //! `didOpen`/`didChange` publishes one error for each line containing
 //! `BROKEN` (an empty set otherwise).
 //!
+//! Test knobs: `--delay-ms N` sleeps N milliseconds before each publish, and
+//! `--wait-for PATH` blocks the publish until `PATH` exists (lets a test hold
+//! a server's diagnostics open while it exercises the edit tool around it).
+//!
 //! Run standalone: `cargo run -p shuvarie-lsp --example fake-lsp-server`.
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -76,6 +80,21 @@ fn document(params: &Value) -> Option<(String, &str)> {
 }
 
 fn main() {
+    let mut args = std::env::args().skip(1);
+    let mut delay_ms = 0u64;
+    let mut wait_for: Option<std::path::PathBuf> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--delay-ms" => {
+                delay_ms = args
+                    .next()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+            }
+            "--wait-for" => wait_for = args.next().map(std::path::PathBuf::from),
+            _ => {}
+        }
+    }
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();
@@ -98,6 +117,14 @@ fn main() {
                 if let Some(params) = message.get("params")
                     && let Some((uri, text)) = document(params)
                 {
+                    if let Some(path) = &wait_for {
+                        while !path.exists() {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
                     let publish = json!({
                         "jsonrpc": "2.0",
                         "method": "textDocument/publishDiagnostics",

@@ -85,6 +85,13 @@ pub enum SubagentMessage {
         stdout: String,
         stderr: String,
     },
+    /// A file change one of the subagent's still-running tools made: its diff
+    /// shows while the call may still wait on the language server.
+    ToolFileChange {
+        tool: String,
+        call_id: Option<String>,
+        file_change: FileChange,
+    },
     /// The spawn answered: `ok` with the report as the main agent's tool
     /// result.
     Finish { ok: bool, duration_ms: u64 },
@@ -272,6 +279,19 @@ impl SubagentBlock {
             } => {
                 let applied = with_inner_tool(&mut self.chat, &tool, call_id.as_deref(), |block| {
                     block.update(ToolMessage::Output { stdout, stderr })
+                });
+                if applied {
+                    self.rev += 1;
+                }
+                applied
+            }
+            SubagentMessage::ToolFileChange {
+                tool,
+                call_id,
+                file_change,
+            } => {
+                let applied = with_inner_tool(&mut self.chat, &tool, call_id.as_deref(), |block| {
+                    block.update(ToolMessage::FileChange(file_change))
                 });
                 if applied {
                     self.rev += 1;

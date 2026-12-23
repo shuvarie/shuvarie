@@ -38,12 +38,19 @@ pub struct ChangedFile<'a> {
 }
 
 /// Tell the LSP servers serving `changed` that those files were written, then
-/// wait (bounded) for each server to publish diagnostics for the new content,
-/// so the model sees them in the tool result rather than only the TUI.
+/// wait (bounded) for each warm server to publish diagnostics for the new
+/// content, so the model sees them in the tool result rather than only the
+/// TUI.
+///
+/// A server that is still starting (or loading/indexing the workspace) is
+/// not waited on: a cold server can take many seconds to publish its first
+/// set, and blocking the edit tool on that would hold up the whole turn. Its
+/// files are reported as pending, and the core task's pump still forwards the
+/// publish to the TUI when it arrives.
 ///
 /// Returns the section to append to the tool output, or `None` when no server
 /// serves any of the files (LSP disabled, no matching spec, or no binary on
-/// PATH) — there are no diagnostics to wait for then.
+/// PATH) — there is nothing to report or wait for then.
 ///
 /// The manager lock is released between polls so other tools and the core
 /// task's diagnostic pump can run while this call waits.
@@ -54,37 +61,56 @@ pub(crate) async fn diagnostics_after_changes(
     if changed.is_empty() {
         return None;
     }
+    // One file's entry in the report, in the order the files were changed.
+    enum Pending {
+        // A warm server was notified and the publish count it has to move
+        // past was recorded.
+        Warm { key: String, epoch: u64 },
+        // A server was notified but is still starting/loading: its first
+        // publish can take far longer than an edit should wait for.
+        Warming { key: String },
+    }
     // Notify every file first, noting the publish count each one has to move
     // past. Anything queued before the change is drained first, so the epoch
     // recorded is that of the pre-change diagnostics.
-    let mut waiting: Vec<(String, u64)> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
     {
         let mut manager = lsp.lock().await;
         manager.pump_diagnostics().await;
         for file in changed {
             let key = manager.diagnostics_key(file.path);
             let epoch = manager.publish_epoch(&key);
-            if manager.on_file_change(file.path, file.content).await {
-                waiting.push((key, epoch));
+            match manager.on_file_change(file.path, file.content).await {
+                shuvarie_lsp::FileChangeOutcome::Notified => {
+                    pending.push(Pending::Warm { key, epoch });
+                }
+                shuvarie_lsp::FileChangeOutcome::Warming => {
+                    pending.push(Pending::Warming { key });
+                }
+                shuvarie_lsp::FileChangeOutcome::Unserved => {}
             }
         }
     }
-    if waiting.is_empty() {
+    if pending.is_empty() {
         return None;
     }
 
     let deadline = tokio::time::Instant::now() + DIAGNOSTICS_TIMEOUT;
     loop {
-        let pending: Vec<String> = {
+        let still_waiting: Vec<String> = {
             let mut manager = lsp.lock().await;
             manager.pump_diagnostics().await;
-            waiting
+            pending
                 .iter()
-                .filter(|(key, epoch)| manager.publish_epoch(key) <= *epoch)
-                .map(|(key, _)| key.clone())
+                .filter_map(|entry| match entry {
+                    Pending::Warm { key, epoch } if manager.publish_epoch(key) <= *epoch => {
+                        Some(key.clone())
+                    }
+                    _ => None,
+                })
                 .collect()
         };
-        if pending.is_empty() || tokio::time::Instant::now() >= deadline {
+        if still_waiting.is_empty() || tokio::time::Instant::now() >= deadline {
             break;
         }
         tokio::time::sleep(DIAGNOSTICS_POLL).await;
@@ -92,10 +118,19 @@ pub(crate) async fn diagnostics_after_changes(
 
     let manager = lsp.lock().await;
     let mut report = String::from("\nLSP diagnostics:\n");
-    for (key, epoch) in &waiting {
-        let published = manager.publish_epoch(key) > *epoch;
-        let diagnostics = manager.diagnostics_for(key);
-        push_file_report(&mut report, key, &diagnostics, published);
+    for entry in &pending {
+        match entry {
+            Pending::Warm { key, epoch } => {
+                let published = manager.publish_epoch(key) > *epoch;
+                let diagnostics = manager.diagnostics_for(key);
+                push_file_report(&mut report, key, &diagnostics, published);
+            }
+            Pending::Warming { key } => {
+                report.push_str(&format!(
+                    "  {key}: pending (LSP server still starting; call `lsp analyze` to wait for diagnostics)\n"
+                ));
+            }
+        }
     }
     Some(report)
 }
@@ -283,24 +318,12 @@ mod tests {
         assert!(diagnostics_after_changes(&lsp, &[]).await.is_none());
     }
 
-    /// The fake server example built by `cargo test --all-targets`; a missing
-    /// path (unusual profile or target layout) skips the test instead of
-    /// failing it.
-    fn fake_server() -> Option<String> {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/debug/examples/fake-lsp-server"
-        );
-        std::path::Path::new(path)
-            .exists()
-            .then(|| path.to_string())
-    }
-
-    /// End to end: the edit's changed file is announced, the server's publish
-    /// is waited for, and the section the model reads carries the diagnostic.
+    /// End to end: the edit's changed file is announced; a server that is
+    /// still starting is not waited on, a warm server's publish is waited for,
+    /// and the section the model reads carries the diagnostic.
     #[tokio::test]
     async fn diagnostics_after_changes_waits_for_the_published_set() {
-        let Some(bin) = fake_server() else {
+        let Some(bin) = crate::test_util::fake_lsp_server() else {
             eprintln!("skipping: fake-lsp-server example binary not found");
             return;
         };
@@ -320,6 +343,9 @@ mod tests {
         let path = root.join("a.fake");
         std::fs::write(&path, "BROKEN\n").expect("write file");
 
+        // The first change auto-starts the server: it is still loading the
+        // workspace, so the edit reports the diagnostics as pending instead of
+        // waiting out its timeout on a server that cannot answer yet.
         let changed = [ChangedFile {
             path: path.as_path(),
             content: "ok\nBROKEN\n",
@@ -327,9 +353,48 @@ mod tests {
         let report = diagnostics_after_changes(&lsp, &changed)
             .await
             .expect("a serving server yields a section");
+        assert!(
+            report.contains(
+                "a.fake: pending (LSP server still starting; call `lsp analyze` to wait for diagnostics)"
+            ),
+            "{report}"
+        );
+
+        // The server publishes once it is ready; that publish also makes it
+        // warm for the next edit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut manager = lsp.lock().await;
+            manager.pump_diagnostics().await;
+            if manager.publish_epoch("a.fake") > 0 {
+                // The pump queued the publish for the TUI too, without
+                // consuming it.
+                let updates = manager.take_updates();
+                assert_eq!(updates.len(), 1, "{updates:?}");
+                assert_eq!(updates[0].path, "a.fake");
+                assert_eq!(updates[0].diagnostics.len(), 1);
+                break;
+            }
+            drop(manager);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no diagnostics published for a.fake"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // A warm server's publish is waited for, and the section the model
+        // reads carries the diagnostic for the new content.
+        let changed = [ChangedFile {
+            path: path.as_path(),
+            content: "ok\nok\nBROKEN\n",
+        }];
+        let report = diagnostics_after_changes(&lsp, &changed)
+            .await
+            .expect("a serving server yields a section");
         assert_eq!(
             report,
-            "\nLSP diagnostics:\n  a.fake:2:1: error: found BROKEN\n"
+            "\nLSP diagnostics:\n  a.fake:3:1: error: found BROKEN\n"
         );
         // The wait drained the publish for its own accounting, but did not
         // consume it: the core task's pump still forwards it, which is what
@@ -338,6 +403,7 @@ mod tests {
         assert_eq!(updates.len(), 1, "{updates:?}");
         assert_eq!(updates[0].path, "a.fake");
         assert_eq!(updates[0].diagnostics.len(), 1);
+        assert_eq!(updates[0].diagnostics[0].line, 3);
 
         // A clean rewrite reports the file as clean rather than silent.
         let changed = [ChangedFile {

@@ -45,6 +45,7 @@ fn roster(
 ) -> ToolSet {
     let (question_tx, _question_rx) = tokio::sync::mpsc::channel(1);
     let (shell_tx, _shell_rx) = tokio::sync::mpsc::channel(1);
+    let (file_change_tx, _file_change_rx) = tokio::sync::mpsc::channel(1);
     let lsp = std::sync::Arc::new(tokio::sync::Mutex::new(shuvarie_lsp::LspManager::new(
         std::path::PathBuf::from("."),
         false,
@@ -53,6 +54,7 @@ fn roster(
     let tools = all_tools(
         lsp,
         FileLocks::new(),
+        crate::tools::FileChangeTx::new(file_change_tx),
         ReadCache::new(),
         100,
         100,

@@ -99,6 +99,18 @@ pub enum Event {
         stdout: String,
         stderr: String,
     },
+    /// A file change a tool made, streamed the moment the write landed — the
+    /// edit tools may still wait (bounded) for LSP diagnostics before their
+    /// [`Event::ToolFinished`], and the block shows the diff (and live
+    /// diagnostics) from this event on.
+    ToolFileChange {
+        tool: String,
+        parent: Option<String>,
+        /// The provider call id of the still-running call the change belongs
+        /// to: batched edits of one file resolve to their own blocks by it.
+        call_id: String,
+        file_change: FileChange,
+    },
     /// A bash-mode (`!`) command started running; display-only, never
     /// persisted or sent to the model. `id` routes the follow-up events.
     BashStarted {
@@ -544,6 +556,12 @@ pub enum SideQuestionEvent {
         call_id: Option<String>,
         stdout: String,
         stderr: String,
+    },
+    ToolFileChange {
+        tool: String,
+        parent: Option<String>,
+        call_id: String,
+        file_change: FileChange,
     },
     SubagentStarted {
         instruction: String,

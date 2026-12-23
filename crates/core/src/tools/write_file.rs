@@ -6,7 +6,7 @@ use shuvarie_llm::{FileChange, Tool, ToolContext, ToolExecutionError, ToolOutput
 use crate::lsp_manager::SharedManager;
 use crate::permissions::{Access, PathKind};
 
-use super::{FileLocks, ReadCache, arg_value};
+use super::{FileChangeTx, FileLocks, ReadCache, arg_value};
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -15,6 +15,7 @@ pub(crate) struct WriteFile {
     lsp: Option<SharedManager>,
     locks: FileLocks,
     access: Access,
+    file_changes: Option<FileChangeTx>,
 }
 
 impl WriteFile {
@@ -29,7 +30,16 @@ impl WriteFile {
             lsp,
             locks,
             access,
+            file_changes: None,
         }
+    }
+
+    /// Stream the change to the core task as soon as it is written, before
+    /// the (bounded) LSP diagnostics wait that follows: the TUI shows the diff
+    /// while the tool is still running.
+    pub(crate) fn with_file_changes(mut self, file_changes: FileChangeTx) -> Self {
+        self.file_changes = Some(file_changes);
+        self
     }
 }
 
@@ -69,6 +79,7 @@ impl Tool for WriteFile {
         let lsp = self.lsp.clone();
         let locks = self.locks.clone();
         let access = self.access.clone();
+        let file_changes = self.file_changes.clone();
         let result: Result<ToolOutput, String> = async move {
             let path = arg_value(&args, "path")?;
             let content = arg_value(&args, "content")?;
@@ -79,49 +90,63 @@ impl Tool for WriteFile {
             }
             let abs = access.resolve_write(&path)?;
             access.authorize_path(PathKind::Write, &abs, &path).await?;
-            let _file_lock = locks.lock(&abs).await;
-            let exists = abs.exists();
-            match mode {
-                Some("create") if exists => {
-                    return Err(format!(
-                        "'{path}' already exists; use mode 'overwrite' (after reading it) to replace it"
-                    ));
+            // The per-file lock covers only the write: it is released before
+            // the (bounded) LSP diagnostics wait below, so a concurrent edit
+            // of the same file is not blocked behind the language server.
+            let (content, original_text) = {
+                let _file_lock = locks.lock(&abs).await;
+                let exists = abs.exists();
+                match mode {
+                    Some("create") if exists => {
+                        return Err(format!(
+                            "'{path}' already exists; use mode 'overwrite' (after reading it) to replace it"
+                        ));
+                    }
+                    Some("overwrite") | None if exists && !read_cache.was_read(&path) => {
+                        return Err(format!(
+                            "'{path}' exists but was not read this turn; read it with read_file before overwriting, or pass mode 'create' for a new file"
+                        ));
+                    }
+                    _ => {}
                 }
-                Some("overwrite") | None if exists && !read_cache.was_read(&path) => {
-                    return Err(format!(
-                        "'{path}' exists but was not read this turn; read it with read_file before overwriting, or pass mode 'create' for a new file"
-                    ));
+                if let Some(parent) = abs.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
                 }
-                _ => {}
-            }
-            if let Some(parent) = abs.parent() {
-                tokio::fs::create_dir_all(parent)
+                let original = tokio::fs::read(&abs).await.ok();
+                let original_text = original
+                    .as_deref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+                let had_bom = original.as_deref().is_some_and(|b| b.starts_with(UTF8_BOM));
+                let content_bare = content.trim_start_matches('\u{FEFF}');
+                let content = if had_bom || content_bare.len() != content.len() {
+                    format!("\u{FEFF}{content_bare}")
+                } else {
+                    content_bare.to_string()
+                };
+                let tmp_path = abs.with_extension(format!(
+                    "{}tmp",
+                    abs.extension()
+                        .map(|e| format!("{e}.", e = e.to_string_lossy()))
+                        .unwrap_or_default()
+                ));
+                tokio::fs::write(&tmp_path, &content)
                     .await
-                    .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-            }
-            let original = tokio::fs::read(&abs).await.ok();
-            let original_text = original
-                .as_deref()
-                .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-            let had_bom = original.as_deref().is_some_and(|b| b.starts_with(UTF8_BOM));
-            let content_bare = content.trim_start_matches('\u{FEFF}');
-            let content = if had_bom || content_bare.len() != content.len() {
-                format!("\u{FEFF}{content_bare}")
-            } else {
-                content_bare.to_string()
+                    .map_err(|e| format!("write {path}: {e}"))?;
+                if let Err(e) = tokio::fs::rename(&tmp_path, &abs).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(format!("write {path}: {e}"));
+                }
+                (content, original_text)
             };
-            let tmp_path = abs.with_extension(format!(
-                "{}tmp",
-                abs.extension()
-                    .map(|e| format!("{e}.", e = e.to_string_lossy()))
-                    .unwrap_or_default()
-            ));
-            tokio::fs::write(&tmp_path, &content)
-                .await
-                .map_err(|e| format!("write {path}: {e}"))?;
-            if let Err(e) = tokio::fs::rename(&tmp_path, &abs).await {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return Err(format!("write {path}: {e}"));
+            let file_change = FileChange::Write {
+                path: path.clone(),
+                content: content.clone(),
+                original: original_text,
+            };
+            if let Some(file_changes) = &file_changes {
+                file_changes.report(Self::NAME, ctx, file_change.clone());
             }
             let mut summary = format!("wrote {} bytes to {path}", content.len());
             if let Some(lsp) = &lsp {
@@ -135,11 +160,7 @@ impl Tool for WriteFile {
                     summary.push_str(&diagnostics);
                 }
             }
-            let _ = ctx.insert_result(FileChange::Write {
-                path,
-                content,
-                original: original_text,
-            });
+            let _ = ctx.insert_result(file_change);
             Ok(ToolOutput::text(summary))
         }
         .await;

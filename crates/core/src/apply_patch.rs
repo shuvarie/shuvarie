@@ -4,7 +4,7 @@ use shuvarie_llm::{
 };
 
 use crate::lsp_manager::SharedManager;
-use crate::tools::{FileLocks, arg_value, compute_diff};
+use crate::tools::{FileChangeTx, FileLocks, arg_value, compute_diff};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Hunk {
@@ -379,6 +379,7 @@ pub struct ApplyPatch {
     lsp: Option<SharedManager>,
     locks: FileLocks,
     access: crate::permissions::Access,
+    file_changes: Option<FileChangeTx>,
 }
 
 impl ApplyPatch {
@@ -387,7 +388,20 @@ impl ApplyPatch {
         locks: FileLocks,
         access: crate::permissions::Access,
     ) -> Self {
-        Self { lsp, locks, access }
+        Self {
+            lsp,
+            locks,
+            access,
+            file_changes: None,
+        }
+    }
+
+    /// Stream the change to the core task as soon as the writes land, before
+    /// the (bounded) LSP diagnostics wait that follows: the TUI shows the
+    /// diff while the tool is still running.
+    pub fn with_file_changes(mut self, file_changes: FileChangeTx) -> Self {
+        self.file_changes = Some(file_changes);
+        self
     }
 }
 
@@ -425,6 +439,7 @@ impl Tool for ApplyPatch {
         let lsp = self.lsp.clone();
         let locks = self.locks.clone();
         let access = self.access.clone();
+        let file_changes = self.file_changes.clone();
         let result: Result<ToolOutput, String> = async move {
             let patch_text = arg_value(&args, "patchText")?;
             let hunks = parse_patch(&patch_text)?;
@@ -637,6 +652,16 @@ impl Tool for ApplyPatch {
                     }
                 }
             }
+            // The target-file locks cover only the writes above: release them
+            // before the (bounded) LSP diagnostics wait below, so a concurrent
+            // edit of any touched file is not blocked behind the language
+            // server.
+            drop(patch_locks);
+
+            let file_change = FileChange::Patch { files: changes };
+            if let Some(file_changes) = &file_changes {
+                file_changes.report(Self::NAME, ctx, file_change.clone());
+            }
 
             let mut changed: Vec<(std::path::PathBuf, String)> = Vec::new();
             for planned in &planned {
@@ -671,7 +696,7 @@ impl Tool for ApplyPatch {
                     output.push_str(&diagnostics);
                 }
             }
-            let _ = ctx.insert_result(FileChange::Patch { files: changes });
+            let _ = ctx.insert_result(file_change);
             Ok(ToolOutput::text(output))
         }
         .await;
