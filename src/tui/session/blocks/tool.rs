@@ -17,6 +17,7 @@ use crate::tui::session::blocks::{ChatEnv, Segment};
 use crate::tui::session::segment::{BLOCK_PADDING, BodyChunk, BodySource, TextRows, text_width};
 use crate::tui::session::virtualizer::{TurnEst, collapsed_rows, file_change_row_est};
 use crate::tui::{spinner, theme};
+use shuvarie_core::DiagnosticInfo;
 use shuvarie_core::tool_record::ToolRecord;
 
 const COLLAPSED_OUTPUT_LINES: usize = 5;
@@ -1110,7 +1111,7 @@ fn push_question_block_lines(body: &mut BodyBuilder, tool: &ToolBlock) {
 }
 
 fn push_diagnostics_lines(body: &mut BodyBuilder, env: &ChatEnv, path: &str) {
-    let Some(diags) = env.lsp_diagnostics.get(path) else {
+    let Some(diags) = diagnostics_for(env, path) else {
         return;
     };
     if diags.is_empty() {
@@ -1136,6 +1137,27 @@ fn push_diagnostics_lines(body: &mut BodyBuilder, env: &ChatEnv, path: &str) {
             Span::raw(msg).fg(theme::text_dim()),
         ]));
     }
+}
+
+/// The diagnostics the LSP manager published for `path`.
+///
+/// The manager keys them by workspace-relative path, while the path a tool
+/// block carries is whatever the model wrote in its argument: it may be that
+/// same relative path, or one with a leading `./`, or an absolute path under
+/// the workspace. Fall back to the key that names the same file so the
+/// section does not silently vanish for the latter two.
+fn diagnostics_for<'a>(env: &ChatEnv<'a>, path: &str) -> Option<&'a Vec<DiagnosticInfo>> {
+    if let Some(diags) = env.lsp_diagnostics.get(path) {
+        return Some(diags);
+    }
+    let trimmed = path.strip_prefix("./").unwrap_or(path);
+    if let Some(diags) = env.lsp_diagnostics.get(trimmed) {
+        return Some(diags);
+    }
+    env.lsp_diagnostics
+        .iter()
+        .find(|(key, _)| path.ends_with(&format!("/{key}")))
+        .map(|(_, diags)| diags)
 }
 
 fn push_file_change_rows(body: &mut BodyBuilder, change: &FileChange) {
@@ -2201,6 +2223,65 @@ mod tests {
             &serde_json::json!({ "command": command }).to_string(),
             String::new(),
         )
+    }
+
+    /// A file edit's diagnostics section is found whatever shape the tool's
+    /// `path` argument had: the manager keys them by workspace-relative path,
+    /// while the block carries the model's own string (which may be `./`-prefixed
+    /// or absolute).
+    #[test]
+    fn file_edit_diagnostics_match_a_relabelled_path() {
+        use shuvarie_core::{DiagnosticInfo, DiagnosticSeverity};
+
+        let mut diags = BTreeMap::new();
+        diags.insert(
+            "src/a.rs".to_string(),
+            vec![DiagnosticInfo {
+                line: 3,
+                col: 5,
+                end_line: 3,
+                end_col: 6,
+                severity: DiagnosticSeverity::Error,
+                source: None,
+                code: None,
+                message: "cannot find value `x`".to_string(),
+            }],
+        );
+        let env = test_env(&diags);
+        let edit_block = |path: &str| {
+            let mut block = ToolBlock::new("edit_file", format!(r#"{{"path":"{path}"}}"#), None);
+            block.update(ToolMessage::Finish {
+                ok: true,
+                output: String::new(),
+                stderr: String::new(),
+                file_change: Some(FileChange::Edit {
+                    path: path.to_string(),
+                    diff: Vec::new(),
+                    original: String::new(),
+                    new: String::new(),
+                }),
+                duration_ms: 5,
+            });
+            block
+        };
+
+        for path in ["src/a.rs", "./src/a.rs", "/ws/src/a.rs"] {
+            let text = block_text(&edit_block(path), &env);
+            assert!(
+                text.contains("── diagnostics: "),
+                "missing section for {path}: {text}"
+            );
+            assert!(
+                text.contains("3:5") && text.contains("error") && text.contains("cannot find"),
+                "missing diagnostic row for {path}: {text}"
+            );
+        }
+
+        let other = block_text(&edit_block("src/b.rs"), &env);
+        assert!(
+            !other.contains("diagnostics:"),
+            "a file with no published diagnostics shows no section: {other}"
+        );
     }
 
     /// A view context over `diags`, with the shared media store: the shape

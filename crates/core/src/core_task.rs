@@ -1982,9 +1982,15 @@ pub async fn run(
                     }
                 }
             }
-            _ = lsp_pump_tick.tick(), if ctx.lsp.try_lock().map(|m| m.has_active_servers()).unwrap_or(false) => {
+            _ = lsp_pump_tick.tick(), if ctx.lsp.try_lock().map(|m| m.has_active_servers() || m.has_pending_updates()).unwrap_or(false) => {
                 let mut mgr = ctx.lsp.lock().await;
-                let updates = mgr.pump_diagnostics().await;
+                // Pump first (a server's publish lands in the manager's state
+                // even if a tool drained the channel while waiting), then take
+                // every update no consumer has been told about yet: a tool's
+                // wait loop pumps the same channel, so pumping alone must not
+                // consume the publish this arm forwards to the TUI.
+                mgr.pump_diagnostics().await;
+                let updates = mgr.take_updates();
                 let had_updates = !updates.is_empty();
                 for upd in updates {
                     let _ = ctx.event_tx

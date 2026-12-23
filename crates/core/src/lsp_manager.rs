@@ -331,6 +331,13 @@ mod tests {
             report,
             "\nLSP diagnostics:\n  a.fake:2:1: error: found BROKEN\n"
         );
+        // The wait drained the publish for its own accounting, but did not
+        // consume it: the core task's pump still forwards it, which is what
+        // keeps the TUI's sidebar counts and per-block diagnostics current.
+        let updates = lsp.lock().await.take_updates();
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert_eq!(updates[0].path, "a.fake");
+        assert_eq!(updates[0].diagnostics.len(), 1);
 
         // A clean rewrite reports the file as clean rather than silent.
         let changed = [ChangedFile {
@@ -341,5 +348,10 @@ mod tests {
             .await
             .expect("a serving server yields a section");
         assert_eq!(report, "\nLSP diagnostics:\n  a.fake: none\n");
+        // The clearing publish is queued the same way, so the TUI drops the
+        // stale error rather than showing it until the next edit.
+        let updates = lsp.lock().await.take_updates();
+        assert_eq!(updates.len(), 1, "{updates:?}");
+        assert!(updates[0].diagnostics.is_empty());
     }
 }

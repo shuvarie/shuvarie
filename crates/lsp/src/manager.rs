@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
 
 use crate::config::LspServerSpec;
 use crate::registry;
@@ -33,9 +32,15 @@ pub struct LspManager {
     /// file notes the value before notifying the server and waits for it to
     /// move, which is how it tells a stale publish from a fresh one.
     publish_epochs: BTreeMap<String, u64>,
+    /// Every update [`Self::pump_diagnostics`] has drained and no consumer has
+    /// taken yet, for [`Self::take_updates`]. More than one caller pumps the
+    /// manager — a tool waiting for the diagnostics of the file it just wrote
+    /// pumps it every few milliseconds — so an update drained by one consumer
+    /// must stay available to the other (the core task, which forwards them to
+    /// the TUI).
+    pending_updates: Vec<DiagnosticUpdate>,
     diagnostics_rx: tokio::sync::mpsc::UnboundedReceiver<DiagnosticEvent>,
     diagnostics_tx: tokio::sync::mpsc::UnboundedSender<DiagnosticEvent>,
-    supervisor: Option<JoinHandle<()>>,
     on_status: tokio::sync::mpsc::UnboundedSender<()>,
 }
 
@@ -54,9 +59,9 @@ impl LspManager {
             servers: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
             publish_epochs: BTreeMap::new(),
+            pending_updates: Vec::new(),
             diagnostics_rx: diag_rx,
             diagnostics_tx: diag_tx,
-            supervisor: None,
             on_status: status_tx,
         }
     }
@@ -77,39 +82,22 @@ impl LspManager {
         !self.servers.is_empty()
     }
 
-    pub fn start_supervisor(&mut self) {
-        if self.supervisor.is_some() {
-            return;
-        }
-        let mut rx = std::mem::replace(&mut self.diagnostics_rx, {
-            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            rx
-        });
-        // We cannot easily mutate self from the supervisor (borrow); instead, we let the
-        // supervisor relay diagnostics to a channel the core task polls. For simplicity
-        // here, we drain in-band on each public call via `pump_diagnostics`.
-        self.supervisor = Some(tokio::spawn(async move {
-            while let Some((server, uri, diags)) = rx.recv().await {
-                // Forwarded to a no-op here; core task calls pump_diagnostics instead.
-                let _ = server;
-                let _ = uri;
-                let _ = diags;
-            }
-        }));
-    }
-
     pub async fn shutdown_all(&mut self) {
         let names: Vec<String> = self.servers.keys().cloned().collect();
         for name in names {
             let _ = self.stop(&name).await;
         }
-        if let Some(handle) = self.supervisor.take() {
-            handle.abort();
-        }
     }
 
-    pub async fn pump_diagnostics(&mut self) -> Vec<DiagnosticUpdate> {
-        let mut updates = Vec::new();
+    /// Drain the publishes the servers sent since the last call, updating what
+    /// each server currently reports and how many publishes each path has seen.
+    ///
+    /// The drained updates are queued for [`Self::take_updates`] rather than
+    /// handed back, because more than one caller pumps the manager: a tool
+    /// waiting on the file it just edited pumps it too, and the core task's
+    /// event pump has to see everything that was published regardless of who
+    /// drained the channel first.
+    pub async fn pump_diagnostics(&mut self) {
         while let Ok((server, uri, diags)) = self.diagnostics_rx.try_recv() {
             let path = uri
                 .to_file_path()
@@ -121,7 +109,7 @@ impl LspManager {
                 })
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| uri.to_string());
-            updates.push(DiagnosticUpdate {
+            self.pending_updates.push(DiagnosticUpdate {
                 path: path.clone(),
                 diagnostics: diags.clone(),
             });
@@ -133,7 +121,19 @@ impl LspManager {
             }
             *self.publish_epochs.entry(path).or_insert(0) += 1;
         }
-        updates
+    }
+
+    /// Take the updates [`Self::pump_diagnostics`] queued since the last call:
+    /// every publish no consumer has been told about yet. An update stays
+    /// queued however often the channel is pumped, so a drain by one caller
+    /// never steals it from another.
+    pub fn take_updates(&mut self) -> Vec<DiagnosticUpdate> {
+        std::mem::take(&mut self.pending_updates)
+    }
+
+    /// Whether [`Self::take_updates`] has anything to give.
+    pub fn has_pending_updates(&self) -> bool {
+        !self.pending_updates.is_empty()
     }
 
     /// The key diagnostics are stored under for `path`: the workspace-relative
@@ -454,9 +454,6 @@ impl LspManager {
 
 impl Drop for LspManager {
     fn drop(&mut self) {
-        if let Some(handle) = self.supervisor.take() {
-            handle.abort();
-        }
         for (_, server) in std::mem::take(&mut self.servers) {
             server.main_loop.abort();
             if let Ok(mut child) = server.child.try_lock() {
@@ -539,7 +536,8 @@ mod tests {
                 vec![diagnostic(DiagnosticSeverity::Warning)],
             ))
             .expect("send go diagnostics");
-        let updates = manager.pump_diagnostics().await;
+        manager.pump_diagnostics().await;
+        let updates = manager.take_updates();
         assert_eq!(updates.len(), 2);
         assert_eq!(
             manager.counts_for("rust"),
@@ -571,6 +569,40 @@ mod tests {
         assert!(manager.counts_for("rust").is_empty());
         assert!(manager.diagnostics_for("a.rs").is_empty());
         assert_eq!(manager.counts_for("go").warnings, 1);
+    }
+
+    /// A drain by one consumer (a tool waiting for the diagnostics of the file
+    /// it just wrote pumps the manager every few milliseconds) must not steal
+    /// the publish from the other consumer: the core task forwards whatever
+    /// `take_updates` yields to the TUI.
+    #[tokio::test]
+    async fn an_update_survives_a_drain_by_another_consumer() {
+        let mut manager = LspManager::new(PathBuf::from("/ws"), true, BTreeMap::new());
+        manager
+            .diagnostics_tx
+            .send((
+                "rust".to_string(),
+                url("a.rs"),
+                vec![diagnostic(DiagnosticSeverity::Error)],
+            ))
+            .expect("send diagnostics");
+
+        // The waiting tool pumps for its own accounting and takes nothing.
+        manager.pump_diagnostics().await;
+        assert!(manager.has_pending_updates());
+        assert_eq!(manager.diagnostics_for("a.rs").len(), 1);
+
+        // The event pump still gets the update, exactly once.
+        let updates = manager.take_updates();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].path, "a.rs");
+        assert_eq!(updates[0].diagnostics.len(), 1);
+        assert!(!manager.has_pending_updates());
+        assert!(manager.take_updates().is_empty());
+
+        // Pumping with nothing queued leaves the queue empty.
+        manager.pump_diagnostics().await;
+        assert!(manager.take_updates().is_empty());
     }
 
     /// The fake server example built by `cargo test --all-targets`; a missing
