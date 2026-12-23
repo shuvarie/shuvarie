@@ -637,9 +637,16 @@ fn paste_label_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-fn input_block<'a>() -> Block<'a> {
+/// The composer box. Unfocused, its surface dims halfway back toward the page
+/// background so the prompt recedes behind the focused chat.
+fn input_block<'a>(focused: bool) -> Block<'a> {
+    let bg = if focused {
+        theme::surface()
+    } else {
+        theme::mix(theme::surface(), theme::bg(), 0.5)
+    };
     Block::new()
-        .bg(theme::surface())
+        .bg(bg)
         .padding(ratatui::widgets::Padding::symmetric(2, 1))
 }
 
@@ -947,7 +954,7 @@ impl TextArea {
         if area.width == 0 || area.height == 0 {
             return None;
         }
-        let inner = input_block().inner(area);
+        let inner = input_block(true).inner(area);
         if !inner.contains(ratatui::layout::Position::new(column, row)) {
             return None;
         }
@@ -1041,10 +1048,11 @@ impl TextArea {
     }
 
     /// `text_color` recolors the buffer text — bash mode, where a submit
-    /// runs the prompt as a local shell command.
-    pub fn view(&self, frame: &mut Frame<'_>, area: Rect, text_color: Color) {
+    /// runs the prompt as a local shell command. Unfocused, the box, its text,
+    /// and its cursor dim and the placeholder is hidden.
+    pub fn view(&self, frame: &mut Frame<'_>, area: Rect, text_color: Color, focused: bool) {
         self.view_area.set(area);
-        let block = input_block();
+        let block = input_block(focused);
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1053,20 +1061,31 @@ impl TextArea {
         let viewport = inner.height as usize;
         self.buffer.ensure_cursor_visible(width, viewport);
 
+        let text_color = if focused {
+            text_color
+        } else {
+            theme::text_dim()
+        };
+        let cursor_color = if focused {
+            theme::accent()
+        } else {
+            theme::text_dim()
+        };
+
         if self.buffer.value.is_empty() {
-            let mut placeholder_line = self
-                .buffer
-                .cursor_line(crate::tui::theme::text_muted(), crate::tui::theme::accent());
-            let ph = format!(" {}", self.placeholder);
-            placeholder_line.push_span(Span::raw(ph).fg(crate::tui::theme::text_muted()));
+            let mut placeholder_line = self.buffer.cursor_line(text_color, cursor_color);
+            if focused {
+                let ph = format!(" {}", self.placeholder);
+                placeholder_line.push_span(Span::raw(ph).fg(theme::text_muted()));
+            }
             frame.render_widget(
                 Paragraph::new(placeholder_line).alignment(Alignment::Left),
                 inner,
             );
         } else {
-            let lines =
-                self.buffer
-                    .cursor_lines(text_color, crate::tui::theme::accent(), width, viewport);
+            let lines = self
+                .buffer
+                .cursor_lines(text_color, cursor_color, width, viewport);
             frame.render_widget(Paragraph::new(lines).alignment(Alignment::Left), inner);
         }
     }
@@ -1345,13 +1364,63 @@ mod tests {
         for text_color in [crate::tui::theme::text(), crate::tui::theme::accent()] {
             let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
             terminal
-                .draw(|frame| area.view(frame, Rect::new(0, 0, 40, 5), text_color))
+                .draw(|frame| area.view(frame, Rect::new(0, 0, 40, 5), text_color, true))
                 .unwrap();
             let buf = terminal.backend().buffer();
             let cell = &buf[(2, 1)];
             assert_eq!(cell.symbol(), "h");
             assert_eq!(cell.style().fg, Some(text_color));
         }
+    }
+
+    #[test]
+    fn unfocused_view_dims_box_text_and_cursor_and_hides_placeholder() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let draw = |area: &TextArea, focused: bool| {
+            let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+            terminal
+                .draw(|frame| {
+                    area.view(
+                        frame,
+                        Rect::new(0, 0, 40, 5),
+                        crate::tui::theme::text(),
+                        focused,
+                    )
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        let mut area = TextArea::with_max_height("Type a message", 8);
+        area.set("hi");
+        let focused = draw(&area, true);
+        let unfocused = draw(&area, false);
+        assert_eq!(focused[(0, 0)].bg, theme::surface());
+        assert_eq!(
+            unfocused[(0, 0)].bg,
+            theme::mix(theme::surface(), theme::bg(), 0.5)
+        );
+        assert_eq!(focused[(2, 1)].fg, theme::text());
+        assert_eq!(unfocused[(2, 1)].fg, theme::text_dim());
+        // The cursor sits after "hi" on the first content row.
+        let cursor = (4, 1);
+        assert_eq!(focused[cursor].fg, theme::accent());
+        assert_eq!(unfocused[cursor].fg, theme::text_dim());
+        assert!(focused[cursor].modifier.contains(Modifier::REVERSED));
+        assert!(unfocused[cursor].modifier.contains(Modifier::REVERSED));
+
+        // Unfocused, the empty composer hides its placeholder entirely.
+        let empty = TextArea::with_max_height("Type a message", 8);
+        let focused = draw(&empty, true);
+        let unfocused = draw(&empty, false);
+        let row_text = |buf: &ratatui::buffer::Buffer| {
+            (0..buf.area().width)
+                .map(|x| buf[(x, 1)].symbol().to_string())
+                .collect::<String>()
+        };
+        assert!(row_text(&focused).contains("Type a message"));
+        assert!(!row_text(&unfocused).contains("Type a message"));
     }
 
     #[test]

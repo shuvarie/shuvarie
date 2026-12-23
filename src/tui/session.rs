@@ -2328,8 +2328,9 @@ impl SessionScreen {
             };
             let [bar_area, text_area] =
                 Layout::horizontal([Length(FOCUS_BAR_WIDTH), Min(0)]).areas(input_area);
-            self.input.view(frame, text_area, text_color);
-            if matches!(self.focus, Focus::Input) {
+            let input_focused = matches!(self.focus, Focus::Input);
+            self.input.view(frame, text_area, text_color, input_focused);
+            if input_focused {
                 // The reserved column outside the text input; left blank while
                 // the composer is not focused.
                 paint_focus_bar(
@@ -5057,6 +5058,7 @@ mod tests {
             attachments: Vec::new(),
         }));
         screen.update(SessionMessage::Focus(FocusMessage::Chat));
+        screen.input.buffer.set("draft");
         let buf = draw(&screen, 80, 24);
         let input = screen.input_area.get();
         assert_eq!(
@@ -5064,7 +5066,16 @@ mod tests {
             " ",
             "bar hidden when unfocused"
         );
-        assert_eq!(buf[(input.x + 1, input.y)].bg, theme::surface());
+        assert_eq!(
+            buf[(input.x + 1, input.y)].bg,
+            theme::mix(theme::surface(), theme::bg(), 0.5),
+            "the unfocused composer box dims"
+        );
+        assert_eq!(
+            buf[(input.x + 3, input.y + 1)].fg,
+            theme::text_dim(),
+            "unfocused content text dims"
+        );
         let history = screen.history_area.get();
         let bar_col = history.x + 1;
         assert!(
