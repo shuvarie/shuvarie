@@ -1659,8 +1659,14 @@ impl SessionScreen {
                 if let Some(effect) = self.permission.update(m) {
                     match effect {
                         PermissionEffect::Decide { id, decision } => {
-                            self.permission.close();
-                            if self.chat.is_streaming() || self.is_busy() {
+                            if self.permission.open {
+                                // Another queued ask took the prompt: keep
+                                // waiting on it instead of arming the tool row.
+                                if self.chat.is_streaming() || self.is_busy() {
+                                    self.busy_kind = BusyKind::Waiting;
+                                    self.status = Some("Waiting for permission...".to_string());
+                                }
+                            } else if self.chat.is_streaming() || self.is_busy() {
                                 self.busy_kind = BusyKind::Tool;
                                 self.status = Some("Calling tool".to_string());
                             } else {
@@ -5798,6 +5804,59 @@ mod tests {
             Some(SessionEffect::PermissionDecide { id: 1, .. })
         ));
         assert!(!screen.permission.open);
+    }
+
+    /// Two tool calls of one batch can both pause on an `ask` verdict: the
+    /// second ask must queue behind the first instead of replacing it, or the
+    /// first call's id would never be answered and the call would wedge.
+    #[test]
+    fn concurrent_permission_asks_are_answered_one_at_a_time() {
+        let mut screen = SessionScreen::new();
+        screen.update(SessionMessage::PermissionRequested {
+            id: 1,
+            description: "Run tool `codemode`? first".into(),
+            allow_session: true,
+            allow_dir: false,
+        });
+        screen.update(SessionMessage::PermissionRequested {
+            id: 2,
+            description: "Run tool `codemode`? second".into(),
+            allow_session: true,
+            allow_dir: false,
+        });
+        assert!(screen.permission.open);
+        assert_eq!(screen.permission.id, 1, "the first ask is shown");
+        assert!(
+            screen.permission.description.contains("first"),
+            "{}",
+            screen.permission.description
+        );
+
+        let effect = screen.update(SessionMessage::Permission(PermissionMessage::Allow));
+        assert!(matches!(
+            effect,
+            Some(SessionEffect::PermissionDecide {
+                id: 1,
+                decision: shuvarie_core::PermissionAnswer::Allow,
+            })
+        ));
+        assert!(screen.permission.open, "the queued ask takes the prompt");
+        assert_eq!(screen.permission.id, 2);
+        assert!(
+            screen.permission.description.contains("second"),
+            "{}",
+            screen.permission.description
+        );
+
+        let effect = screen.update(SessionMessage::Permission(PermissionMessage::Deny));
+        assert!(matches!(
+            effect,
+            Some(SessionEffect::PermissionDecide {
+                id: 2,
+                decision: shuvarie_core::PermissionAnswer::Deny,
+            })
+        ));
+        assert!(!screen.permission.open, "no ask is left");
     }
 }
 

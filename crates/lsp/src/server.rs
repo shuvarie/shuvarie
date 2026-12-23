@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -43,7 +43,11 @@ pub struct Server {
     pub socket: ServerSocket,
     pub child: Arc<Mutex<tokio::process::Child>>,
     pub main_loop: tokio::task::JoinHandle<()>,
-    pub opened_docs: Arc<Mutex<HashSet<Url>>>,
+    /// The documents this server has been told about, with the version last
+    /// sent for each: `didChange` carries the text with a version that must
+    /// increase, and a server publishes diagnostics only for documents it has
+    /// been told about.
+    pub opened_docs: Arc<Mutex<HashMap<Url, i32>>>,
     /// Why the main loop stopped, when it stopped with an error. The TUI owns
     /// the terminal, so the loop must never print: `LspManager` reads this and
     /// reports it as an `Event::LspError` notice instead.
@@ -118,7 +122,7 @@ impl Server {
             }
         });
 
-        let opened_docs = Arc::new(Mutex::new(HashSet::new()));
+        let opened_docs = Arc::new(Mutex::new(HashMap::new()));
         Ok(Self {
             name,
             language,
@@ -166,8 +170,12 @@ impl Server {
         Ok(())
     }
 
+    /// Open the document with this text, or — when the server already knows it
+    /// — send a `didChange` carrying it. Opening on first sight is what makes
+    /// an edit produce diagnostics: a server says nothing about a file it has
+    /// never been shown.
     pub async fn did_open(&self, uri: &Url, language_id: &str, text: &str) {
-        if self.opened_docs.lock().await.contains(uri) {
+        if self.opened_docs.lock().await.contains_key(uri) {
             self.did_change(uri, text).await;
             return;
         }
@@ -176,22 +184,26 @@ impl Server {
             text_document: TextDocumentItem {
                 uri: uri.clone(),
                 language_id: language_id.to_string(),
-                version: 0,
+                version: 1,
                 text: text.to_string(),
             },
         });
-        self.opened_docs.lock().await.insert(uri.clone());
+        self.opened_docs.lock().await.insert(uri.clone(), 1);
     }
 
     pub async fn did_change(&self, uri: &Url, text: &str) {
-        if !self.opened_docs.lock().await.contains(uri) {
+        let mut docs = self.opened_docs.lock().await;
+        let Some(version) = docs.get_mut(uri) else {
             return;
-        }
+        };
+        *version += 1;
+        let version = *version;
+        drop(docs);
         let mut socket = self.socket.clone();
         let _ = socket.did_change(DidChangeTextDocumentParams {
             text_document: VersionedTextDocumentIdentifier {
                 uri: uri.clone(),
-                version: 1,
+                version,
             },
             content_changes: vec![TextDocumentContentChangeEvent {
                 range: None,
@@ -202,7 +214,7 @@ impl Server {
     }
 
     pub async fn did_close(&self, uri: &Url) {
-        if self.opened_docs.lock().await.remove(uri) {
+        if self.opened_docs.lock().await.remove(uri).is_some() {
             let mut socket = self.socket.clone();
             let _ = socket.did_close(DidCloseTextDocumentParams {
                 text_document: TextDocumentIdentifier { uri: uri.clone() },

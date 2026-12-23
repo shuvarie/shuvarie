@@ -123,13 +123,18 @@ impl Tool for WriteFile {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err(format!("write {path}: {e}"));
             }
+            let mut summary = format!("wrote {} bytes to {path}", content.len());
             if let Some(lsp) = &lsp {
-                lsp.lock()
-                    .await
-                    .on_file_change(Path::new(&path), &content)
-                    .await;
+                let changed = [crate::lsp_manager::ChangedFile {
+                    path: Path::new(&path),
+                    content: &content,
+                }];
+                if let Some(diagnostics) =
+                    crate::lsp_manager::diagnostics_after_changes(lsp, &changed).await
+                {
+                    summary.push_str(&diagnostics);
+                }
             }
-            let summary = format!("wrote {} bytes to {path}", content.len());
             let _ = ctx.insert_result(FileChange::Write {
                 path,
                 content,

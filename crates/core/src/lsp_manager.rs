@@ -1,8 +1,131 @@
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 
+use shuvarie_lsp::DiagnosticInfo;
+
 pub type SharedManager = Arc<Mutex<shuvarie_lsp::LspManager>>;
+
+/// How long a file-editing tool waits for its LSP server to publish
+/// diagnostics for the new content before the result goes back to the model.
+/// The wait is bounded so a server that is still indexing — or one that does
+/// not answer at all — delays an edit but never wedges the turn.
+pub(crate) const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(5);
+const DIAGNOSTICS_POLL: Duration = Duration::from_millis(50);
+/// Diagnostics reported per file in a tool result; the model can call
+/// `lsp analyze` for the rest of a badly broken file.
+const MAX_REPORTED_DIAGNOSTICS: usize = 20;
+
+/// One diagnostic in the canonical `path:line:col: severity: message` shape
+/// shared by `lsp analyze` and the edit tools' diagnostics sections.
+pub fn diagnostic_line(path: &str, diagnostic: &DiagnosticInfo) -> String {
+    format!(
+        "{path}:{}:{}: {}: {}",
+        diagnostic.line,
+        diagnostic.col,
+        diagnostic.severity.as_str(),
+        diagnostic.message
+    )
+}
+
+/// A file a tool wrote: its path (absolute or workspace-relative) and its new
+/// content.
+pub struct ChangedFile<'a> {
+    pub path: &'a Path,
+    pub content: &'a str,
+}
+
+/// Tell the LSP servers serving `changed` that those files were written, then
+/// wait (bounded) for each server to publish diagnostics for the new content,
+/// so the model sees them in the tool result rather than only the TUI.
+///
+/// Returns the section to append to the tool output, or `None` when no server
+/// serves any of the files (LSP disabled, no matching spec, or no binary on
+/// PATH) — there are no diagnostics to wait for then.
+///
+/// The manager lock is released between polls so other tools and the core
+/// task's diagnostic pump can run while this call waits.
+pub(crate) async fn diagnostics_after_changes(
+    lsp: &SharedManager,
+    changed: &[ChangedFile<'_>],
+) -> Option<String> {
+    if changed.is_empty() {
+        return None;
+    }
+    // Notify every file first, noting the publish count each one has to move
+    // past. Anything queued before the change is drained first, so the epoch
+    // recorded is that of the pre-change diagnostics.
+    let mut waiting: Vec<(String, u64)> = Vec::new();
+    {
+        let mut manager = lsp.lock().await;
+        manager.pump_diagnostics().await;
+        for file in changed {
+            let key = manager.diagnostics_key(file.path);
+            let epoch = manager.publish_epoch(&key);
+            if manager.on_file_change(file.path, file.content).await {
+                waiting.push((key, epoch));
+            }
+        }
+    }
+    if waiting.is_empty() {
+        return None;
+    }
+
+    let deadline = tokio::time::Instant::now() + DIAGNOSTICS_TIMEOUT;
+    loop {
+        let pending: Vec<String> = {
+            let mut manager = lsp.lock().await;
+            manager.pump_diagnostics().await;
+            waiting
+                .iter()
+                .filter(|(key, epoch)| manager.publish_epoch(key) <= *epoch)
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        if pending.is_empty() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(DIAGNOSTICS_POLL).await;
+    }
+
+    let manager = lsp.lock().await;
+    let mut report = String::from("\nLSP diagnostics:\n");
+    for (key, epoch) in &waiting {
+        let published = manager.publish_epoch(key) > *epoch;
+        let diagnostics = manager.diagnostics_for(key);
+        push_file_report(&mut report, key, &diagnostics, published);
+    }
+    Some(report)
+}
+
+/// One file's part of the diagnostics section: its diagnostics when the
+/// server republished for the change, `none` when it published an empty set
+/// (the file is clean), or a note that nothing arrived before the wait ran
+/// out — a clean file and a silent server must not read the same.
+fn push_file_report(out: &mut String, key: &str, diagnostics: &[DiagnosticInfo], published: bool) {
+    if !published {
+        out.push_str(&format!(
+            "  {key}: no diagnostics published within {}s\n",
+            DIAGNOSTICS_TIMEOUT.as_secs()
+        ));
+        return;
+    }
+    if diagnostics.is_empty() {
+        out.push_str(&format!("  {key}: none\n"));
+        return;
+    }
+    for diagnostic in diagnostics.iter().take(MAX_REPORTED_DIAGNOSTICS) {
+        out.push_str("  ");
+        out.push_str(&diagnostic_line(key, diagnostic));
+        out.push('\n');
+    }
+    let hidden = diagnostics.len().saturating_sub(MAX_REPORTED_DIAGNOSTICS);
+    if hidden > 0 {
+        out.push_str(&format!("  {key}: … {hidden} more\n"));
+    }
+}
 
 /// Builds the runtime config from its config-file mirror
 /// ([`shuvarie_config::LspConfigRepr`]).
@@ -55,6 +178,20 @@ fn lsp_server_spec_to_repr(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shuvarie_lsp::{DiagnosticInfo, DiagnosticSeverity, LspManager, LspServerSpec};
+
+    fn diagnostic(severity: DiagnosticSeverity, line: u32, message: &str) -> DiagnosticInfo {
+        DiagnosticInfo {
+            line,
+            col: 1,
+            end_line: line,
+            end_col: 2,
+            severity,
+            source: None,
+            code: None,
+            message: message.to_string(),
+        }
+    }
 
     #[test]
     fn lsp_mirror_converts() {
@@ -88,5 +225,121 @@ mod tests {
             lsp_config_to_repr(&lsp),
             shuvarie_config::LspConfigRepr::default()
         );
+    }
+
+    #[test]
+    fn diagnostic_lines_use_the_analyze_shape() {
+        let error = diagnostic(DiagnosticSeverity::Error, 12, "cannot find value `x`");
+        assert_eq!(
+            diagnostic_line("src/main.rs", &error),
+            "src/main.rs:12:1: error: cannot find value `x`"
+        );
+    }
+
+    #[test]
+    fn the_report_lists_diagnostics_and_distinguishes_clean_from_silent() {
+        let mut report = String::new();
+        push_file_report(
+            &mut report,
+            "a.rs",
+            &[
+                diagnostic(DiagnosticSeverity::Error, 3, "oops"),
+                diagnostic(DiagnosticSeverity::Warning, 9, "hm"),
+            ],
+            true,
+        );
+        push_file_report(&mut report, "b.rs", &[], true);
+        push_file_report(&mut report, "c.rs", &[], false);
+        assert_eq!(
+            report,
+            "  a.rs:3:1: error: oops\n  a.rs:9:1: warning: hm\n  b.rs: none\n  \
+             c.rs: no diagnostics published within 5s\n"
+        );
+    }
+
+    #[test]
+    fn the_report_caps_a_flood_of_diagnostics() {
+        let diagnostics: Vec<DiagnosticInfo> = (1..=25)
+            .map(|line| diagnostic(DiagnosticSeverity::Warning, line, "w"))
+            .collect();
+        let mut report = String::new();
+        push_file_report(&mut report, "a.rs", &diagnostics, true);
+        assert_eq!(report.matches("a.rs:").count(), 21, "{report}");
+        assert!(report.ends_with("  a.rs: … 5 more\n"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn no_server_means_no_diagnostics_section() {
+        let lsp: SharedManager = Arc::new(Mutex::new(LspManager::new(
+            std::path::PathBuf::from("/ws"),
+            false,
+            Default::default(),
+        )));
+        let changed = [ChangedFile {
+            path: Path::new("a.rs"),
+            content: "fn main() {}",
+        }];
+        assert!(diagnostics_after_changes(&lsp, &changed).await.is_none());
+        assert!(diagnostics_after_changes(&lsp, &[]).await.is_none());
+    }
+
+    /// The fake server example built by `cargo test --all-targets`; a missing
+    /// path (unusual profile or target layout) skips the test instead of
+    /// failing it.
+    fn fake_server() -> Option<String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/debug/examples/fake-lsp-server"
+        );
+        std::path::Path::new(path)
+            .exists()
+            .then(|| path.to_string())
+    }
+
+    /// End to end: the edit's changed file is announced, the server's publish
+    /// is waited for, and the section the model reads carries the diagnostic.
+    #[tokio::test]
+    async fn diagnostics_after_changes_waits_for_the_published_set() {
+        let Some(bin) = fake_server() else {
+            eprintln!("skipping: fake-lsp-server example binary not found");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let mut specs = std::collections::BTreeMap::new();
+        specs.insert(
+            "fake".to_string(),
+            LspServerSpec {
+                command: vec![bin],
+                extensions: vec![".fake".into()],
+                auto_start: true,
+                root_markers: Vec::new(),
+            },
+        );
+        let lsp: SharedManager = Arc::new(Mutex::new(LspManager::new(root.clone(), true, specs)));
+        let path = root.join("a.fake");
+        std::fs::write(&path, "BROKEN\n").expect("write file");
+
+        let changed = [ChangedFile {
+            path: path.as_path(),
+            content: "ok\nBROKEN\n",
+        }];
+        let report = diagnostics_after_changes(&lsp, &changed)
+            .await
+            .expect("a serving server yields a section");
+        assert_eq!(
+            report,
+            "\nLSP diagnostics:\n  a.fake:2:1: error: found BROKEN\n"
+        );
+
+        // A clean rewrite reports the file as clean rather than silent.
+        let changed = [ChangedFile {
+            path: path.as_path(),
+            content: "ok\n",
+        }];
+        let report = diagnostics_after_changes(&lsp, &changed)
+            .await
+            .expect("a serving server yields a section");
+        assert_eq!(report, "\nLSP diagnostics:\n  a.fake: none\n");
     }
 }

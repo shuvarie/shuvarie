@@ -165,14 +165,8 @@ async fn analyze_paths(
                     continue;
                 }
                 for d in &diags {
-                    rendered.push_str(&format!(
-                        "{}:{}:{}: {}: {}\n",
-                        rel,
-                        d.line,
-                        d.col,
-                        d.severity.as_str(),
-                        d.message
-                    ));
+                    rendered.push_str(&crate::lsp_manager::diagnostic_line(rel, d));
+                    rendered.push('\n');
                 }
             }
             (pending, rendered)

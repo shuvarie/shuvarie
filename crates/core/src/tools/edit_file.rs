@@ -97,16 +97,21 @@ impl Tool for EditFile {
             tokio::fs::write(&abs, &final_content)
                 .await
                 .map_err(|e| format!("write {path}: {e}"))?;
-            if let Some(lsp) = &lsp {
-                lsp.lock()
-                    .await
-                    .on_file_change(Path::new(&path), &final_content)
-                    .await;
-            }
-            let summary = match edits.len() {
+            let mut summary = match edits.len() {
                 1 => format!("edited {path}: 1 edit applied"),
                 n => format!("edited {path}: {n} edits applied"),
             };
+            if let Some(lsp) = &lsp {
+                let changed = [crate::lsp_manager::ChangedFile {
+                    path: Path::new(&path),
+                    content: &final_content,
+                }];
+                if let Some(diagnostics) =
+                    crate::lsp_manager::diagnostics_after_changes(lsp, &changed).await
+                {
+                    summary.push_str(&diagnostics);
+                }
+            }
             let _ = ctx.insert_result(FileChange::Edit {
                 path,
                 diff,

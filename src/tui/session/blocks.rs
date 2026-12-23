@@ -44,7 +44,13 @@ pub(super) fn shows_elapsed(name: &str) -> bool {
 /// contents, directory listings, and loaded skill instructions the header
 /// already summarizes. Failed calls keep their (short) error message visible.
 pub(super) fn hides_output_when_collapsed(name: &str) -> bool {
-    matches!(name, "read_file" | "list_dir" | "skill")
+    // File edits show their diff and the live diagnostics section under it;
+    // the raw result text also carries the LSP diagnostics sent to the model,
+    // which would otherwise repeat that section in the collapsed preview.
+    matches!(
+        name,
+        "read_file" | "list_dir" | "skill" | "edit_file" | "write_file" | "apply_patch"
+    )
 }
 
 /// Title lines a tool header shows before collapsing the rest: a `run_shell`

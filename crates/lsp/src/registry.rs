@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::LspServerSpec;
 
@@ -120,6 +120,12 @@ pub fn merge_overrides(
 }
 
 pub fn probe(bin: &str) -> Option<PathBuf> {
+    // A configured command may name its binary by path (an absolute
+    // `~/.cargo/bin/rust-analyzer`, say) rather than leave it to PATH.
+    let candidate = Path::new(bin);
+    if candidate.is_absolute() || candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(bin);

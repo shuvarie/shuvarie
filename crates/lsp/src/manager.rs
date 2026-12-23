@@ -14,6 +14,11 @@ use crate::types::{
 };
 use crate::util::{language_for_extension, matches_filter, to_file_url};
 
+/// How long `start` waits for a freshly spawned server to answer `initialize`.
+/// A server that never answers would otherwise hold the manager lock — and
+/// every tool that needs it — for the rest of the session.
+const INITIALIZE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct LspManager {
     workspace_root: PathBuf,
     enabled: bool,
@@ -23,6 +28,11 @@ pub struct LspManager {
     /// each server currently reports, so one server's counts never bleed into
     /// another's row in the sidebar.
     diagnostics: BTreeMap<String, DiagnosticMap>,
+    /// How many times diagnostics have been published for each path (keyed
+    /// like [`Self::diagnostics`], workspace-relative). A caller that changes a
+    /// file notes the value before notifying the server and waits for it to
+    /// move, which is how it tells a stale publish from a fresh one.
+    publish_epochs: BTreeMap<String, u64>,
     diagnostics_rx: tokio::sync::mpsc::UnboundedReceiver<DiagnosticEvent>,
     diagnostics_tx: tokio::sync::mpsc::UnboundedSender<DiagnosticEvent>,
     supervisor: Option<JoinHandle<()>>,
@@ -43,6 +53,7 @@ impl LspManager {
             specs,
             servers: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
+            publish_epochs: BTreeMap::new(),
             diagnostics_rx: diag_rx,
             diagnostics_tx: diag_tx,
             supervisor: None,
@@ -118,10 +129,33 @@ impl LspManager {
             if diags.is_empty() {
                 published.remove(&path);
             } else {
-                published.insert(path, diags);
+                published.insert(path.clone(), diags);
             }
+            *self.publish_epochs.entry(path).or_insert(0) += 1;
         }
         updates
+    }
+
+    /// The key diagnostics are stored under for `path`: the workspace-relative
+    /// path, or the path itself when it lies outside the workspace. A relative
+    /// path is resolved against the manager's workspace root, not the process
+    /// directory.
+    pub fn diagnostics_key(&self, path: &Path) -> String {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
+        };
+        abs.strip_prefix(&self.workspace_root)
+            .unwrap_or(&abs)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// How many publishes the manager has recorded for `key` (a
+    /// [`Self::diagnostics_key`]) since it was started.
+    pub fn publish_epoch(&self, key: &str) -> u64 {
+        self.publish_epochs.get(key).copied().unwrap_or(0)
     }
 
     pub fn status_snapshot(&self) -> Vec<LspStatus> {
@@ -207,7 +241,27 @@ impl LspManager {
             root_uri.clone(),
             self.diagnostics_tx.clone(),
         )?;
-        server.initialize(root_uri).await?;
+        // A server that never answers `initialize` must not hold the manager
+        // (and every tool waiting on it) forever: give up, stop the child, and
+        // report it so the caller can carry on without it.
+        let initialized =
+            tokio::time::timeout(INITIALIZE_TIMEOUT, server.initialize(root_uri)).await;
+        match initialized {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                server.kill().await;
+                server.main_loop.abort();
+                return Err(error);
+            }
+            Err(_) => {
+                server.kill().await;
+                server.main_loop.abort();
+                return Err(format!(
+                    "LSP server '{name}' did not answer initialize within {}s",
+                    INITIALIZE_TIMEOUT.as_secs()
+                ));
+            }
+        }
         self.servers.insert(name.to_string(), server);
         let _ = self.on_status.send(());
         Ok(())
@@ -276,35 +330,44 @@ impl LspManager {
         out
     }
 
-    pub async fn on_file_change(&mut self, path: &Path, content: &str) {
+    /// Tell the server serving `path` that the file now holds `content`,
+    /// opening the document when the server has not been shown it yet (only
+    /// opened documents get diagnostics). `false` when no server serves the
+    /// file — LSP is disabled, the extension matches no configured spec, the
+    /// spec opts out of auto-start and its server is not running, or the
+    /// server binary is missing — so no diagnostics will follow and there is
+    /// nothing to wait for.
+    pub async fn on_file_change(&mut self, path: &Path, content: &str) -> bool {
         if !self.enabled {
-            return;
+            return false;
         }
         let Some(lang) = language_for_extension(&self.specs, path) else {
-            return;
+            return false;
         };
-        let spec = match self.specs.get(&lang) {
-            Some(s) => s,
-            None => return,
+        let Some(spec) = self.specs.get(&lang).cloned() else {
+            return false;
         };
-        if !spec.auto_start {
-            return;
-        }
         if !self.servers.contains_key(&lang) {
+            // `auto_start` governs starting a server, not notifying one the
+            // user started explicitly.
+            if !spec.auto_start {
+                return false;
+            }
             if registry::probe(&spec.command[0]).is_none() {
-                return;
+                return false;
             }
             if self.start(&lang).await.is_err() {
-                return;
+                return false;
             }
         }
         let Some(server) = self.servers.get(&lang) else {
-            return;
+            return false;
         };
-        let Some(uri) = to_file_url(path) else {
-            return;
+        let Some(uri) = self.file_url(path) else {
+            return false;
         };
-        server.did_change(&uri, content).await;
+        server.did_open(&uri, &lang, content).await;
+        true
     }
 
     pub async fn on_file_close(&mut self, path: &Path) {
@@ -317,9 +380,21 @@ impl LspManager {
         let Some(server) = self.servers.get(&lang) else {
             return;
         };
-        if let Some(uri) = to_file_url(path) {
+        if let Some(uri) = self.file_url(path) {
             server.did_close(&uri).await;
         }
+    }
+
+    /// The file URL of `path`, resolving a relative path against this
+    /// manager's workspace root (not the process directory, which is not this
+    /// tab's workspace when several tabs run).
+    fn file_url(&self, path: &Path) -> Option<async_lsp::lsp_types::Url> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
+        };
+        async_lsp::lsp_types::Url::from_file_path(abs).ok()
     }
 
     pub fn diagnostics_for(&self, path: &str) -> Vec<DiagnosticInfo> {
@@ -358,7 +433,7 @@ impl LspManager {
             let Some(server) = self.servers.get(&lang) else {
                 continue;
             };
-            let Some(uri) = to_file_url(path) else {
+            let Some(uri) = self.file_url(path) else {
                 continue;
             };
             let content = match std::fs::read_to_string(path) {
@@ -496,5 +571,92 @@ mod tests {
         assert!(manager.counts_for("rust").is_empty());
         assert!(manager.diagnostics_for("a.rs").is_empty());
         assert_eq!(manager.counts_for("go").warnings, 1);
+    }
+
+    /// The fake server example built by `cargo test --all-targets`; a missing
+    /// path (unusual profile or target layout) skips the test instead of
+    /// failing it.
+    fn fake_server() -> Option<String> {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/debug/examples/fake-lsp-server"
+        );
+        std::path::Path::new(path)
+            .exists()
+            .then(|| path.to_string())
+    }
+
+    async fn wait_for_epoch(manager: &mut LspManager, key: &str, after: u64) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            manager.pump_diagnostics().await;
+            if manager.publish_epoch(key) > after {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no diagnostics published for {key}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// An edited file is opened with the server (a server says nothing about
+    /// a document it has never been shown) and the publish comes back through
+    /// the manager's pump, moving the epoch a waiting edit polls.
+    #[tokio::test]
+    async fn on_file_change_opens_the_document_and_publishes_diagnostics() {
+        let Some(bin) = fake_server() else {
+            // The example binary is built by `cargo test --all-targets`;
+            // without it there is nothing to spawn.
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical root");
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            "fake".to_string(),
+            LspServerSpec {
+                command: vec![bin],
+                extensions: vec![".fake".into()],
+                auto_start: true,
+                root_markers: Vec::new(),
+            },
+        );
+        let mut manager = LspManager::new(root.clone(), true, specs);
+        std::fs::write(root.join("a.fake"), "BROKEN\n").expect("write file");
+
+        assert!(
+            manager
+                .on_file_change(Path::new("a.fake"), "clean\nBROKEN\n")
+                .await,
+            "the fake server serves .fake files"
+        );
+        let key = manager.diagnostics_key(Path::new("a.fake"));
+        assert_eq!(key, "a.fake", "keyed relative to the workspace root");
+        wait_for_epoch(&mut manager, &key, 0).await;
+        let diags = manager.diagnostics_for(&key);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(diags[0].line, 2, "one-based line of the BROKEN line");
+        assert_eq!(diags[0].message, "found BROKEN");
+
+        // A clean rewrite republishes an empty set: the epoch moves and the
+        // file drops out of the map.
+        assert!(manager.on_file_change(Path::new("a.fake"), "clean\n").await);
+        wait_for_epoch(&mut manager, &key, 1).await;
+        assert!(manager.diagnostics_for(&key).is_empty());
+    }
+
+    /// No server serves the file when LSP is off: `on_file_change` reports it
+    /// so an edit tool knows there is nothing to wait for.
+    #[tokio::test]
+    async fn on_file_change_reports_no_server_when_disabled() {
+        let mut manager = LspManager::new(PathBuf::from("/ws"), false, BTreeMap::new());
+        assert!(
+            !manager
+                .on_file_change(Path::new("a.rs"), "fn main() {}")
+                .await
+        );
     }
 }

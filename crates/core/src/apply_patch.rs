@@ -638,6 +638,7 @@ impl Tool for ApplyPatch {
                 }
             }
 
+            let mut changed: Vec<(std::path::PathBuf, String)> = Vec::new();
             for planned in &planned {
                 let (notify_path, notify_content) = match planned {
                     Planned::Add { path, content } | Planned::Update { path, content } => {
@@ -646,21 +647,30 @@ impl Tool for ApplyPatch {
                     Planned::Move { to, content, .. } => (to.clone(), Some(content.clone())),
                     Planned::Delete { .. } => continue,
                 };
-                if let Some(lsp) = &lsp {
-                    lsp.lock()
-                        .await
-                        .on_file_change(
-                            std::path::Path::new(&notify_path),
-                            &notify_content.unwrap_or_default(),
-                        )
-                        .await;
-                }
+                changed.push((
+                    std::path::PathBuf::from(&notify_path),
+                    notify_content.unwrap_or_default(),
+                ));
             }
 
-            let output = format!(
+            let mut output = format!(
                 "Success. Updated the following files:\n{}",
                 summary_lines.join("\n")
             );
+            if let Some(lsp) = &lsp {
+                let files: Vec<crate::lsp_manager::ChangedFile<'_>> = changed
+                    .iter()
+                    .map(|(path, content)| crate::lsp_manager::ChangedFile {
+                        path: path.as_path(),
+                        content: content.as_str(),
+                    })
+                    .collect();
+                if let Some(diagnostics) =
+                    crate::lsp_manager::diagnostics_after_changes(lsp, &files).await
+                {
+                    output.push_str(&diagnostics);
+                }
+            }
             let _ = ctx.insert_result(FileChange::Patch { files: changes });
             Ok(ToolOutput::text(output))
         }
