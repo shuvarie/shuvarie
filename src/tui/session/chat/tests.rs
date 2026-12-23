@@ -57,18 +57,23 @@ fn tool_record(seq: u64) -> ToolRecord {
 }
 
 pub(in crate::tui::session) fn draw(
-    chat: &Chat,
+    chat: &mut Chat,
     width: u16,
     height: u16,
 ) -> ratatui::buffer::Buffer {
     draw_at(chat, Rect::new(0, 0, width, height))
 }
 
-fn draw_at(chat: &Chat, area: Rect) -> ratatui::buffer::Buffer {
+fn draw_at(chat: &mut Chat, area: Rect) -> ratatui::buffer::Buffer {
     draw_focused_at(chat, area, None)
 }
 
-fn draw_focused_at(chat: &Chat, area: Rect, focused: Option<BlockAddr>) -> ratatui::buffer::Buffer {
+fn draw_focused_at(
+    chat: &mut Chat,
+    area: Rect,
+    focused: Option<BlockAddr>,
+) -> ratatui::buffer::Buffer {
+    chat.layout(area);
     let backend = TestBackend::new(
         area.x.saturating_add(area.width),
         area.y.saturating_add(area.height),
@@ -93,7 +98,7 @@ pub(in crate::tui::session) fn render_turn_lines(
     };
     let cache = match turn_idx {
         Some(idx) => {
-            let turns = chat.turns.borrow();
+            let turns = &chat.turns;
             let slot = turns.get(idx)?;
             render_turn_cache(
                 slot,
@@ -108,11 +113,11 @@ pub(in crate::tui::session) fn render_turn_lines(
             )?
         }
         None => {
-            let turn = chat.in_flight.borrow();
+            let turn = &chat.in_flight;
             let turn = turn.as_ref()?;
             render_turn_cache(
                 turn,
-                chat.turns.borrow().len(),
+                chat.turns.len(),
                 TurnFlags {
                     in_flight: true,
                     interrupted_marker: false,
@@ -208,7 +213,7 @@ fn text_and_tools_finish_thinking() {
         content: "answer".into(),
     });
     let inspect = |chat: &Chat| {
-        let in_flight = chat.in_flight.borrow();
+        let in_flight = &chat.in_flight;
         let blocks = in_flight.as_ref().unwrap().blocks.as_deref().unwrap();
         let headers: Vec<String> = blocks
             .iter()
@@ -273,7 +278,7 @@ fn turn_with_attachments_requests_then_paints_media() {
         blocks.push(Block::Media(Box::new(media_block)));
     }
     turn.set_blocks(blocks, false);
-    chat.turns.borrow_mut().push(turn);
+    chat.turns.push(turn);
     chat.request_media(std::iter::once("sha_media"));
 
     assert_eq!(
@@ -302,7 +307,7 @@ fn turn_with_attachments_requests_then_paints_media() {
     });
     // The between-frames executor pass fills the entry paint reads; the
     // helper renders at width 60 without view(), so the key is set here.
-    chat.width.set(60);
+    chat.width = 60;
     chat.ensure_media_renders();
     let loaded = render_turn_lines(&chat, Some(0), 60).unwrap();
     assert!(
@@ -384,8 +389,8 @@ fn commit_done_keeps_running_subagent_and_its_inner_tool() {
         waiting: false,
     });
     chat.update(ChatMessage::StreamDone);
-    assert!(chat.in_flight.borrow().is_none());
-    let turns = chat.turns.borrow();
+    assert!(chat.in_flight.is_none());
+    let turns = &chat.turns;
     let blocks = turns.last().unwrap().blocks.as_deref().unwrap();
     assert_eq!(blocks.len(), 1, "the subagent is the one main-chat block");
     let Block::Subagent(subagent) = &blocks[0] else {
@@ -403,7 +408,7 @@ fn late_tool_started_reopens_in_flight_turn() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::StreamDone);
-    assert!(chat.in_flight.borrow().is_none());
+    assert!(chat.in_flight.is_none());
     chat.update(ChatMessage::ToolStarted {
         name: "grep".into(),
         args: serde_json::json!({}),
@@ -412,7 +417,7 @@ fn late_tool_started_reopens_in_flight_turn() {
         waiting: false,
     });
     assert!(
-        chat.in_flight.borrow().is_some(),
+        chat.in_flight.is_some(),
         "a late ToolStarted re-created an in-flight turn after commit"
     );
 }
@@ -441,9 +446,8 @@ fn late_tool_finished_finishes_committed_block() {
     chat.update(ChatMessage::StreamDone);
     assert!(chat.has_running_tool_blocks());
 
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let rev_before = turns.last().unwrap().rev;
-    drop(turns);
 
     chat.update(ChatMessage::ToolFinished {
         name: "read_file".into(),
@@ -459,7 +463,7 @@ fn late_tool_finished_finishes_committed_block() {
         chat.has_running_tool_blocks(),
         "the subagent call itself is still running"
     );
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let turn = turns.last().unwrap();
     assert!(
         turn.rev > rev_before,
@@ -587,7 +591,7 @@ fn a_late_promotion_rebuilds_the_committed_turn() {
         !chat.has_running_tool_blocks(),
         "a queued block does not animate"
     );
-    let rev_before = chat.turns.borrow().last().unwrap().rev;
+    let rev_before = chat.turns.last().unwrap().rev;
 
     chat.update(ChatMessage::ToolRunning {
         name: shuvarie_llm::SUBAGENT_TOOL_NAME.into(),
@@ -598,7 +602,7 @@ fn a_late_promotion_rebuilds_the_committed_turn() {
         chat.has_running_tool_blocks(),
         "the promoted call animates now"
     );
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let turn = turns.last().unwrap();
     assert!(
         turn.rev > rev_before,
@@ -776,7 +780,7 @@ fn commit_finishes_thinking() {
         content: "only thoughts".into(),
     });
     chat.update(ChatMessage::StreamDone);
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let blocks = turns.last().unwrap().blocks.as_deref().unwrap();
     assert_eq!(block_tags(blocks), vec!["R"]);
     assert!(header_text(&blocks[0]).contains("Thought"));
@@ -943,14 +947,14 @@ fn diagnostics_only_invalidate_tool_turns() {
         content: "reply".into(),
     });
     chat.update(ChatMessage::StreamDone);
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
 
     chat.update(ChatMessage::LspDiagnostics {
         path: "src/lib.rs".into(),
         diagnostics: vec![],
     });
 
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let tool_turn = &turns[1];
     let text_turn = &turns[3];
     assert!(tool_turn.env_relevant);
@@ -1051,9 +1055,9 @@ fn turn_height_stays_measured_when_cache_invalidated() {
     chat.update(ChatMessage::Load {
         session: est_hostile_session(6),
     });
-    draw(&chat, 80, 20);
-    let measured = chat.turns.borrow()[1].height(79, chat.env_rev);
-    let est = chat.turns.borrow()[1].est.height(79);
+    draw(&mut chat, 80, 20);
+    let measured = chat.turns[1].height(79, chat.env_rev);
+    let est = chat.turns[1].est.height(79);
     assert_ne!(
         measured, est,
         "session must be estimate-hostile for this test"
@@ -1064,14 +1068,14 @@ fn turn_height_stays_measured_when_cache_invalidated() {
         diagnostics: vec![],
     });
     assert_eq!(
-        chat.turns.borrow()[1].height(79, chat.env_rev),
+        chat.turns[1].height(79, chat.env_rev),
         measured,
         "env bump must not flip the layout height back to the estimate"
     );
 
-    chat.turns.borrow_mut()[1].rev += 1;
+    chat.turns[1].rev += 1;
     assert_eq!(
-        chat.turns.borrow()[1].height(79, chat.env_rev),
+        chat.turns[1].height(79, chat.env_rev),
         measured,
         "rev bump must not flip the layout height back to the estimate"
     );
@@ -1083,8 +1087,8 @@ fn wheel_scrolls_only_within_the_history_pane() {
     chat.update(ChatMessage::TokenReceived {
         content: "hello".into(),
     });
-    draw(&chat, 80, 20);
-    let rect = chat.history_rect.get();
+    draw(&mut chat, 80, 20);
+    let rect = chat.history_rect;
     assert!(rect.height > 0, "the history pane is laid out");
 
     chat.update(ChatMessage::Wheel {
@@ -1093,8 +1097,7 @@ fn wheel_scrolls_only_within_the_history_pane() {
         row: rect.y + 1,
     });
     assert_eq!(
-        chat.scroll.borrow().offset,
-        WHEEL_ROWS,
+        chat.scroll.offset, WHEEL_ROWS,
         "wheel-down scrolls one row per event"
     );
     chat.update(ChatMessage::Wheel {
@@ -1103,7 +1106,7 @@ fn wheel_scrolls_only_within_the_history_pane() {
         row: rect.y + 1,
     });
     assert_eq!(
-        chat.scroll.borrow().offset,
+        chat.scroll.offset,
         2 * WHEEL_ROWS,
         "each wheel event adds its step, so a stream of events tracks the finger"
     );
@@ -1114,16 +1117,16 @@ fn wheel_scrolls_only_within_the_history_pane() {
             row: rect.y + 1,
         });
     }
-    assert_eq!(chat.scroll.borrow().offset, 0);
+    assert_eq!(chat.scroll.offset, 0);
 
     chat.update(ChatMessage::Wheel {
         up: true,
         column: rect.x + 1,
         row: rect.y + 1,
     });
-    assert_eq!(chat.scroll.borrow().offset, 0);
+    assert_eq!(chat.scroll.offset, 0);
     assert!(
-        !chat.scroll.borrow().sticky_bottom,
+        !chat.scroll.sticky_bottom,
         "wheel-up disengages sticky like ScrollUp"
     );
 
@@ -1133,8 +1136,7 @@ fn wheel_scrolls_only_within_the_history_pane() {
         row: rect.y,
     });
     assert_eq!(
-        chat.scroll.borrow().offset,
-        0,
+        chat.scroll.offset, 0,
         "a wheel outside the history pane does not scroll"
     );
 }
@@ -1148,16 +1150,13 @@ fn scroll_up_sticks_and_anchor_holds_while_streaming() {
     for _ in 0..3000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     for _ in 0..10 {
         chat.update(ChatMessage::ScrollUp);
     }
-    draw(&chat, 80, 20);
-    assert!(
-        !chat.scroll.borrow().sticky_bottom,
-        "scroll-up disengages sticky"
-    );
-    let held = chat.scroll.borrow().offset;
+    draw(&mut chat, 80, 20);
+    assert!(!chat.scroll.sticky_bottom, "scroll-up disengages sticky");
+    let held = chat.scroll.offset;
 
     for i in 0..30 {
         chat.update(ChatMessage::TokenReceived {
@@ -1170,8 +1169,8 @@ fn scroll_up_sticks_and_anchor_holds_while_streaming() {
                 diagnostics: vec![],
             });
         }
-        draw(&chat, 80, 20);
-        let scroll = chat.scroll.borrow();
+        draw(&mut chat, 80, 20);
+        let scroll = chat.scroll;
         assert_eq!(
             scroll.offset, held,
             "frame {i}: anchor must hold the viewport while streaming"
@@ -1185,9 +1184,9 @@ fn scroll_up_sticks_and_anchor_holds_while_streaming() {
     for _ in 0..3000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert!(
-        chat.scroll.borrow().sticky_bottom,
+        chat.scroll.sticky_bottom,
         "scrolling back to the bottom re-engages sticky"
     );
 }
@@ -1200,7 +1199,7 @@ fn half_page_scrolling_steps_half_the_painted_viewport() {
     // page.
     assert_eq!(chat.half_page(), 1);
     chat.update(ChatMessage::ScrollHalfPageUp);
-    assert_eq!(chat.scroll.borrow().offset, 0, "no content, no movement");
+    assert_eq!(chat.scroll.offset, 0, "no content, no movement");
 
     chat.update(ChatMessage::Load {
         session: bottom_pinned_session(30),
@@ -1208,29 +1207,29 @@ fn half_page_scrolling_steps_half_the_painted_viewport() {
     // Two frames: the first paint only measures the turns in the window,
     // so the settled bottom (what a scrolling user actually sees) is the
     // one the second paint holds.
-    draw(&chat, 80, 21);
-    draw(&chat, 80, 21);
+    draw(&mut chat, 80, 21);
+    draw(&mut chat, 80, 21);
     assert_eq!(chat.half_page(), 10, "half of the 21-row pane");
-    let bottom = chat.scroll.borrow().offset;
+    let bottom = chat.scroll.offset;
     assert!(bottom > 20, "the session must overflow the viewport");
 
     chat.update(ChatMessage::ScrollHalfPageUp);
-    draw(&chat, 80, 21);
+    draw(&mut chat, 80, 21);
     assert_eq!(
-        chat.scroll.borrow().offset,
+        chat.scroll.offset,
         bottom - 10,
         "half of the 21-row viewport, floored"
     );
     assert!(
-        !chat.scroll.borrow().sticky_bottom,
+        !chat.scroll.sticky_bottom,
         "a half-page up releases the follow pin"
     );
 
     chat.update(ChatMessage::ScrollHalfPageDown);
-    draw(&chat, 80, 21);
-    assert_eq!(chat.scroll.borrow().offset, bottom, "half a page back down");
+    draw(&mut chat, 80, 21);
+    assert_eq!(chat.scroll.offset, bottom, "half a page back down");
     assert!(
-        chat.scroll.borrow().sticky_bottom,
+        chat.scroll.sticky_bottom,
         "landing on the bottom re-engages the pin"
     );
 }
@@ -1243,23 +1242,22 @@ fn half_page_step_follows_the_painted_height() {
     });
     for height in [20u16, 40] {
         // Settle pinned at the bottom, then step up by half the pane.
-        draw(&chat, 80, height);
-        draw(&chat, 80, height);
-        assert!(chat.scroll.borrow().sticky_bottom);
-        let bottom = chat.scroll.borrow().offset;
+        draw(&mut chat, 80, height);
+        draw(&mut chat, 80, height);
+        assert!(chat.scroll.sticky_bottom);
+        let bottom = chat.scroll.offset;
         chat.update(ChatMessage::ScrollHalfPageUp);
-        draw(&chat, 80, height);
+        draw(&mut chat, 80, height);
         assert_eq!(
-            chat.scroll.borrow().offset,
+            chat.scroll.offset,
             bottom - u32::from(height) / 2,
             "a {height}-row pane steps {} rows",
             height / 2
         );
         chat.update(ChatMessage::ScrollHalfPageDown);
-        draw(&chat, 80, height);
+        draw(&mut chat, 80, height);
         assert_eq!(
-            chat.scroll.borrow().offset,
-            bottom,
+            chat.scroll.offset, bottom,
             "the step back down returns to the bottom"
         );
     }
@@ -1274,11 +1272,11 @@ fn scroll_save_round_trips_through_the_persisted_anchor() {
     for _ in 0..3000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     for _ in 0..10 {
         chat.update(ChatMessage::ScrollUp);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     let saved = chat.scroll_save();
     assert!(!saved.sticky, "a released viewport saves non-sticky");
     let (turn, row) = saved.anchor.expect("a released viewport saves an anchor");
@@ -1291,21 +1289,19 @@ fn scroll_save_round_trips_through_the_persisted_anchor() {
         anchor: Some((turn, row)),
     };
     reloaded.update(ChatMessage::Load { session });
-    assert!(!reloaded.scroll.borrow().sticky_bottom);
+    assert!(!reloaded.scroll.sticky_bottom);
     assert!(
-        reloaded.scroll.borrow().anchor.is_none(),
+        reloaded.scroll.anchor.is_none(),
         "loading drops the previous session's anchor"
     );
-    draw(&reloaded, 80, 20);
+    draw(&mut reloaded, 80, 20);
     assert_eq!(
-        reloaded.scroll.borrow().anchor,
-        restored_anchor,
+        reloaded.scroll.anchor, restored_anchor,
         "restore lands the viewport top on the saved anchor"
     );
-    draw(&reloaded, 80, 20);
+    draw(&mut reloaded, 80, 20);
     assert_eq!(
-        reloaded.scroll.borrow().anchor,
-        restored_anchor,
+        reloaded.scroll.anchor, restored_anchor,
         "the restored anchor holds across frames"
     );
 }
@@ -1319,11 +1315,11 @@ fn scroll_save_round_trips_sticky_bottom() {
     for _ in 0..10 {
         chat.update(ChatMessage::ScrollUp);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     for _ in 0..3000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     let saved = chat.scroll_save();
     assert!(saved.sticky, "the bottom-pinned viewport saves sticky");
     assert!(saved.anchor.is_none());
@@ -1332,9 +1328,9 @@ fn scroll_save_round_trips_sticky_bottom() {
     let mut session = est_hostile_session(30);
     session.scroll = saved;
     reloaded.update(ChatMessage::Load { session });
-    draw(&reloaded, 80, 20);
+    draw(&mut reloaded, 80, 20);
     assert!(
-        reloaded.scroll.borrow().sticky_bottom,
+        reloaded.scroll.sticky_bottom,
         "restore re-pins the viewport to the bottom"
     );
 }
@@ -1348,30 +1344,28 @@ fn fork_keeps_the_scrolled_viewport() {
     for _ in 0..3000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     for _ in 0..400 {
         chat.update(ChatMessage::ScrollUp);
     }
-    draw(&chat, 80, 20);
-    assert!(!chat.scroll.borrow().sticky_bottom);
-    let held_anchor = chat.scroll.borrow().anchor;
+    draw(&mut chat, 80, 20);
+    assert!(!chat.scroll.sticky_bottom);
+    let held_anchor = chat.scroll.anchor;
 
     chat.update(ChatMessage::Forked {
         session: est_hostile_session(59),
     });
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert_eq!(
-        chat.scroll.borrow().anchor,
-        held_anchor,
+        chat.scroll.anchor, held_anchor,
         "undo keeps the viewport on the same content"
     );
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert_eq!(
-        chat.scroll.borrow().anchor,
-        held_anchor,
+        chat.scroll.anchor, held_anchor,
         "the kept anchor holds across frames"
     );
-    assert!(!chat.scroll.borrow().sticky_bottom);
+    assert!(!chat.scroll.sticky_bottom);
 }
 
 #[test]
@@ -1383,13 +1377,12 @@ fn fork_of_the_anchored_turn_clamps_to_the_bottom() {
     for _ in 0..3000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     chat.update(ChatMessage::ScrollUp);
-    draw(&chat, 80, 20);
-    assert!(!chat.scroll.borrow().sticky_bottom);
+    draw(&mut chat, 80, 20);
+    assert!(!chat.scroll.sticky_bottom);
     let (turn, _) = chat
         .scroll
-        .borrow()
         .anchor
         .expect("a released viewport holds an anchor");
     assert!(
@@ -1400,9 +1393,9 @@ fn fork_of_the_anchored_turn_clamps_to_the_bottom() {
     chat.update(ChatMessage::Forked {
         session: est_hostile_session(turn / 2),
     });
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert!(
-        chat.scroll.borrow().sticky_bottom,
+        chat.scroll.sticky_bottom,
         "an anchor in the forked-away tail lands at the bottom"
     );
 }
@@ -1416,18 +1409,18 @@ fn fork_keeps_sticky_bottom() {
     for _ in 0..3000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
-    assert!(chat.scroll.borrow().sticky_bottom);
+    draw(&mut chat, 80, 20);
+    assert!(chat.scroll.sticky_bottom);
 
     chat.update(ChatMessage::Forked {
         session: est_hostile_session(29),
     });
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert!(
-        chat.scroll.borrow().sticky_bottom,
+        chat.scroll.sticky_bottom,
         "undo at the bottom stays pinned to the shortened history"
     );
-    assert!(chat.scroll.borrow().anchor.is_none());
+    assert!(chat.scroll.anchor.is_none());
 }
 
 fn session_with_user_turns(count: usize) -> shuvarie_core::Session {
@@ -1473,9 +1466,9 @@ fn lazy_load_materializes_window_only() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(60),
     });
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     {
-        let turns = chat.turns.borrow();
+        let turns = &chat.turns;
         let materialized = turns.iter().filter(|t| t.blocks.is_some()).count();
         assert!(
             materialized > 0 && materialized < 60,
@@ -1488,8 +1481,8 @@ fn lazy_load_materializes_window_only() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
-    let turns = chat.turns.borrow();
+    draw(&mut chat, 80, 20);
+    let turns = &chat.turns;
     assert!(
         turns.first().unwrap().blocks.is_none(),
         "top turns evicted after scrolling away"
@@ -1509,18 +1502,18 @@ fn sticky_bottom_follows_tokens_until_scroll_up() {
             content: format!("line {i}\n"),
         });
     }
-    draw(&chat, 80, 10);
-    assert!(chat.scroll.borrow().sticky_bottom);
-    let bottom = chat.scroll.borrow().offset;
+    draw(&mut chat, 80, 10);
+    assert!(chat.scroll.sticky_bottom);
+    let bottom = chat.scroll.offset;
     assert!(bottom > 0, "streaming content exceeds the viewport");
 
     chat.update(ChatMessage::ScrollUp);
-    assert!(!chat.scroll.borrow().sticky_bottom);
+    assert!(!chat.scroll.sticky_bottom);
     chat.update(ChatMessage::TokenReceived {
         content: "more text\n".into(),
     });
-    draw(&chat, 80, 10);
-    assert_eq!(chat.scroll.borrow().offset, bottom - 1);
+    draw(&mut chat, 80, 10);
+    assert_eq!(chat.scroll.offset, bottom - 1);
 }
 
 #[test]
@@ -1538,10 +1531,10 @@ fn scrollbar_thumb_reaches_track_bottom_when_scrolled_to_bottom() {
             content: format!("line {i}\n"),
         });
     }
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     assert!(
-        chat.scroll.borrow().sticky_bottom,
+        chat.scroll.sticky_bottom,
         "streaming keeps the view pinned to the bottom"
     );
     assert_eq!(
@@ -1571,7 +1564,7 @@ fn scrollbar_has_no_arrow_endcaps_and_hugs_track_top_when_fully_up() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollUp);
     }
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     assert_eq!(
         buf[(bar_x, 0)].symbol(),
@@ -1593,7 +1586,7 @@ fn paint_shows_first_prompt_at_top_after_load() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(10),
     });
-    let buf = draw(&chat, 80, 12);
+    let buf = draw(&mut chat, 80, 12);
     assert!(
         buf[(0, 0)].symbol() != BAR_THUMB,
         "no scrollbar at the top row of the track"
@@ -1611,16 +1604,15 @@ fn scrollbar_fades_after_idle_and_returns_on_scroll() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(30),
     });
-    chat.scroll.borrow_mut().bar_touched = Some(Instant::now());
-    let buf = draw(&chat, 80, 10);
+    chat.scroll.bar_touched = Some(Instant::now());
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     assert_eq!(buf[(bar_x, 0)].symbol(), BAR_THUMB, "bar up while live");
 
     // Idle past the fade window: the gutter goes bare, the reserved column
     // stays so the history does not re-wrap.
-    chat.scroll.borrow_mut().bar_touched =
-        Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
-    let buf = draw(&chat, 80, 10);
+    chat.scroll.bar_touched = Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+    let buf = draw(&mut chat, 80, 10);
     for row in 0..10 {
         assert_eq!(
             buf[(bar_x, row)].symbol(),
@@ -1632,7 +1624,7 @@ fn scrollbar_fades_after_idle_and_returns_on_scroll() {
 
     // Any scroll brings it back, and arms the fade's wake again.
     chat.update(ChatMessage::ScrollUp);
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     assert!(
         (0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
         "scrolling wakes the bar"
@@ -1649,9 +1641,8 @@ fn scrollbar_shows_while_the_pointer_hovers_the_gutter() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(30),
     });
-    chat.scroll.borrow_mut().bar_touched =
-        Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
-    let buf = draw(&chat, 80, 10);
+    chat.scroll.bar_touched = Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     assert!(!(0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB));
     assert!(chat.scrollbar_wake().is_none(), "idle bar stays hidden");
@@ -1662,7 +1653,7 @@ fn scrollbar_shows_while_the_pointer_hovers_the_gutter() {
         column: bar_x,
         row: 4,
     });
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     assert!(
         (0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
         "hovering the gutter reveals the bar"
@@ -1679,7 +1670,7 @@ fn scrollbar_shows_while_the_pointer_hovers_the_gutter() {
     // Leaving the gutter hides it again: hover is the only thing keeping
     // it up, since the idle window has long passed.
     chat.update(ChatMessage::Pointer { column: 10, row: 4 });
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     assert!(
         !(0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
         "leaving the gutter fades the bar"
@@ -1695,11 +1686,10 @@ fn hover_reveals_a_bar_that_answers_a_press() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollUp);
     }
-    chat.scroll.borrow_mut().bar_touched =
-        Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
-    let buf = draw(&chat, 80, 10);
+    chat.scroll.bar_touched = Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
-    assert_eq!(chat.scroll.borrow().offset, 0, "scrolled to the top");
+    assert_eq!(chat.scroll.offset, 0, "scrolled to the top");
 
     // The hover reveals the bar, so a press on the track below the thumb
     // pages instead of only waking it.
@@ -1707,18 +1697,18 @@ fn hover_reveals_a_bar_that_answers_a_press() {
         column: bar_x,
         row: 9,
     });
-    draw(&chat, 80, 10);
+    draw(&mut chat, 80, 10);
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Down,
         column: bar_x,
         row: 9,
     });
     assert!(
-        chat.scroll.borrow().offset > 0,
+        chat.scroll.offset > 0,
         "a hover-revealed bar answers the press"
     );
     assert!(
-        chat.scroll.borrow().bar_hold.is_some(),
+        chat.scroll.bar_hold.is_some(),
         "and the press arms its repeat"
     );
     chat.update(ChatMessage::Mouse {
@@ -1726,7 +1716,7 @@ fn hover_reveals_a_bar_that_answers_a_press() {
         column: bar_x,
         row: 9,
     });
-    assert!(chat.scroll.borrow().bar_hold.is_none());
+    assert!(chat.scroll.bar_hold.is_none());
 }
 
 #[test]
@@ -1735,13 +1725,13 @@ fn hover_reveals_no_bar_when_the_content_fits() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(1),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let bar_x = buf.area().width - 1;
     chat.update(ChatMessage::Pointer {
         column: bar_x,
         row: 4,
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     for row in 0..20 {
         assert_eq!(
             buf[(bar_x, row)].symbol(),
@@ -1760,9 +1750,9 @@ fn scrollbar_thumb_drag_scrolls_the_view() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollUp);
     }
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
-    assert_eq!(chat.scroll.borrow().offset, 0, "scrolled to the top");
+    assert_eq!(chat.scroll.offset, 0, "scrolled to the top");
     assert_eq!(buf[(bar_x, 0)].symbol(), BAR_THUMB, "thumb at the top");
 
     // Press the thumb, drag it to the bottom row, release.
@@ -1772,11 +1762,11 @@ fn scrollbar_thumb_drag_scrolls_the_view() {
         row: 0,
     });
     assert!(
-        chat.scroll.borrow().bar_grab.is_some(),
+        chat.scroll.bar_grab.is_some(),
         "a press on the thumb grabs it"
     );
     assert!(
-        chat.selection.borrow().is_none(),
+        chat.selection.is_none(),
         "the gutter never starts a text selection"
     );
     chat.update(ChatMessage::Mouse {
@@ -1785,17 +1775,17 @@ fn scrollbar_thumb_drag_scrolls_the_view() {
         row: 9,
     });
     assert!(
-        chat.scroll.borrow().offset > 0,
+        chat.scroll.offset > 0,
         "dragging the thumb down scrolls the view"
     );
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     assert_eq!(
         buf[(bar_x, 9)].symbol(),
         BAR_THUMB,
         "the thumb ends under the pointer at the track bottom"
     );
     assert!(
-        chat.scroll.borrow().sticky_bottom,
+        chat.scroll.sticky_bottom,
         "dragging to the last row re-engages the bottom follow"
     );
 
@@ -1805,9 +1795,9 @@ fn scrollbar_thumb_drag_scrolls_the_view() {
         column: 10,
         row: 0,
     });
-    assert_eq!(chat.scroll.borrow().offset, 0, "dragged back to the top");
+    assert_eq!(chat.scroll.offset, 0, "dragged back to the top");
     assert!(
-        !chat.scroll.borrow().sticky_bottom,
+        !chat.scroll.sticky_bottom,
         "dragging off the bottom releases the follow"
     );
     chat.update(ChatMessage::Mouse {
@@ -1815,10 +1805,7 @@ fn scrollbar_thumb_drag_scrolls_the_view() {
         column: bar_x,
         row: 0,
     });
-    assert!(
-        chat.scroll.borrow().bar_grab.is_none(),
-        "release ends the drag"
-    );
+    assert!(chat.scroll.bar_grab.is_none(), "release ends the drag");
 }
 
 #[test]
@@ -1827,20 +1814,20 @@ fn scrollbar_track_click_pages_toward_the_click() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(30),
     });
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     let viewport = 10u32;
-    let total = chat.total_height.get();
+    let total = chat.total_height;
     let max_scroll = total - viewport;
     let page = viewport - 1;
 
     // Park the thumb mid-track with the track showing on both sides.
     {
-        let mut scroll = chat.scroll.borrow_mut();
+        let scroll = &mut chat.scroll;
         scroll.sticky_bottom = false;
         scroll.offset = max_scroll / 2;
     }
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let (start, len) = thumb_span(viewport, viewport, total, max_scroll / 2);
     assert!(
         start > 0 && start + len < viewport,
@@ -1849,48 +1836,44 @@ fn scrollbar_track_click_pages_toward_the_click() {
     assert_eq!(buf[(bar_x, start as u16)].symbol(), BAR_THUMB);
 
     // A click below the thumb pages down.
-    let before = chat.scroll.borrow().offset;
+    let before = chat.scroll.offset;
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Down,
         column: bar_x,
         row: 9,
     });
     assert_eq!(
-        chat.scroll.borrow().offset,
+        chat.scroll.offset,
         (before + page).min(max_scroll),
         "a click below the thumb pages down"
     );
 
     // A click above it pages back up and releases the bottom follow.
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let thumb_row = (0..10)
         .find(|row| buf[(bar_x, *row)].symbol() == BAR_THUMB)
         .expect("thumb painted");
     assert!(thumb_row > 0, "the track shows above the thumb");
-    let before = chat.scroll.borrow().offset;
+    let before = chat.scroll.offset;
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Down,
         column: bar_x,
         row: 0,
     });
     assert_eq!(
-        chat.scroll.borrow().offset,
+        chat.scroll.offset,
         before.saturating_sub(page),
         "a click above the thumb pages up"
     );
-    assert!(
-        !chat.scroll.borrow().sticky_bottom,
-        "paging up releases the follow"
-    );
+    assert!(!chat.scroll.sticky_bottom, "paging up releases the follow");
 }
 
 /// Force the held track press's repeat deadline into the past, then deliver
 /// the render loop's scrollbar wake.
 fn force_repeat(chat: &mut Chat) {
-    let mut scroll = chat.scroll.borrow_mut();
+    let scroll = &mut chat.scroll;
     let hold = scroll.bar_hold.as_mut().expect("a held track press");
     hold.next = Instant::now() - Duration::from_millis(1);
-    drop(scroll);
     chat.update(ChatMessage::ScrollbarTick);
 }
 
@@ -1900,36 +1883,33 @@ fn scrollbar_track_hold_repeats_the_click_until_release() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(30),
     });
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     let viewport = 10u32;
-    let total = chat.total_height.get();
+    let total = chat.total_height;
     let max_scroll = total - viewport;
     let page = viewport - 1;
     {
-        let mut scroll = chat.scroll.borrow_mut();
+        let scroll = &mut chat.scroll;
         scroll.sticky_bottom = false;
         scroll.offset = max_scroll / 2;
     }
-    draw(&chat, 80, 10);
+    draw(&mut chat, 80, 10);
 
     // Press below the thumb: pages once and arms the repeat.
-    let before = chat.scroll.borrow().offset;
+    let before = chat.scroll.offset;
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Down,
         column: bar_x,
         row: 9,
     });
-    let after_press = chat.scroll.borrow().offset;
+    let after_press = chat.scroll.offset;
     assert_eq!(
         after_press,
         (before + page).min(max_scroll),
         "the press itself pages once"
     );
-    assert_eq!(
-        chat.scroll.borrow().bar_hold.expect("hold armed").dir,
-        BarPage::Down
-    );
+    assert_eq!(chat.scroll.bar_hold.expect("hold armed").dir, BarPage::Down);
     let wake = chat.scrollbar_wake().expect("repeat wake armed");
     assert!(
         wake <= BAR_REPEAT_DELAY,
@@ -1939,8 +1919,7 @@ fn scrollbar_track_hold_repeats_the_click_until_release() {
     // A tick before the deadline leaves the view where it is.
     chat.update(ChatMessage::ScrollbarTick);
     assert_eq!(
-        chat.scroll.borrow().offset,
-        after_press,
+        chat.scroll.offset, after_press,
         "a tick before the delay does not page"
     );
     // A drag event while holding is consumed by the bar and does not
@@ -1950,36 +1929,29 @@ fn scrollbar_track_hold_repeats_the_click_until_release() {
         column: bar_x,
         row: 5,
     });
-    assert_eq!(chat.scroll.borrow().offset, after_press);
-    assert!(chat.scroll.borrow().bar_hold.is_some());
+    assert_eq!(chat.scroll.offset, after_press);
+    assert!(chat.scroll.bar_hold.is_some());
 
     // Once the deadline passes, the wake repeats the page.
     force_repeat(&mut chat);
     assert_eq!(
-        chat.scroll.borrow().offset,
+        chat.scroll.offset,
         (after_press + page).min(max_scroll),
         "holding repeats the click action"
     );
-    assert!(
-        chat.scroll.borrow().bar_hold.is_some(),
-        "the hold keeps repeating"
-    );
+    assert!(chat.scroll.bar_hold.is_some(), "the hold keeps repeating");
 
     // Releasing stops the repeat and clears the hold.
-    let held = chat.scroll.borrow().offset;
+    let held = chat.scroll.offset;
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Up,
         column: bar_x,
         row: 9,
     });
-    assert!(
-        chat.scroll.borrow().bar_hold.is_none(),
-        "release ends the hold"
-    );
+    assert!(chat.scroll.bar_hold.is_none(), "release ends the hold");
     chat.update(ChatMessage::ScrollbarTick);
     assert_eq!(
-        chat.scroll.borrow().offset,
-        held,
+        chat.scroll.offset, held,
         "a released press no longer repeats"
     );
 }
@@ -1990,58 +1962,55 @@ fn scrollbar_track_hold_pages_up_and_stops_at_the_end() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(30),
     });
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     let viewport = 10u32;
-    let total = chat.total_height.get();
+    let total = chat.total_height;
     let max_scroll = total - viewport;
     let page = viewport - 1;
     {
-        let mut scroll = chat.scroll.borrow_mut();
+        let scroll = &mut chat.scroll;
         scroll.sticky_bottom = false;
         scroll.offset = max_scroll / 2;
     }
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let (start, _) = thumb_span(viewport, viewport, total, max_scroll / 2);
     assert!(start > 0, "track shows above the thumb");
     assert_eq!(buf[(bar_x, 0)].symbol(), BAR_TRACK);
 
     // Press above the thumb: pages up and holds up.
-    let before = chat.scroll.borrow().offset;
+    let before = chat.scroll.offset;
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Down,
         column: bar_x,
         row: 0,
     });
     assert_eq!(
-        chat.scroll.borrow().offset,
+        chat.scroll.offset,
         before.saturating_sub(page),
         "pressing above the thumb pages up"
     );
-    assert_eq!(
-        chat.scroll.borrow().bar_hold.expect("hold armed").dir,
-        BarPage::Up
-    );
+    assert_eq!(chat.scroll.bar_hold.expect("hold armed").dir, BarPage::Up);
     assert!(
-        !chat.scroll.borrow().sticky_bottom,
+        !chat.scroll.sticky_bottom,
         "holding up keeps the follow released"
     );
 
     // Repeating walks all the way to the top and then stops on its own.
     for _ in 0..1000 {
-        if chat.scroll.borrow().bar_hold.is_none() {
+        if chat.scroll.bar_hold.is_none() {
             break;
         }
         force_repeat(&mut chat);
     }
-    assert_eq!(chat.scroll.borrow().offset, 0, "repeats to the top");
+    assert_eq!(chat.scroll.offset, 0, "repeats to the top");
     assert!(
-        chat.scroll.borrow().bar_hold.is_none(),
+        chat.scroll.bar_hold.is_none(),
         "the repeat stops once the view cannot move further"
     );
-    let after = chat.scroll.borrow().offset;
+    let after = chat.scroll.offset;
     chat.update(ChatMessage::ScrollbarTick);
-    assert_eq!(chat.scroll.borrow().offset, after);
+    assert_eq!(chat.scroll.offset, after);
 }
 
 #[test]
@@ -2050,34 +2019,27 @@ fn scrollbar_cancel_ends_a_held_track_press() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(30),
     });
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
-    let total = chat.total_height.get();
+    let total = chat.total_height;
     let max_scroll = total - 10;
     {
-        let mut scroll = chat.scroll.borrow_mut();
+        let scroll = &mut chat.scroll;
         scroll.sticky_bottom = false;
         scroll.offset = max_scroll / 2;
     }
-    draw(&chat, 80, 10);
+    draw(&mut chat, 80, 10);
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Down,
         column: bar_x,
         row: 9,
     });
-    assert!(chat.scroll.borrow().bar_hold.is_some());
-    let held = chat.scroll.borrow().offset;
+    assert!(chat.scroll.bar_hold.is_some());
+    let held = chat.scroll.offset;
     chat.update(ChatMessage::ScrollbarCancel);
-    assert!(
-        chat.scroll.borrow().bar_hold.is_none(),
-        "cancel ends the held press"
-    );
+    assert!(chat.scroll.bar_hold.is_none(), "cancel ends the held press");
     chat.update(ChatMessage::ScrollbarTick);
-    assert_eq!(
-        chat.scroll.borrow().offset,
-        held,
-        "a cancelled press never repeats"
-    );
+    assert_eq!(chat.scroll.offset, held, "a cancelled press never repeats");
 }
 
 #[test]
@@ -2089,10 +2051,9 @@ fn press_on_a_faded_bar_only_wakes_it() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollUp);
     }
-    draw(&chat, 80, 10);
-    chat.scroll.borrow_mut().bar_touched =
-        Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
-    let buf = draw(&chat, 80, 10);
+    draw(&mut chat, 80, 10);
+    chat.scroll.bar_touched = Some(Instant::now() - BAR_IDLE - Duration::from_millis(1));
+    let buf = draw(&mut chat, 80, 10);
     let bar_x = buf.area().width - 1;
     assert_eq!(buf[(bar_x, 9)].symbol(), " ", "the bar has faded");
 
@@ -2102,15 +2063,14 @@ fn press_on_a_faded_bar_only_wakes_it() {
         row: 9,
     });
     assert_eq!(
-        chat.scroll.borrow().offset,
-        0,
+        chat.scroll.offset, 0,
         "a faded bar does not scroll the view under a click"
     );
     assert!(
-        chat.selection.borrow().is_none(),
+        chat.selection.is_none(),
         "and the gutter never starts a selection either"
     );
-    let buf = draw(&chat, 80, 10);
+    let buf = draw(&mut chat, 80, 10);
     assert!(
         (0..10).any(|row| buf[(bar_x, row)].symbol() == BAR_THUMB),
         "the press wakes the bar"
@@ -2176,10 +2136,10 @@ fn width_change_re_renders_window_at_new_width() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(60),
     });
-    draw(&chat, 80, 20);
-    assert!(chat.turns.borrow()[0].cache.as_ref().unwrap().width == 79);
-    draw(&chat, 40, 20);
-    let turns = chat.turns.borrow();
+    draw(&mut chat, 80, 20);
+    assert!(chat.turns[0].cache.as_ref().unwrap().width == 79);
+    draw(&mut chat, 40, 20);
+    let turns = &chat.turns;
     assert!(
         turns[0]
             .cache
@@ -2218,7 +2178,7 @@ fn big_expanded_tool_body_paints_visible_tail_when_scrolled() {
         call_id: None,
     });
     chat.update(ChatMessage::ToggleLastTool);
-    let buf = draw(&chat, 80, 24);
+    let buf = draw(&mut chat, 80, 24);
     let row_text = |y: u16| {
         (0..buf.area().width)
             .map(|x| buf[(x, y)].symbol().to_string())
@@ -2239,19 +2199,19 @@ fn toggle_expansion_survives_eviction() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     chat.update(ChatMessage::ToggleLastTool);
-    let tool_idx = (0..chat.turns.borrow().len())
+    let tool_idx = (0..chat.turns.len())
         .rev()
         .find(|i| {
-            chat.turns.borrow()[*i]
+            chat.turns[*i]
                 .blocks
                 .as_ref()
                 .is_some_and(|blocks| blocks.iter().any(Block::is_tool))
         })
         .unwrap();
     let expanded = {
-        let turns = chat.turns.borrow();
+        let turns = &chat.turns;
         let blocks = turns[tool_idx].blocks.as_ref().unwrap();
         let pos = blocks.iter().rposition(Block::is_tool).unwrap();
         blocks[pos].is_expanded()
@@ -2261,17 +2221,17 @@ fn toggle_expansion_survives_eviction() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollUp);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert!(
-        chat.turns.borrow()[tool_idx].blocks.is_none(),
+        chat.turns[tool_idx].blocks.is_none(),
         "turn evicted while scrolled away"
     );
 
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
-    let turns = chat.turns.borrow();
+    draw(&mut chat, 80, 20);
+    let turns = &chat.turns;
     let blocks = turns[tool_idx].blocks.as_ref().unwrap();
     let pos = blocks.iter().rposition(Block::is_tool).unwrap();
     assert!(
@@ -2315,7 +2275,7 @@ fn session_with_long_shell_titles(count: usize) -> shuvarie_core::Session {
 
 /// The last turn whose materialized tool block holds an expanded title.
 fn title_expanded_turn(chat: &Chat) -> Option<usize> {
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     (0..turns.len()).rev().find(|i| {
         turns[*i].blocks.as_ref().is_some_and(|blocks| {
             blocks
@@ -2335,8 +2295,8 @@ fn title_expansion_survives_eviction() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    let buf = draw(&chat, 80, 20);
-    let rect = chat.history_rect.get();
+    let buf = draw(&mut chat, 80, 20);
+    let rect = chat.history_rect;
     let (col, row) = row_with(&buf, "more lines").expect("a long title is on screen");
     click(&mut chat, rect.x + col, row);
     let Some(tool_idx) = title_expanded_turn(&chat) else {
@@ -2346,16 +2306,16 @@ fn title_expansion_survives_eviction() {
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollUp);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert!(
-        chat.turns.borrow()[tool_idx].blocks.is_none(),
+        chat.turns[tool_idx].blocks.is_none(),
         "turn evicted while scrolled away"
     );
 
     for _ in 0..6000 {
         chat.update(ChatMessage::ScrollDown);
     }
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     assert_eq!(
         title_expanded_turn(&chat),
         Some(tool_idx),
@@ -2389,8 +2349,8 @@ fn click_toggles_tool_block() {
         call_id: None,
     });
 
-    let buf = draw(&chat, 80, 20);
-    let rect = chat.history_rect.get();
+    let buf = draw(&mut chat, 80, 20);
+    let rect = chat.history_rect;
     let click_row = (1..buf.area().height).find(|row| buf[(0, *row)].bg == theme::success_bg());
     let Some(row) = click_row else {
         panic!("tool block background not found");
@@ -2407,7 +2367,6 @@ fn click_toggles_tool_block() {
     });
     let expanded = chat
         .in_flight
-        .borrow()
         .as_ref()
         .unwrap()
         .blocks
@@ -2479,33 +2438,32 @@ fn scroll_to_block_brings_off_screen_blocks_into_view() {
     chat.update(ChatMessage::Load {
         session: session_with_user_turns(30),
     });
-    let _ = draw(&chat, 80, 10);
-    chat.scroll.borrow_mut().sticky_bottom = true;
-    let _ = draw(&chat, 80, 10);
-    let max_scroll = chat.total_height.get().saturating_sub(10);
-    assert_eq!(chat.scroll.borrow().offset, max_scroll);
+    let _ = draw(&mut chat, 80, 10);
+    chat.scroll.sticky_bottom = true;
+    let _ = draw(&mut chat, 80, 10);
+    let max_scroll = chat.total_height.saturating_sub(10);
+    assert_eq!(chat.scroll.offset, max_scroll);
     let first = BlockAddr { turn: 0, block: 0 };
     chat.scroll_to_block(first);
-    let _ = draw(&chat, 80, 10);
+    let _ = draw(&mut chat, 80, 10);
     assert_eq!(
-        chat.scroll.borrow().offset,
-        0,
+        chat.scroll.offset, 0,
         "focusing the top block scrolls it into view"
     );
     // A block already fully in view leaves the viewport alone.
     let second = BlockAddr { turn: 1, block: 0 };
-    let before = chat.scroll.borrow().offset;
+    let before = chat.scroll.offset;
     chat.scroll_to_block(second);
-    assert_eq!(chat.scroll.borrow().offset, before);
+    assert_eq!(chat.scroll.offset, before);
     // Focusing a block below the viewport scrolls down to it.
     let last = BlockAddr { turn: 59, block: 0 };
     chat.scroll_to_block(last);
-    let _ = draw(&chat, 80, 10);
-    let offset = chat.scroll.borrow().offset;
+    let _ = draw(&mut chat, 80, 10);
+    let offset = chat.scroll.offset;
     assert!(offset > 0);
-    let total = chat.total_height.get();
-    let width = chat.width.get();
-    let turns = chat.turns.borrow();
+    let total = chat.total_height;
+    let width = chat.width;
+    let turns = &chat.turns;
     let last_turn = &turns[59];
     let cache = last_turn.cache().expect("last turn rendered");
     let turn_y = total - last_turn.height(width, chat.env_rev);
@@ -2523,12 +2481,12 @@ fn focused_block_paints_the_accent_bar_in_the_left_margin() {
     });
     let area = Rect::new(1, 0, 79, 12);
     let addr = BlockAddr { turn: 0, block: 0 };
-    let buf = draw_focused_at(&chat, area, Some(addr));
+    let buf = draw_focused_at(&mut chat, area, Some(addr));
     let painted: Vec<u16> = (0..12)
         .filter(|y| buf[(0, *y)].symbol() == "│" && buf[(0, *y)].fg == theme::accent())
         .collect();
     assert!(!painted.is_empty(), "focused block paints the accent bar");
-    let unfocused = draw_focused_at(&chat, area, None);
+    let unfocused = draw_focused_at(&mut chat, area, None);
     assert!((0..12).all(|y| unfocused[(0, y)].symbol() != "│"));
 }
 
@@ -2542,7 +2500,7 @@ fn click(chat: &mut Chat, column: u16, row: u16) {
 
 /// The live turn's last block as `(body expanded, title expanded)`.
 fn in_flight_tool_state(chat: &Chat) -> (bool, bool) {
-    let in_flight = chat.in_flight.borrow();
+    let in_flight = &chat.in_flight;
     let block = in_flight
         .as_ref()
         .unwrap()
@@ -2589,8 +2547,8 @@ fn long_shell_chat() -> Chat {
 #[test]
 fn click_on_a_long_title_toggles_the_title_not_the_body() {
     let mut chat = long_shell_chat();
-    let buf = draw(&chat, 80, 30);
-    let rect = chat.history_rect.get();
+    let buf = draw(&mut chat, 80, 30);
+    let rect = chat.history_rect;
     assert_eq!(in_flight_tool_state(&chat), (false, false));
 
     let (col, row) = row_with(&buf, "more lines").expect("collapse hint painted");
@@ -2603,13 +2561,13 @@ fn click_on_a_long_title_toggles_the_title_not_the_body() {
 
     // The whole header is the title's target: any of its rows — here the
     // title's last line, only reachable once expanded — collapses it again.
-    let buf = draw(&chat, 80, 30);
+    let buf = draw(&mut chat, 80, 30);
     let (col, row) = row_with(&buf, "echo step14").expect("expanded title tail painted");
     click(&mut chat, rect.x + col, row);
     assert_eq!(in_flight_tool_state(&chat), (false, false));
 
     // Rows below the header still toggle the body.
-    let buf = draw(&chat, 80, 30);
+    let buf = draw(&mut chat, 80, 30);
     let (col, row) = row_with(&buf, "Took ").expect("elapsed row painted");
     click(&mut chat, rect.x + col, row);
     assert_eq!(
@@ -2641,7 +2599,7 @@ fn drag_selects_and_copies_plain_text() {
         content: "hello brave world".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let (col, row) = row_with(&buf, "hello").expect("prompt text on screen");
     chat.update(ChatMessage::Mouse {
         kind: super::MouseKind::Down,
@@ -2695,7 +2653,7 @@ fn small_drag_is_a_click_without_selection() {
         duration_ms: 0,
         call_id: None,
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((col, row)) = (1..buf.area().height)
         .find_map(|row| (buf[(0, row)].bg == theme::success_bg()).then_some((5, row)))
     else {
@@ -2719,7 +2677,6 @@ fn small_drag_is_a_click_without_selection() {
     assert!(chat.selected_text().is_none(), "slop drag stays a click");
     let expanded = chat
         .in_flight
-        .borrow()
         .as_ref()
         .unwrap()
         .blocks
@@ -2737,7 +2694,7 @@ fn selection_cleared_on_session_load() {
         content: "hello brave world".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let (col, row) = row_with(&buf, "hello").expect("prompt text");
     chat.update(ChatMessage::Mouse {
         kind: super::MouseKind::Down,
@@ -2763,7 +2720,7 @@ fn drag_across_wrapped_rows_copies_logical_text() {
         content: "first words here and some more words that wrap the row width\nsecond line".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 50, 20);
+    let buf = draw(&mut chat, 50, 20);
     let Some((col, row)) = row_with(&buf, "first words") else {
         panic!("first line on screen");
     };
@@ -2793,7 +2750,7 @@ fn boundary_drag_copies_visual_fragment() {
         content: "alpha beta gamma".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((col, row)) = row_with(&buf, "beta") else {
         panic!("text on screen");
     };
@@ -2817,7 +2774,7 @@ fn double_click_selects_word() {
         content: "alpha beta gamma".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((col, row)) = row_with(&buf, "beta") else {
         panic!("text on screen");
     };
@@ -2838,7 +2795,7 @@ fn triple_click_selects_logical_row() {
         content: "alpha beta gamma\nsecond row".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((col, row)) = row_with(&buf, "beta") else {
         panic!("text on screen");
     };
@@ -2859,7 +2816,7 @@ fn fourth_click_starts_a_fresh_point_selection() {
         content: "alpha beta gamma".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((col, row)) = row_with(&buf, "beta") else {
         panic!("text on screen");
     };
@@ -2882,7 +2839,7 @@ fn overlay_tints_boundary_row_at_screen_offset() {
         attachments: Vec::new(),
     });
     let clip = Rect::new(10, 2, 80, 20);
-    let buf = draw_at(&chat, clip);
+    let buf = draw_at(&mut chat, clip);
     let Some((col, row)) = row_with(&buf, "beta") else {
         panic!("text on screen");
     };
@@ -2897,7 +2854,7 @@ fn overlay_tints_boundary_row_at_screen_offset() {
         column: col + 4,
         row,
     });
-    let buf = draw_at(&chat, clip);
+    let buf = draw_at(&mut chat, clip);
     let tinted: Vec<u16> = (0..buf.area().width)
         .filter(|&x| buf[(x, row)].bg == theme::selection())
         .collect();
@@ -2917,7 +2874,7 @@ fn overlay_tints_interior_rows_full_width_at_screen_offset() {
         attachments: Vec::new(),
     });
     let clip = Rect::new(10, 2, 80, 20);
-    let buf = draw_at(&chat, clip);
+    let buf = draw_at(&mut chat, clip);
     let Some((col, row)) = row_with(&buf, "beta") else {
         panic!("text on screen");
     };
@@ -2934,7 +2891,7 @@ fn overlay_tints_interior_rows_full_width_at_screen_offset() {
         column: tail_col + 3,
         row: tail_row,
     });
-    let buf = draw_at(&chat, clip);
+    let buf = draw_at(&mut chat, clip);
     let content = clip.x..clip.x + chat_width_of(clip.width);
     for row in (row + 1)..tail_row {
         for x in 0..buf.area().width {
@@ -2965,7 +2922,7 @@ fn overlay_tints_only_the_selected_turn() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::StreamDone);
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((col, row)) = row_with(&buf, "second") else {
         panic!("second turn on screen");
     };
@@ -2979,7 +2936,7 @@ fn overlay_tints_only_the_selected_turn() {
         column: col + 4,
         row,
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((_, other_row)) = row_with(&buf, "first") else {
         panic!("first turn on screen");
     };
@@ -3000,7 +2957,7 @@ fn overlay_tints_selection_cells() {
         content: "alpha beta gamma".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let Some((col, row)) = row_with(&buf, "beta") else {
         panic!("text on screen");
     };
@@ -3014,7 +2971,7 @@ fn overlay_tints_selection_cells() {
         column: col + 4,
         row,
     });
-    let buf = draw(&chat, 80, 20);
+    let buf = draw(&mut chat, 80, 20);
     let mut tinted = 0usize;
     for x in 0..buf.area().width {
         if buf[(x, row)].bg == theme::selection() {
@@ -3070,9 +3027,9 @@ fn bench_spinner_frame_rebuild_cost() {
     });
     let diags = BTreeMap::new();
     let env_rev = 0u64;
-    let turns_len = chat.turns.borrow().len();
+    let turns_len = chat.turns.len();
     {
-        let mut turn = chat.in_flight.borrow_mut();
+        let turn = &mut chat.in_flight;
         let turn = turn.as_mut().expect("in-flight turn");
         turn.ensure_cache(
             turns_len,
@@ -3089,12 +3046,12 @@ fn bench_spinner_frame_rebuild_cost() {
             },
         );
     }
-    let rev_before = chat.in_flight.borrow().as_ref().expect("turn").rev;
+    let rev_before = chat.in_flight.as_ref().expect("turn").rev;
     let started = std::time::Instant::now();
     let frames = 20;
     for _ in 0..frames {
         chat.update(ChatMessage::SpinnerUpdate);
-        let mut turn = chat.in_flight.borrow_mut();
+        let turn = &mut chat.in_flight;
         let turn = turn.as_mut().expect("in-flight turn");
         turn.ensure_cache(
             turns_len,
@@ -3113,7 +3070,7 @@ fn bench_spinner_frame_rebuild_cost() {
         assert!(turn.height(100, env_rev) > 0);
     }
     assert_eq!(
-        chat.in_flight.borrow().as_ref().expect("turn").rev,
+        chat.in_flight.as_ref().expect("turn").rev,
         rev_before,
         "spinner frames must not invalidate the turn cache"
     );
@@ -3150,7 +3107,7 @@ fn bench_streaming_delta_cost() {
             content.push('\n');
         }
         chat.update(ChatMessage::TokenReceived { content });
-        let mut turn = chat.in_flight.borrow_mut();
+        let turn = &mut chat.in_flight;
         let turn = turn.as_mut().expect("in-flight turn");
         turn.ensure_cache(
             turns_len,
@@ -3196,7 +3153,7 @@ fn spinner_tick_repaints_without_invalidation() {
         media: crate::tui::session::media::shared_test_store(),
     };
     {
-        let mut turn = chat.in_flight.borrow_mut();
+        let turn = &mut chat.in_flight;
         let turn = turn.as_mut().expect("in-flight turn");
         turn.ensure_cache(
             0,
@@ -3213,7 +3170,7 @@ fn spinner_tick_repaints_without_invalidation() {
     let other_lines;
     let tool_line_before;
     {
-        let turn = chat.in_flight.borrow();
+        let turn = &chat.in_flight;
         let turn = turn.as_ref().expect("in-flight turn");
         let cache = turn.cache().expect("cache");
         assert!(!cache.spinners.is_empty(), "running tool must hold a slot");
@@ -3230,7 +3187,7 @@ fn spinner_tick_repaints_without_invalidation() {
             .collect::<Vec<_>>();
     }
     chat.update(ChatMessage::SpinnerUpdate);
-    let turn = chat.in_flight.borrow();
+    let turn = &chat.in_flight;
     let turn = turn.as_ref().expect("in-flight turn");
     assert_eq!(turn.rev, rev_before, "spinner tick must not bump rev");
     let cache = turn.cache().expect("cache");
@@ -3276,7 +3233,7 @@ fn theme_change_bumps_env_rev_and_drops_all_turn_caches() {
         media: crate::tui::session::media::shared_test_store(),
     };
     {
-        let mut turn = chat.in_flight.borrow_mut();
+        let turn = &mut chat.in_flight;
         let turn = turn.as_mut().expect("in-flight turn");
         turn.ensure_cache(
             0,
@@ -3291,7 +3248,6 @@ fn theme_change_bumps_env_rev_and_drops_all_turn_caches() {
     }
     assert!(
         chat.in_flight
-            .borrow()
             .as_ref()
             .expect("in-flight")
             .cache()
@@ -3303,7 +3259,6 @@ fn theme_change_bumps_env_rev_and_drops_all_turn_caches() {
     assert_eq!(chat.env_rev, 1, "the rev re-keys block-level caches");
     assert!(
         chat.in_flight
-            .borrow()
             .as_ref()
             .expect("in-flight")
             .cache()
@@ -3311,17 +3266,11 @@ fn theme_change_bumps_env_rev_and_drops_all_turn_caches() {
         "the in-flight turn's cache is dropped"
     );
     assert!(
-        chat.turns
-            .borrow()
-            .iter()
-            .all(|turn| turn.cache().is_none()),
+        chat.turns.iter().all(|turn| turn.cache().is_none()),
         "committed turns' caches are dropped"
     );
     assert!(
-        chat.steered
-            .borrow()
-            .iter()
-            .all(|turn| turn.cache().is_none()),
+        chat.steered.iter().all(|turn| turn.cache().is_none()),
         "steered turns' caches are dropped"
     );
 }
@@ -3338,13 +3287,13 @@ fn theme_changed_repaints_cached_markdown_lines() {
         content: "# Heading\n\nsee `inline` code".into(),
     });
     chat.update(ChatMessage::StreamDone);
-    let turns = chat.turns.borrow().len();
+    let turns = chat.turns.len();
     assert!(turns > 0, "stream done commits the turn");
 
     // Finds the heading and inline-code colors across the committed
     // turn's rendered cache.
-    let renders = |chat: &Chat| -> (Option<Option<Color>>, Option<Option<Color>>) {
-        let mut turns = chat.turns.borrow_mut();
+    let renders = |chat: &mut Chat| -> (Option<Option<Color>>, Option<Option<Color>>) {
+        let turns = &mut chat.turns;
         let idx = turns.len() - 1;
         let env_rev = 0;
         let env = ChatEnv {
@@ -3385,7 +3334,7 @@ fn theme_changed_repaints_cached_markdown_lines() {
 
     // With the stock Faerun palette: the H1 heading is bold accent gold
     // and inline code sits on the accent background.
-    let (heading, inline) = renders(&chat);
+    let (heading, inline) = renders(&mut chat);
     assert_eq!(heading, Some(Some(Color::Rgb(212, 175, 95))));
     assert_eq!(inline, Some(Some(Color::Rgb(52, 48, 42))));
 
@@ -3395,7 +3344,7 @@ fn theme_changed_repaints_cached_markdown_lines() {
     crate::tui::theme::set(shuvarie_core::ThemeColors::tokyo_night_storm());
     chat.update(ChatMessage::ThemeChanged);
     assert_eq!(chat.env_rev, 1, "the swap re-keys block-level caches");
-    let (heading, inline) = renders(&chat);
+    let (heading, inline) = renders(&mut chat);
     assert_eq!(heading, Some(Some(Color::Rgb(122, 162, 247))));
     assert_eq!(inline, Some(Some(Color::Rgb(50, 60, 89))));
 
@@ -3405,7 +3354,6 @@ fn theme_changed_repaints_cached_markdown_lines() {
 
 fn steered_contents(chat: &Chat) -> Vec<String> {
     chat.steered
-        .borrow()
         .iter()
         .map(|turn| {
             let blocks = turn.blocks.as_deref().unwrap();
@@ -3471,7 +3419,7 @@ fn steered_entries_render_below_in_flight_turn() {
     chat.update(ChatMessage::SteeredQueued {
         content: "queued prompt".into(),
     });
-    let buf = draw(&chat, 100, 24);
+    let buf = draw(&mut chat, 100, 24);
     let row_text = |y: u16| {
         (0..buf.area().width)
             .map(|x| buf[(x, y)].symbol().to_string())
@@ -3521,17 +3469,16 @@ fn interrupted_turn_kills_running_tool_blocks() {
     });
     chat.update(ChatMessage::StreamCancelled);
 
-    assert!(chat.in_flight.borrow().is_none());
+    assert!(chat.in_flight.is_none());
     assert!(chat.interrupted, "turn committed as interrupted");
     assert!(!chat.has_running_tool_blocks(), "no block animates anymore");
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let turn = turns.last().unwrap();
     let blocks = turn.blocks.as_deref().unwrap();
     let Block::Tool(tool) = &blocks[0] else {
         panic!("expected the killed tool block");
     };
     assert!(!tool.is_running());
-    drop(turns);
 
     let text = render_turn_lines(&chat, Some(1), 80).unwrap();
     assert!(text.contains("⏹"), "killed marker in the header: {text}");
@@ -3600,13 +3547,12 @@ fn retry_cut_drops_running_tools_and_keeps_the_resumed_reply() {
         !chat.has_running_tool_blocks(),
         "the cut attempt's call is not left spinning"
     );
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let blocks = turns.last().unwrap().blocks.as_deref().unwrap();
     assert!(
         blocks.iter().all(|block| !matches!(block, Block::Tool(_))),
         "the cut call's block is gone from the reply"
     );
-    drop(turns);
     let text = render_turn_lines(&chat, Some(1), 80).unwrap();
     assert!(text.contains("partial reply"), "{text}");
     assert!(text.contains("resumed"), "{text}");
@@ -3709,7 +3655,7 @@ fn search_tints_needle_cells_in_painted_rows() {
     chat.update(ChatMessage::Load { session });
 
     chat.set_search(Some("needle".into()));
-    let buf = draw(&chat, 80, 24);
+    let buf = draw(&mut chat, 80, 24);
     let hits = search_tinted(&buf);
     assert_eq!(
         hits.len(),
@@ -3729,14 +3675,14 @@ fn search_tints_needle_cells_in_painted_rows() {
     );
 
     chat.set_search(Some("delta".into()));
-    let buf = draw(&chat, 80, 24);
+    let buf = draw(&mut chat, 80, 24);
     assert!(
         !search_tinted(&buf).is_empty(),
         "a new needle re-tints its own rows"
     );
 
     chat.set_search(None);
-    let buf = draw(&chat, 80, 24);
+    let buf = draw(&mut chat, 80, 24);
     assert!(search_tinted(&buf).is_empty(), "closing clears the tint");
 }
 
@@ -3751,7 +3697,7 @@ fn search_tint_counts_only_visible_rows() {
     let mut chat = Chat::new();
     chat.update(ChatMessage::Load { session });
     chat.set_search(Some("needle".into()));
-    draw(&chat, 80, 12);
+    draw(&mut chat, 80, 12);
     let visible = chat.search_matches.get();
     assert!(
         visible < 40,
@@ -3852,7 +3798,7 @@ fn reloaded_session_renders_the_stored_footer() {
         session: session_with_footer(),
     });
     // The lazy slot's metadata must survive materialization.
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     let reply = render_turn_lines(&chat, Some(1), 79).unwrap();
     assert!(reply.contains(FOOTER), "{reply}");
     assert!(
@@ -3889,7 +3835,7 @@ fn interrupted_turn_keeps_its_footer() {
         rev: 0,
         media: &chat.media,
     };
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let cache = render_turn_cache(
         &turns[1],
         1,
@@ -3938,11 +3884,8 @@ fn footerless_turn_reports_nothing() {
     chat.update(ChatMessage::StreamDone);
     let reply = render_turn_lines(&chat, Some(0), 80).unwrap();
     assert!(!reply.contains("Took"), "{reply}");
-    assert!(
-        chat.turns.borrow()[0].meta.is_some(),
-        "reported, just empty"
-    );
-    assert_eq!(chat.turns.borrow()[0].est.meta_rows, 0);
+    assert!(chat.turns[0].meta.is_some(), "reported, just empty");
+    assert_eq!(chat.turns[0].est.meta_rows, 0);
 }
 
 #[test]
@@ -3952,9 +3895,9 @@ fn footer_estimate_matches_the_measured_height() {
         chat.update(ChatMessage::Load {
             session: session_with_footer(),
         });
-        draw(&chat, width, 40);
-        let measured = chat.turns.borrow()[1].height(width - 1, chat.env_rev);
-        let est = chat.turns.borrow()[1].est.height(width - 1);
+        draw(&mut chat, width, 40);
+        let measured = chat.turns[1].height(width - 1, chat.env_rev);
+        let est = chat.turns[1].est.height(width - 1);
         assert_eq!(
             est, measured,
             "width {width}: the footer's rows must be in the estimate too"
@@ -3970,16 +3913,16 @@ fn footer_wrap_stays_inside_the_turn() {
     });
     // 24 content columns cannot hold `anthropic/claude-sonnet-4-5` (27
     // columns) on one row, so the footer wraps over several.
-    draw(&chat, 25, 40);
-    let measured = chat.turns.borrow()[1].height(24, chat.env_rev);
-    let est = chat.turns.borrow()[1].est.height(24);
+    draw(&mut chat, 25, 40);
+    let measured = chat.turns[1].height(24, chat.env_rev);
+    let est = chat.turns[1].est.height(24);
     // The estimate wraps greedily, so a word wider than the viewport can
     // cost the rendered line one row more; it never costs fewer.
     assert!(
         measured == est || measured == est + 1,
         "measured {measured} vs estimate {est} at width 24"
     );
-    assert!(measured > chat.turns.borrow()[0].height(24, chat.env_rev));
+    assert!(measured > chat.turns[0].height(24, chat.env_rev));
 }
 /// A subagent spawn is one block in the main chat: its inner tool calls,
 /// text and reasoning land inside the block (for the drawer), never as
@@ -4036,7 +3979,7 @@ fn subagent_inner_activity_stays_inside_its_block() {
         !text.contains("grep"),
         "the inner tool call is not a main-chat block: {text}"
     );
-    let in_flight = chat.in_flight.borrow();
+    let in_flight = &chat.in_flight;
     let blocks = in_flight.as_ref().unwrap().blocks.as_deref().unwrap();
     assert_eq!(blocks.len(), 1, "one block for the whole spawn");
     let Block::Subagent(subagent) = &blocks[0] else {
@@ -4141,10 +4084,10 @@ fn reloaded_subagent_record_is_one_block_with_its_transcript() {
     let mut chat = Chat::new();
     chat.update(ChatMessage::Load { session });
     // Render the chat once so the lazy turn materializes its blocks.
-    draw(&chat, 80, 20);
+    draw(&mut chat, 80, 20);
     let text = render_turn_lines(&chat, Some(1), 80).unwrap();
     assert!(text.contains("subagent"), "{text}");
-    let turns = chat.turns.borrow();
+    let turns = &chat.turns;
     let blocks = turns[1].blocks.as_deref().unwrap();
     assert!(
         blocks.iter().all(|block| !matches!(block, Block::Tool(_))),
@@ -4181,8 +4124,8 @@ fn click_on_a_subagent_block_opens_the_drawer() {
     let addr = BlockAddr { turn: 1, block: 0 };
     assert!(!chat.is_drawer_open());
 
-    let buf = draw(&chat, 80, 20);
-    let rect = chat.history_rect.get();
+    let buf = draw(&mut chat, 80, 20);
+    let rect = chat.history_rect;
     let (col, row) = row_with(&buf, "subagent").expect("subagent header painted");
     click(&mut chat, rect.x + col, row);
     assert!(chat.is_drawer_open(), "the click opens the drawer");

@@ -416,11 +416,14 @@ where
             &app.window_title(),
         )?;
 
-        // Draw frame, then hand the painted area to the overlays: resize
-        // events only arrive on SIGWINCH, so a popup opened before the first
-        // one would otherwise scroll its list against a zero-height viewport.
+        // Resize first so the layout pass sees the area the paint pass will,
+        // then lay every model out for that area: the chat settles its
+        // viewport, caches and scroll, and the popups their list heights. The
+        // paint pass that follows is read-only.
+        rat.autoresize()?;
+        let area: Rect = rat.size()?.into();
+        app.layout(area);
         let frame = rat.draw(|frame| app.view(frame, frame.area()))?;
-        app.set_viewport(frame.area);
         last_draw = Instant::now();
 
         // Spinners advance on wall-clock time, so waking at each earliest

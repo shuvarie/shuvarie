@@ -57,7 +57,7 @@ fn a_pending_attachment_is_probed_and_renders_a_chip() {
     });
     assert!(screen.pending[0].probe.as_ref().unwrap().error.is_none());
     // The chip line renders above the input (its own row).
-    let buf = draw(&screen, 100, 30);
+    let buf = draw(&mut screen, 100, 30);
     let chip_rows = (0..buf.area().height)
         .filter(|y| content_row_text(&buf, *y).contains("plan.pdf"))
         .count();

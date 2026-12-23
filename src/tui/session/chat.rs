@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -693,27 +693,27 @@ struct DrawerState {
 }
 
 pub struct Chat {
-    turns: RefCell<Vec<TurnData>>,
-    in_flight: RefCell<Option<TurnData>>,
+    turns: Vec<TurnData>,
+    in_flight: Option<TurnData>,
     /// Queued (steered) prompts waiting to take over at the agent's next
     /// completed action (tool call, thinking, or text segment). Rendered as
     /// pseudo-turns pinned after the in-flight turn.
-    steered: RefCell<Vec<TurnData>>,
+    steered: Vec<TurnData>,
     streaming: bool,
     interrupted: bool,
     lsp_diagnostics: BTreeMap<String, Vec<DiagnosticInfo>>,
     stored: Option<shuvarie_core::Session>,
     stored_len: usize,
-    scroll: RefCell<Scroll>,
-    width: Cell<u16>,
+    scroll: Scroll,
+    width: u16,
     /// The history pane's painted height in rows, set by the last `view`. The
     /// half-page scrolls measure against it; a scroll arriving before the
     /// first frame falls back to a single row.
-    viewport: Cell<u32>,
+    viewport: u32,
     /// The history pane's painted content height in rows, set by the last
     /// `view`: the bar's geometry (and so its mouse hit test) measures against
     /// it between frames.
-    total_height: Cell<u32>,
+    total_height: u32,
     env_rev: u64,
     /// Blocks the user left with their body rows expanded, addressed by
     /// `(turn, block)`: re-applied when an evicted turn re-materializes, so
@@ -728,24 +728,24 @@ pub struct Chat {
     /// reader collapsed.
     code_collapsed: BTreeSet<(usize, usize)>,
     /// Live drag selection in content space; survives scrolling.
-    selection: RefCell<Option<SelRange>>,
+    selection: Option<SelRange>,
     /// A mouse button is down inside the history pane.
-    dragging: Cell<bool>,
+    dragging: bool,
     /// Last click for double/triple-click escalation: position, time, count.
-    last_click: RefCell<Option<(SelPos, Instant, u8)>>,
+    last_click: Option<(SelPos, Instant, u8)>,
     /// Set when mouse-up finalized a non-empty selection, for the
     /// copy-on-select hook the session consumes.
-    pending_copy: Cell<bool>,
-    history_rect: Cell<Rect>,
+    pending_copy: bool,
+    history_rect: Rect,
     /// The last pointer cell the terminal reported (motion, or the cell of a
     /// mouse event). The scrollbar shows while this sits over the bar's
     /// gutter; `None` on terminals that send no motion reports, where the bar
     /// is scroll-activity only.
-    pointer: Cell<Option<(u16, u16)>>,
+    pointer: Option<(u16, u16)>,
     /// The live chat-search needle (`None` = no highlight). Kept outside the
     /// turn caches so per-keystroke updates never invalidate a render cache;
     /// the tint pass applies it to the painted frame instead.
-    search: RefCell<Option<String>>,
+    search: Option<String>,
     /// Match tints painted in the last frame's visible window, reported to
     /// the search tooltip.
     pub(crate) search_matches: Cell<usize>,
@@ -757,20 +757,26 @@ pub struct Chat {
     /// Image shas materialized turns need that core has not shipped yet.
     /// Drained by the session screen into a `LoadMedia` effect after every
     /// chat update.
-    pending_media: RefCell<BTreeSet<String>>,
+    pending_media: BTreeSet<String>,
     /// A media click waiting for the session to drain: the turn index and
     /// the image slot — opens the media viewer at that image.
-    pending_media_open: Cell<Option<(usize, u16)>>,
+    pending_media_open: Option<(usize, u16)>,
     /// Set by a click on a chat block so the session can shift keyboard focus
     /// to the block the click landed on.
-    pending_focus: Cell<Option<BlockAddr>>,
+    pending_focus: Option<BlockAddr>,
     /// The open subagent drawer (the right-hand window showing one spawn's
     /// inner chat), if any.
-    drawer: RefCell<Option<DrawerState>>,
+    drawer: Option<DrawerState>,
     /// The drawer body's painted height and content height (set by the last
     /// `view_drawer`), so its scroll keys measure against the real geometry.
-    drawer_viewport: Cell<u32>,
-    drawer_total: Cell<u32>,
+    drawer_viewport: u32,
+    drawer_total: u32,
+    /// The drawer's paint model, resolved by [`Chat::layout_drawer`]: the
+    /// border title, and the segments with their measured heights. `None`
+    /// until the drawer's target resolves to a subagent block.
+    drawer_title: Option<String>,
+    drawer_segments: Vec<Segment>,
+    drawer_heights: Vec<u32>,
 }
 
 impl Chat {
@@ -793,26 +799,26 @@ impl Chat {
     /// frame has painted yet — the first frame paints chips, and this fills
     /// from the second on.
     pub(crate) fn ensure_media_renders(&mut self) {
-        let width = self.width.get();
+        let width = self.width;
         if width == 0 {
             return;
         }
         let mut shas = Vec::new();
         {
-            let turns = self.turns.borrow();
+            let turns = &self.turns;
             for turn in turns.iter() {
                 if let Some(blocks) = turn.blocks.as_deref() {
                     Self::collect_media_shas(blocks, &mut shas);
                 }
             }
         }
-        if let Some(turn) = self.in_flight.borrow().as_ref()
+        if let Some(turn) = self.in_flight.as_ref()
             && let Some(blocks) = turn.blocks.as_deref()
         {
             Self::collect_media_shas(blocks, &mut shas);
         }
         {
-            let steered = self.steered.borrow();
+            let steered = &self.steered;
             for turn in steered.iter() {
                 if let Some(blocks) = turn.blocks.as_deref() {
                     Self::collect_media_shas(blocks, &mut shas);
@@ -826,55 +832,58 @@ impl Chat {
 
     pub fn new() -> Self {
         Self {
-            turns: RefCell::new(Vec::new()),
-            in_flight: RefCell::new(None),
-            steered: RefCell::new(Vec::new()),
+            turns: Vec::new(),
+            in_flight: None,
+            steered: Vec::new(),
             streaming: false,
             interrupted: false,
             lsp_diagnostics: BTreeMap::new(),
             stored: None,
             stored_len: 0,
-            scroll: RefCell::new(Scroll {
+            scroll: Scroll {
                 sticky_bottom: true,
                 // The bar is up for the first paint, then fades on its own.
                 bar_touched: Some(Instant::now()),
                 ..Scroll::default()
-            }),
-            width: Cell::new(0),
-            viewport: Cell::new(0),
-            total_height: Cell::new(0),
+            },
+            width: 0,
+            viewport: 0,
+            total_height: 0,
             env_rev: 0,
             toggled: BTreeSet::new(),
             title_toggled: BTreeSet::new(),
             code_collapsed: BTreeSet::new(),
-            selection: RefCell::new(None),
-            dragging: Cell::new(false),
-            last_click: RefCell::new(None),
-            pending_copy: Cell::new(false),
-            history_rect: Cell::new(Rect::default()),
-            pointer: Cell::new(None),
-            search: RefCell::new(None),
+            selection: None,
+            dragging: false,
+            last_click: None,
+            pending_copy: false,
+            history_rect: Rect::default(),
+            pointer: None,
+            search: None,
             search_matches: Cell::new(0),
             media: MediaStore::new(FontSize::new(8, 16)),
-            pending_media: RefCell::new(BTreeSet::new()),
-            pending_media_open: Cell::new(None),
-            pending_focus: Cell::new(None),
-            drawer: RefCell::new(None),
-            drawer_viewport: Cell::new(0),
-            drawer_total: Cell::new(0),
+            pending_media: BTreeSet::new(),
+            pending_media_open: None,
+            pending_focus: None,
+            drawer: None,
+            drawer_viewport: 0,
+            drawer_total: 0,
+            drawer_title: None,
+            drawer_segments: Vec::new(),
+            drawer_heights: Vec::new(),
         }
     }
 
     /// Set the live search needle (`None` or empty clears the highlight).
-    pub(crate) fn set_search(&self, needle: Option<String>) {
-        *self.search.borrow_mut() = needle.filter(|text| !text.is_empty());
+    pub(crate) fn set_search(&mut self, needle: Option<String>) {
+        self.search = needle.filter(|text| !text.is_empty());
         self.search_matches.set(0);
     }
 
     /// The live search needle, for tests.
     #[cfg(test)]
     pub(crate) fn search_needle(&self) -> Option<String> {
-        self.search.borrow().clone()
+        self.search.clone()
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -883,11 +892,11 @@ impl Chat {
 
     /// Whether any steered prompts are queued (drives the recall help hint).
     pub fn has_steered(&self) -> bool {
-        !self.steered.borrow().is_empty()
+        !self.steered.is_empty()
     }
 
     pub fn has_messages(&self) -> bool {
-        !self.turns.borrow().is_empty()
+        !self.turns.is_empty()
     }
 
     /// Whether the chat holds any image attachment (the `/images` command's
@@ -900,7 +909,7 @@ impl Chat {
     /// generation (the `gen-title` command) needs an existing prompt to work
     /// from.
     pub fn has_user_turn(&self) -> bool {
-        self.turns.borrow().iter().any(|t| t.role == Role::User)
+        self.turns.iter().any(|t| t.role == Role::User)
     }
 
     /// Whether any tool block is still animating: live blocks in the
@@ -909,14 +918,9 @@ impl Chat {
     /// in-flight data or stored records, neither of which animates.
     pub fn has_running_tool_blocks(&self) -> bool {
         self.in_flight
-            .borrow()
             .as_ref()
             .is_some_and(Self::turn_has_running_tool)
-            || self
-                .turns
-                .borrow()
-                .last()
-                .is_some_and(Self::turn_has_running_tool)
+            || self.turns.last().is_some_and(Self::turn_has_running_tool)
     }
 
     fn turn_has_running_tool(turn: &TurnData) -> bool {
@@ -928,20 +932,20 @@ impl Chat {
     /// The rows a half-page scroll moves: half the last painted viewport,
     /// floored at one row so a scroll before the first frame still moves.
     fn half_page(&self) -> u32 {
-        (self.viewport.get() / 2).max(1)
+        (self.viewport / 2).max(1)
     }
 
     /// The rows a full-page scroll moves: the last painted viewport minus one
     /// row of overlap, floored at one.
     fn page(&self) -> u32 {
-        self.viewport.get().saturating_sub(1).max(1)
+        self.viewport.saturating_sub(1).max(1)
     }
 
     /// Scroll the history one mouse-wheel event's worth toward the start
     /// (`up`) or the end. The caller hit-tests the pointer: this moves the
     /// viewport unconditionally.
     pub fn wheel(&mut self, up: bool) {
-        let mut scroll = self.scroll.borrow_mut();
+        let scroll = &mut self.scroll;
         if up {
             scroll.offset = scroll.offset.saturating_sub(WHEEL_ROWS);
             scroll.sticky_bottom = false;
@@ -957,8 +961,8 @@ impl Chat {
                 content,
                 attachments,
             } => {
-                if self.in_flight.borrow().is_some() {
-                    self.clear_selection_from(self.turns.borrow().len());
+                if self.in_flight.is_some() {
+                    self.clear_selection_from(self.turns.len());
                 }
                 let mut blocks = vec![Block::User(UserPrompt::new(content))];
                 if let Some(media_block) = MediaBlock::new(attachments.clone()) {
@@ -966,7 +970,7 @@ impl Chat {
                 }
                 let mut turn = TurnData::new(Role::User);
                 turn.set_blocks(blocks, false);
-                self.turns.borrow_mut().push(turn);
+                self.turns.push(turn);
                 self.request_media(
                     attachments
                         .iter()
@@ -1001,19 +1005,19 @@ impl Chat {
             }
             ChatMessage::TokenReceived { content } => {
                 self.streaming = true;
-                let mut in_flight = self.in_flight.borrow_mut();
+                let in_flight = &mut self.in_flight;
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
                 turn.append_text(content);
             }
             ChatMessage::ReasoningReceived { content } => {
                 self.streaming = true;
-                let mut in_flight = self.in_flight.borrow_mut();
+                let in_flight = &mut self.in_flight;
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
                 turn.append_reasoning(content);
             }
             ChatMessage::ContextLoaded { paths } => {
                 self.streaming = true;
-                let mut in_flight = self.in_flight.borrow_mut();
+                let in_flight = &mut self.in_flight;
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
                 turn.push_block(Block::Context(ContextBlock::new(paths)));
             }
@@ -1038,7 +1042,7 @@ impl Chat {
                     return;
                 }
                 self.streaming = true;
-                let mut in_flight = self.in_flight.borrow_mut();
+                let in_flight = &mut self.in_flight;
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
                 let block = ToolBlock::new(name, args.to_string(), call_id);
                 turn.push_block(Block::Tool(Box::new(if waiting {
@@ -1210,7 +1214,7 @@ impl Chat {
                 waiting,
             } => {
                 self.streaming = true;
-                let mut in_flight = self.in_flight.borrow_mut();
+                let in_flight = &mut self.in_flight;
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
                 turn.push_block(Block::Subagent(Box::new(SubagentBlock::new(
                     instruction,
@@ -1257,7 +1261,7 @@ impl Chat {
             }
             ChatMessage::Drawer(mv) => self.drawer_move(mv),
             ChatMessage::TurnMeta { meta } => {
-                if let Some(turn) = self.in_flight.borrow_mut().as_mut() {
+                if let Some(turn) = self.in_flight.as_mut() {
                     turn.set_meta(Some(meta));
                 }
             }
@@ -1266,16 +1270,16 @@ impl Chat {
                 self.commit_interrupted()
             }
             ChatMessage::AttemptCut => {
-                if let Some(turn) = self.in_flight.borrow_mut().as_mut() {
+                if let Some(turn) = self.in_flight.as_mut() {
                     turn.drop_cut_tools();
                 }
             }
             ChatMessage::Load { session } => self.apply_session(session, ScrollInit::Restore),
             ChatMessage::Forked { session } => self.apply_session(session, ScrollInit::Keep),
             ChatMessage::Reset => {
-                *self.turns.borrow_mut() = Vec::new();
-                *self.in_flight.borrow_mut() = None;
-                self.steered.borrow_mut().clear();
+                self.turns = Vec::new();
+                self.in_flight = None;
+                self.steered.clear();
                 self.stored = None;
                 self.stored_len = 0;
                 self.streaming = false;
@@ -1285,7 +1289,7 @@ impl Chat {
                 self.code_collapsed.clear();
                 self.clear_selection();
                 self.close_drawer();
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.offset = 0;
                 scroll.sticky_bottom = true;
                 scroll.pending_anchor = None;
@@ -1309,50 +1313,50 @@ impl Chat {
                 // are cached by `(width, env_rev, body_rev)` — so they rebuild
                 // too even though they live outside the turn cache.
                 self.env_rev += 1;
-                for turn in self.turns.borrow_mut().iter_mut() {
+                for turn in self.turns.iter_mut() {
                     turn.cache = None;
                 }
-                for turn in self.steered.borrow_mut().iter_mut() {
+                for turn in self.steered.iter_mut() {
                     turn.cache = None;
                 }
-                if let Some(turn) = self.in_flight.borrow_mut().as_mut() {
+                if let Some(turn) = self.in_flight.as_mut() {
                     turn.cache = None;
                 }
             }
             ChatMessage::ScrollUp => {
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.offset = scroll.offset.saturating_sub(1);
                 scroll.sticky_bottom = false;
                 scroll.touch();
             }
             ChatMessage::ScrollDown => {
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.offset = scroll.offset.saturating_add(1);
                 scroll.touch();
             }
             ChatMessage::ScrollHalfPageUp => {
                 let half = self.half_page();
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.offset = scroll.offset.saturating_sub(half);
                 scroll.sticky_bottom = false;
                 scroll.touch();
             }
             ChatMessage::ScrollHalfPageDown => {
                 let half = self.half_page();
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.offset = scroll.offset.saturating_add(half);
                 scroll.touch();
             }
             ChatMessage::ScrollPageUp => {
                 let page = self.page();
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.offset = scroll.offset.saturating_sub(page);
                 scroll.sticky_bottom = false;
                 scroll.touch();
             }
             ChatMessage::ScrollPageDown => {
                 let page = self.page();
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.offset = scroll.offset.saturating_add(page);
                 scroll.touch();
             }
@@ -1365,9 +1369,9 @@ impl Chat {
                 }
             }
             ChatMessage::ScrollbarTick => {
-                let rect = self.history_rect.get();
-                let total = self.total_height.get();
-                let mut scroll = self.scroll.borrow_mut();
+                let rect = self.history_rect;
+                let total = self.total_height;
+                let scroll = &mut self.scroll;
                 let Some(hold) = scroll.bar_hold else {
                     return;
                 };
@@ -1390,35 +1394,34 @@ impl Chat {
                 }
             }
             ChatMessage::ScrollbarCancel => {
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.bar_grab = None;
                 scroll.bar_hold = None;
             }
             ChatMessage::Pointer { column, row } => {
-                self.pointer.set(Some((column, row)));
+                self.pointer = Some((column, row));
             }
             ChatMessage::ToggleLastTool => self.toggle_last_tool(),
             ChatMessage::SteeredQueued { content } => {
                 let mut turn = TurnData::new(Role::User);
                 turn.set_blocks(vec![Block::Steered(SteeredPrompt::new(content))], false);
-                self.steered.borrow_mut().push(turn);
+                self.steered.push(turn);
             }
             ChatMessage::SteeredDispatched => {
-                let mut steered = self.steered.borrow_mut();
+                let steered = &mut self.steered;
                 if !steered.is_empty() {
                     steered.remove(0);
-                    drop(steered);
                     self.remap_after_steered_removed();
                 }
             }
             ChatMessage::SteeredRecalled => {
-                self.steered.borrow_mut().pop();
-                let removed = self.turns.borrow().len() + 1 + self.steered.borrow().len();
+                self.steered.pop();
+                let removed = self.turns.len() + 1 + self.steered.len();
                 self.clear_selection_from(removed);
             }
             ChatMessage::SteeredCleared => {
-                self.steered.borrow_mut().clear();
-                let from = self.turns.borrow().len() + 1;
+                self.steered.clear();
+                let from = self.turns.len() + 1;
                 self.clear_selection_from(from);
             }
             ChatMessage::SpinnerUpdate => {
@@ -1427,10 +1430,10 @@ impl Chat {
                     rev: self.env_rev,
                     media: &self.media,
                 };
-                if let Some(turn) = self.in_flight.get_mut() {
+                if let Some(turn) = self.in_flight.as_mut() {
                     turn.refresh_spinners(&env);
                 }
-                if let Some(turn) = self.turns.get_mut().last_mut()
+                if let Some(turn) = self.turns.last_mut()
                     && turn.has_running_tool()
                 {
                     turn.refresh_spinners(&env);
@@ -1439,38 +1442,212 @@ impl Chat {
         }
     }
 
-    pub fn view(&self, frame: &mut Frame<'_>, area: Rect, focused: Option<BlockAddr>) {
-        self.history_rect.set(area);
+    /// The pre-frame layout pass: resolves the geometry at `area`, opens the
+    /// band of turns the viewport can reach (materializing lazy turns and
+    /// refreshing their render caches), reconciles the scroll position, and
+    /// evicts the turns far outside the band. Runs before the frame is
+    /// drawn, so [`Chat::view`] paints from settled state and never mutates
+    /// the model.
+    pub fn layout(&mut self, area: Rect) {
+        self.history_rect = area;
         let content_width = area.width.saturating_sub(1);
         if content_width == 0 || area.height == 0 {
             return;
         }
         let viewport = u32::from(area.height);
-        self.viewport.set(viewport);
-        let mut turns = self.turns.borrow_mut();
-        let mut in_flight = self.in_flight.borrow_mut();
+        self.viewport = viewport;
 
-        if self.width.get() != content_width {
-            self.width.set(content_width);
+        if self.width != content_width {
+            self.width = content_width;
             self.clear_selection();
-            for slot in turns.iter_mut() {
+            for slot in &mut self.turns {
                 slot.cache = None;
             }
-            if let Some(turn) = in_flight.as_mut() {
+            if let Some(turn) = self.in_flight.as_mut() {
                 turn.cache = None;
             }
         }
 
-        let env = ChatEnv {
-            lsp_diagnostics: &self.lsp_diagnostics,
-            rev: self.env_rev,
-            media: &self.media,
-        };
         let env_rev = self.env_rev;
+        let mut heights: Vec<u32> = self
+            .turns
+            .iter()
+            .map(|slot| slot.height(content_width, env_rev))
+            .collect();
+        heights.push(
+            self.in_flight
+                .as_ref()
+                .map_or(0, |turn| turn.height(content_width, env_rev)),
+        );
+        heights.extend(
+            self.steered
+                .iter()
+                .map(|slot| slot.height(content_width, env_rev)),
+        );
+
+        let sticky = self.scroll.sticky_bottom;
+        let pending = self.scroll.pending_anchor.take();
+        let anchor =
+            (!sticky).then(|| pending.unwrap_or_else(|| locate(&heights, self.scroll.offset)));
+
+        // Measuring a turn (estimate → exact height) changes the total, and
+        // the total moves the reconciled offset, which moves the band that
+        // needs caching: settle the two together, until neither moves.
+        for _ in 0..4 {
+            let total: u32 = heights.iter().sum();
+            let max_scroll = total.saturating_sub(viewport);
+            let current = self.scroll.offset;
+            let next = if sticky {
+                max_scroll
+            } else if let Some((turn_idx, intra)) = anchor {
+                let start: u32 = heights.iter().take(turn_idx).sum();
+                let h = heights.get(turn_idx).copied().unwrap_or(0);
+                start
+                    .saturating_add(intra.min(h.saturating_sub(1)))
+                    .min(max_scroll)
+            } else {
+                current.min(max_scroll)
+            };
+            self.cache_band(
+                &mut heights,
+                next.saturating_sub(viewport),
+                next + viewport + viewport,
+                content_width,
+                env_rev,
+            );
+            self.scroll.offset = next;
+            if next == current && heights.iter().sum::<u32>() == total {
+                break;
+            }
+        }
+        let total: u32 = heights.iter().sum();
+        let max_scroll = total.saturating_sub(viewport);
+        self.total_height = total;
+        if self.scroll.offset > max_scroll {
+            self.scroll.offset = max_scroll;
+        }
+        self.scroll.sticky_bottom = self.scroll.offset >= max_scroll;
+        self.scroll.anchor = if self.scroll.sticky_bottom {
+            None
+        } else {
+            anchor
+        };
+
+        evict_turns(
+            &mut self.turns,
+            self.stored_len,
+            content_width,
+            env_rev,
+            self.scroll.offset,
+            viewport,
+        );
+    }
+
+    /// Materializes and caches every turn intersecting the content band
+    /// `[lo, hi)` rows — committed turns, the in-flight turn, and the steered
+    /// queue — updating `heights` in place with the settled heights.
+    fn cache_band(
+        &mut self,
+        heights: &mut [u32],
+        lo: u32,
+        hi: u32,
+        content_width: u16,
+        env_rev: u64,
+    ) {
+        let turns_len = self.turns.len();
         let streaming = self.streaming;
         let interrupted = self.interrupted;
-        let turns_len = turns.len();
+        let env = ChatEnv {
+            lsp_diagnostics: &self.lsp_diagnostics,
+            rev: env_rev,
+            media: &self.media,
+        };
+        let stored = self.stored.as_ref();
+        let toggled = &self.toggled;
+        let title_toggled = &self.title_toggled;
+        let code_collapsed = &self.code_collapsed;
+        let mut y = 0u32;
+        for (i, slot) in self.turns.iter_mut().enumerate() {
+            let h = heights[i];
+            if y + h > lo && y < hi {
+                let marker = interrupted && !streaming && i + 1 == turns_len;
+                if slot.blocks.is_none() {
+                    let session = stored.expect("lazy turn without stored session");
+                    slot.materialize(
+                        || materialize_blocks(session, i),
+                        toggled,
+                        title_toggled,
+                        code_collapsed,
+                        i,
+                        marker,
+                    );
+                }
+                slot.ensure_cache(
+                    i,
+                    content_width,
+                    &env,
+                    env_rev,
+                    TurnFlags {
+                        in_flight: false,
+                        interrupted_marker: marker,
+                    },
+                );
+                heights[i] = slot.height(content_width, env_rev);
+            }
+            y += h;
+        }
+        if let Some(turn) = self.in_flight.as_mut() {
+            let h = heights[turns_len];
+            if y + h > lo && y < hi {
+                turn.ensure_cache(
+                    turns_len,
+                    content_width,
+                    &env,
+                    env_rev,
+                    TurnFlags {
+                        in_flight: true,
+                        interrupted_marker: false,
+                    },
+                );
+                heights[turns_len] = turn.height(content_width, env_rev);
+            }
+        }
+        y += heights[turns_len];
+        for (i, slot) in self.steered.iter_mut().enumerate() {
+            let idx = turns_len + 1 + i;
+            let h = heights[idx];
+            if y + h > lo && y < hi {
+                slot.ensure_cache(
+                    idx,
+                    content_width,
+                    &env,
+                    env_rev,
+                    TurnFlags {
+                        in_flight: false,
+                        interrupted_marker: false,
+                    },
+                );
+                heights[idx] = slot.height(content_width, env_rev);
+            }
+            y += h;
+        }
+    }
 
+    /// Paints the chat history into `area` from the state [`Chat::layout`]
+    /// settled: the visible turns' render caches and the reconciled scroll
+    /// offset. `focused` is the block keyboard focus sits on, whose gutter bar
+    /// is painted.
+    pub fn view(&self, frame: &mut Frame<'_>, area: Rect, focused: Option<BlockAddr>) {
+        let content_width = area.width.saturating_sub(1);
+        if content_width == 0 || area.height == 0 {
+            return;
+        }
+        let viewport = u32::from(area.height);
+        let env_rev = self.env_rev;
+        let turns_len = self.turns.len();
+        let turns = &self.turns;
+        let in_flight = &self.in_flight;
+        let steered = &self.steered;
         let mut heights: Vec<u32> = turns
             .iter()
             .map(|slot| slot.height(content_width, env_rev))
@@ -1480,206 +1657,55 @@ impl Chat {
                 .as_ref()
                 .map_or(0, |turn| turn.height(content_width, env_rev)),
         );
-        {
-            let steered = self.steered.borrow();
-            for slot in steered.iter() {
-                heights.push(slot.height(content_width, env_rev));
-            }
-        }
-
-        let sticky = self.scroll.borrow().sticky_bottom;
-        let pending = self.scroll.borrow_mut().pending_anchor.take();
-        let anchor = (!sticky)
-            .then(|| pending.unwrap_or_else(|| locate(&heights, self.scroll.borrow().offset)));
-
-        let offset = self.scroll.borrow().offset;
-        let overscan = viewport;
-        let lo = offset.saturating_sub(overscan);
-        let hi = offset + viewport + overscan;
-
-        {
-            let stored = self.stored.as_ref();
-            let toggled = &self.toggled;
-            let title_toggled = &self.title_toggled;
-            let code_collapsed = &self.code_collapsed;
-            let mut y = 0u32;
-            for (i, slot) in turns.iter_mut().enumerate() {
-                let h = heights[i];
-                if y + h > lo && y < hi {
-                    let marker = interrupted && !streaming && i + 1 == turns_len;
-                    if slot.blocks.is_none() {
-                        let session = stored.expect("lazy turn without stored session");
-                        slot.materialize(
-                            || materialize_blocks(session, i),
-                            toggled,
-                            title_toggled,
-                            code_collapsed,
-                            i,
-                            marker,
-                        );
-                    }
-                    slot.ensure_cache(
-                        i,
-                        content_width,
-                        &env,
-                        env_rev,
-                        TurnFlags {
-                            in_flight: false,
-                            interrupted_marker: marker,
-                        },
-                    );
-                    heights[i] = slot.height(content_width, env_rev);
-                }
-                y += h;
-            }
-            if let Some(turn) = in_flight.as_mut() {
-                let h = heights[turns_len];
-                if y + h > lo && y < hi {
-                    turn.ensure_cache(
-                        turns_len,
-                        content_width,
-                        &env,
-                        env_rev,
-                        TurnFlags {
-                            in_flight: true,
-                            interrupted_marker: false,
-                        },
-                    );
-                    heights[turns_len] = turn.height(content_width, env_rev);
-                }
-            }
-            y += heights[turns_len];
-            let mut steered = self.steered.borrow_mut();
-            for (i, slot) in steered.iter_mut().enumerate() {
-                let idx = turns_len + 1 + i;
-                let h = heights[idx];
-                if y + h > lo && y < hi {
-                    slot.ensure_cache(
-                        idx,
-                        content_width,
-                        &env,
-                        env_rev,
-                        TurnFlags {
-                            in_flight: false,
-                            interrupted_marker: false,
-                        },
-                    );
-                    heights[idx] = slot.height(content_width, env_rev);
-                }
-                y += h;
-            }
-        }
-
+        heights.extend(
+            steered
+                .iter()
+                .map(|slot| slot.height(content_width, env_rev)),
+        );
         let total: u32 = heights.iter().sum();
-        self.total_height.set(total);
-        {
-            let mut scroll = self.scroll.borrow_mut();
-            if scroll.sticky_bottom {
-                scroll.offset = total.saturating_sub(viewport);
-            } else if let Some((turn_idx, intra)) = anchor {
-                let start: u32 = heights.iter().take(turn_idx).sum();
-                let h = heights.get(turn_idx).copied().unwrap_or(0);
-                scroll.offset = start
-                    .saturating_add(intra.min(h.saturating_sub(1)))
-                    .min(total.saturating_sub(viewport));
-            } else {
-                scroll.offset = scroll.offset.min(total.saturating_sub(viewport));
-            }
-            scroll.sticky_bottom = scroll.offset >= total.saturating_sub(viewport);
-            scroll.anchor = if scroll.sticky_bottom { None } else { anchor };
-        }
-        let scroll_y = self.scroll.borrow().offset;
+        let scroll_y = self.scroll.offset;
 
         {
             let buf = frame.buffer_mut();
-            let stored = self.stored.as_ref();
-            let toggled = &self.toggled;
-            let title_toggled = &self.title_toggled;
-            let code_collapsed = &self.code_collapsed;
             let mut y = 0u32;
-            for (i, slot) in turns.iter_mut().enumerate() {
-                let mut h = heights[i];
-                if y + h > scroll_y && y < scroll_y + viewport {
-                    if slot.blocks.is_none() {
-                        let session = stored.expect("lazy turn without stored session");
-                        slot.materialize(
-                            || materialize_blocks(session, i),
-                            toggled,
-                            title_toggled,
-                            code_collapsed,
-                            i,
-                            interrupted && !streaming && i + 1 == turns_len,
-                        );
-                    }
-                    slot.ensure_cache(
-                        i,
-                        content_width,
-                        &env,
-                        env_rev,
-                        TurnFlags {
-                            in_flight: false,
-                            interrupted_marker: interrupted && !streaming && i + 1 == turns_len,
-                        },
-                    );
-                    h = slot.height(content_width, env_rev);
-                    heights[i] = h;
-                    if let Some(cache) = slot.cache() {
-                        paint_turn(cache, y, scroll_y, area, content_width, buf);
-                    }
+            for (i, slot) in turns.iter().enumerate() {
+                let h = heights[i];
+                if y + h > scroll_y
+                    && y < scroll_y + viewport
+                    && let Some(cache) = slot.cache()
+                {
+                    paint_turn(cache, y, scroll_y, area, content_width, buf);
                 }
                 y += h;
             }
-            let in_flight_h = if let Some(turn) = in_flight.as_mut() {
-                let h = turn.height(content_width, env_rev);
-                if y + h > scroll_y && y < scroll_y + viewport {
-                    turn.ensure_cache(
-                        turns_len,
-                        content_width,
-                        &env,
-                        env_rev,
-                        TurnFlags {
-                            in_flight: true,
-                            interrupted_marker: false,
-                        },
-                    );
-                    if let Some(cache) = turn.cache() {
-                        paint_turn(cache, y, scroll_y, area, content_width, buf);
-                    }
+            if let Some(turn) = in_flight.as_ref() {
+                let h = heights[turns_len];
+                if y + h > scroll_y
+                    && y < scroll_y + viewport
+                    && let Some(cache) = turn.cache()
+                {
+                    paint_turn(cache, y, scroll_y, area, content_width, buf);
                 }
-                Some(h)
-            } else {
-                None
-            };
-            y += in_flight_h.unwrap_or(0);
-            let mut steered = self.steered.borrow_mut();
-            for (i, slot) in steered.iter_mut().enumerate() {
+                y += h;
+            }
+            for (i, slot) in steered.iter().enumerate() {
                 let idx = turns_len + 1 + i;
-                let mut h = slot.height(content_width, env_rev);
-                if y + h > scroll_y && y < scroll_y + viewport {
-                    slot.ensure_cache(
-                        idx,
-                        content_width,
-                        &env,
-                        env_rev,
-                        TurnFlags {
-                            in_flight: false,
-                            interrupted_marker: false,
-                        },
-                    );
-                    h = slot.height(content_width, env_rev);
-                    if let Some(cache) = slot.cache() {
-                        paint_turn(cache, y, scroll_y, area, content_width, buf);
-                    }
+                let h = heights[idx];
+                if y + h > scroll_y
+                    && y < scroll_y + viewport
+                    && let Some(cache) = slot.cache()
+                {
+                    paint_turn(cache, y, scroll_y, area, content_width, buf);
                 }
                 y += h;
             }
 
-            let needle = self.search.borrow().clone();
+            let needle = self.search.clone();
             if let Some(needle) = needle {
                 let count = self.paint_search_overlay(
-                    &turns,
-                    &in_flight,
-                    &steered,
+                    turns,
+                    in_flight,
+                    steered,
                     &heights,
                     turns_len,
                     scroll_y,
@@ -1693,11 +1719,11 @@ impl Chat {
                 self.search_matches.set(0);
             }
 
-            if self.selection.borrow().is_some() {
+            if self.selection.is_some() {
                 self.paint_selection_overlay(
-                    &turns,
-                    &in_flight,
-                    &steered,
+                    turns,
+                    in_flight,
+                    steered,
                     &heights,
                     turns_len,
                     scroll_y,
@@ -1710,7 +1736,7 @@ impl Chat {
             if let Some(addr) = focused
                 && area.x > 0
                 && let Some(span) =
-                    self.focused_block_span(&turns, &in_flight, &steered, &heights, turns_len, addr)
+                    self.focused_block_span(turns, in_flight, steered, &heights, turns_len, addr)
             {
                 let top = span.0.max(scroll_y);
                 let bottom = span.1.min(scroll_y + viewport);
@@ -1730,7 +1756,6 @@ impl Chat {
         }
 
         self.render_scrollbar(frame, area, scroll_y, total);
-        self.evict(&mut turns, scroll_y, viewport);
     }
 
     /// Draw the open subagent drawer into `area`: a right-hand window over the
@@ -1738,29 +1763,31 @@ impl Chat {
     /// the spawn's instruction and its own chat (reasoning, text, tool calls),
     /// following the bottom while the subagent streams unless the reader
     /// scrolled away.
-    pub fn view_drawer(&self, frame: &mut Frame<'_>, area: Rect) {
+    /// The drawer's pre-frame layout: materializes the turn the drawer shows,
+    /// resolves its segments and measured heights, and settles its scroll
+    /// offset. `view_drawer` then paints from that state.
+    pub fn layout_drawer(&mut self, area: Rect) {
         if area.width < 12 || area.height < 5 {
             return;
         }
-        let Some(state) = *self.drawer.borrow() else {
+        let Some(state) = self.drawer else {
             return;
         };
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if state.target.turn < turns_len {
             let needs = self
                 .turns
-                .borrow()
                 .get(state.target.turn)
                 .is_some_and(|turn| turn.blocks.is_none());
             if needs {
-                let mut turns = self.turns.borrow_mut();
                 let toggled = &self.toggled;
                 let title_toggled = &self.title_toggled;
                 let code_collapsed = &self.code_collapsed;
                 let stored = self.stored.as_ref();
                 let interrupted = self.interrupted;
                 let streaming = self.streaming;
-                if let (Some(slot), Some(session)) = (turns.get_mut(state.target.turn), stored) {
+                if let (Some(slot), Some(session)) = (self.turns.get_mut(state.target.turn), stored)
+                {
                     slot.materialize(
                         || materialize_blocks(session, state.target.turn),
                         toggled,
@@ -1777,36 +1804,65 @@ impl Chat {
             rev: self.env_rev,
             media: &self.media,
         };
+        let content = drawer_content(area);
+        let block = if state.target.turn < turns_len {
+            self.turns
+                .get(state.target.turn)
+                .and_then(|turn| turn.blocks.as_ref())
+                .and_then(|blocks| blocks.get(state.target.block))
+        } else {
+            self.in_flight
+                .as_ref()
+                .and_then(|turn| turn.blocks.as_deref())
+                .and_then(|blocks| blocks.get(state.target.block))
+        };
+        let Some(Block::Subagent(subagent)) = block else {
+            self.drawer_title = None;
+            self.drawer_segments.clear();
+            self.drawer_heights.clear();
+            return;
+        };
+        let title = drawer_title(subagent);
+        let segments = subagent.view_drawer(content.width, &env);
+        let heights: Vec<u32> = segments
+            .iter()
+            .map(|seg| seg.measure(content.width))
+            .collect();
+        let total: u32 = heights.iter().sum();
+        let viewport = u32::from(content.height);
+        self.drawer_title = Some(title);
+        self.drawer_segments = segments;
+        self.drawer_heights = heights;
+        self.drawer_viewport = viewport;
+        self.drawer_total = total;
+        if let Some(state) = self.drawer.as_mut() {
+            let max_scroll = total.saturating_sub(viewport);
+            if state.sticky_bottom {
+                state.offset = max_scroll;
+            }
+            state.offset = state.offset.min(max_scroll);
+        }
+    }
+
+    /// Draw the open subagent drawer into `area` from the state
+    /// [`Chat::layout_drawer`] settled: a right-hand window over the chat — an
+    /// opaque surface with a seam on its left edge, a title row, then the
+    /// spawn's instruction and its own chat (reasoning, text, tool calls),
+    /// following the bottom while the subagent streams unless the reader
+    /// scrolled away.
+    pub fn view_drawer(&self, frame: &mut Frame<'_>, area: Rect) {
+        if area.width < 12 || area.height < 5 {
+            return;
+        }
+        let Some(state) = self.drawer else {
+            return;
+        };
+        let Some(title) = self.drawer_title.as_deref() else {
+            return;
+        };
         // The seam takes one column on the left, the content is inset one more
         // column and keeps a strip of padding on the right.
-        let content = Rect {
-            x: area.x + 2,
-            y: area.y + 2,
-            width: area.width.saturating_sub(4),
-            height: area.height.saturating_sub(3),
-        };
-        let (title, segments) = {
-            let turns = self.turns.borrow();
-            let in_flight = self.in_flight.borrow();
-            let block = if state.target.turn < turns_len {
-                turns
-                    .get(state.target.turn)
-                    .and_then(|turn| turn.blocks.as_ref())
-                    .and_then(|blocks| blocks.get(state.target.block))
-            } else {
-                in_flight
-                    .as_ref()
-                    .and_then(|turn| turn.blocks.as_deref())
-                    .and_then(|blocks| blocks.get(state.target.block))
-            };
-            let Some(Block::Subagent(subagent)) = block else {
-                return;
-            };
-            (
-                drawer_title(subagent),
-                subagent.view_drawer(content.width, &env),
-            )
-        };
+        let content = drawer_content(area);
         let buf = frame.buffer_mut();
         // The drawer is an opaque surface: clear the cells the chat behind it
         // painted, then lay the seam, title and divider over it.
@@ -1847,29 +1903,11 @@ impl Chat {
                 height: 1,
             },
         );
-        let heights: Vec<u32> = segments
-            .iter()
-            .map(|seg| seg.measure(content.width))
-            .collect();
-        let total: u32 = heights.iter().sum();
         let viewport = u32::from(content.height);
-        self.drawer_viewport.set(viewport);
-        self.drawer_total.set(total);
-        let offset = {
-            let mut drawer = self.drawer.borrow_mut();
-            let Some(state) = drawer.as_mut() else {
-                return;
-            };
-            let max_scroll = total.saturating_sub(viewport);
-            if state.sticky_bottom {
-                state.offset = max_scroll;
-            }
-            state.offset = state.offset.min(max_scroll);
-            state.offset
-        };
+        let offset = state.offset;
         let buf = frame.buffer_mut();
         let mut y = 0u32;
-        for (seg, h) in segments.iter().zip(heights.iter()) {
+        for (seg, h) in self.drawer_segments.iter().zip(self.drawer_heights.iter()) {
             let h = *h;
             if y + h > offset && y < offset + viewport {
                 seg.paint(content, offset, y, h, content.width, buf);
@@ -1894,7 +1932,7 @@ impl Chat {
         content_width: u16,
         buf: &mut Buffer,
     ) {
-        let sel = *self.selection.borrow();
+        let sel = self.selection;
         let Some((start, end)) = sel.as_ref().and_then(SelRange::ordered) else {
             return;
         };
@@ -2030,23 +2068,21 @@ impl Chat {
     /// Borrow a turn slot by selection-space index: committed turns, then
     /// the in-flight turn, then the steered queue.
     fn with_turn<R>(&self, turn_idx: usize, f: impl FnOnce(&TurnData) -> R) -> Option<R> {
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if turn_idx < turns_len {
-            let turns = self.turns.borrow();
+            let turns = &self.turns;
             return turns.get(turn_idx).map(f);
         }
         if turn_idx == turns_len {
-            let in_flight = self.in_flight.borrow();
+            let in_flight = &self.in_flight;
             return in_flight.as_ref().map(f);
         }
-        let steered = self.steered.borrow();
+        let steered = &self.steered;
         steered.get(turn_idx.checked_sub(turns_len + 1)?).map(f)
     }
 
     fn turn_count(&self) -> usize {
-        self.turns.borrow().len()
-            + usize::from(self.in_flight.borrow().is_some())
-            + self.steered.borrow().len()
+        self.turns.len() + usize::from(self.in_flight.is_some()) + self.steered.len()
     }
 
     fn turn_height(&self, turn_idx: usize, width: u16) -> u32 {
@@ -2060,9 +2096,9 @@ impl Chat {
         if !self.in_history(column, row) {
             return None;
         }
-        let rect = self.history_rect.get();
-        let content_y = self.scroll.borrow().offset + u32::from(row - rect.y);
-        let width = self.width.get();
+        let rect = self.history_rect;
+        let content_y = self.scroll.offset + u32::from(row - rect.y);
+        let width = self.width;
         if width == 0 {
             return None;
         }
@@ -2087,47 +2123,46 @@ impl Chat {
         }
         match kind {
             MouseKind::Down => {
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 scroll.bar_grab = None;
                 scroll.bar_hold = None;
-                drop(scroll);
                 self.clear_selection();
-                self.dragging.set(false);
+                self.dragging = false;
                 let Some(pos) = self.sel_pos_at(column, row) else {
                     return;
                 };
                 if self.escalated_click(pos) {
                     return;
                 }
-                *self.selection.borrow_mut() = Some(SelRange {
+                self.selection = Some(SelRange {
                     anchor: pos,
                     head: pos,
                 });
-                self.dragging.set(true);
+                self.dragging = true;
             }
             MouseKind::Drag => {
-                if !self.dragging.get() {
+                if !self.dragging {
                     return;
                 }
                 if let Some(pos) = self.sel_pos_at(column, row)
-                    && let Some(sel) = self.selection.borrow_mut().as_mut()
+                    && let Some(sel) = self.selection.as_mut()
                 {
                     sel.head = pos;
                 }
                 self.drag_auto_scroll(row);
             }
             MouseKind::Up => {
-                if !self.dragging.get() {
+                if !self.dragging {
                     return;
                 }
-                self.dragging.set(false);
-                let range = *self.selection.borrow();
+                self.dragging = false;
+                let range = self.selection;
                 let Some(range) = range else { return };
                 if range.drag_distance() < CLICK_SLOP {
                     self.clear_selection();
                     self.handle_click(column, row);
                 } else if range.ordered().is_some() {
-                    self.pending_copy.set(true);
+                    self.pending_copy = true;
                 }
             }
         }
@@ -2142,8 +2177,8 @@ impl Chat {
     /// when the event was the bar's, which keeps the selection pass out of the
     /// gutter.
     fn bar_mouse(&mut self, kind: MouseKind, column: u16, row: u16) -> bool {
-        let rect = self.history_rect.get();
-        let bar = bar_area(rect, self.total_height.get());
+        let rect = self.history_rect;
+        let bar = bar_area(rect, self.total_height);
         match kind {
             MouseKind::Down => {
                 if !Self::in_gutter(rect, column, row) {
@@ -2151,20 +2186,21 @@ impl Chat {
                 }
                 let Some(bar) = bar else {
                     // The content fits: the gutter is bare chrome, not text.
-                    let mut scroll = self.scroll.borrow_mut();
+                    let scroll = &mut self.scroll;
                     scroll.bar_grab = None;
                     scroll.bar_hold = None;
                     return true;
                 };
-                let total = self.total_height.get();
+                let total = self.total_height;
                 let viewport = u32::from(rect.height);
                 let track = u32::from(bar.height);
                 let pointer = u32::from(row - bar.y);
-                let mut scroll = self.scroll.borrow_mut();
+                let hovered = self.bar_hovered();
+                let scroll = &mut self.scroll;
                 // The bar is awake when it is on screen: revealed by the
                 // hover the pointer is still doing, or by recent scroll
                 // activity. A press on a hidden bar only wakes it.
-                let awake = scroll.bar_awake() || self.bar_hovered();
+                let awake = scroll.bar_awake() || hovered;
                 scroll.touch();
                 scroll.bar_grab = None;
                 scroll.bar_hold = None;
@@ -2193,7 +2229,7 @@ impl Chat {
                 true
             }
             MouseKind::Drag => {
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 let Some(grab) = scroll.bar_grab else {
                     // A held track press keeps the pointer; otherwise the drag
                     // may belong to a text selection.
@@ -2203,7 +2239,7 @@ impl Chat {
                     scroll.bar_grab = None;
                     return true;
                 };
-                let total = self.total_height.get();
+                let total = self.total_height;
                 let viewport = u32::from(rect.height);
                 let track = u32::from(bar.height);
                 let pointer = u32::from(row.saturating_sub(bar.y)).min(track - 1);
@@ -2217,7 +2253,7 @@ impl Chat {
                 true
             }
             MouseKind::Up => {
-                let mut scroll = self.scroll.borrow_mut();
+                let scroll = &mut self.scroll;
                 let grab = scroll.bar_grab.take().is_some();
                 let hold = scroll.bar_hold.take().is_some();
                 grab || hold
@@ -2237,12 +2273,12 @@ impl Chat {
 
     /// One row of auto-scroll when a drag reaches a viewport edge; the
     /// sticky-bottom state re-engages at the bottom through the next view.
-    fn drag_auto_scroll(&self, row: u16) {
-        let rect = self.history_rect.get();
+    fn drag_auto_scroll(&mut self, row: u16) {
+        let rect = self.history_rect;
         if rect.height == 0 {
             return;
         }
-        let mut scroll = self.scroll.borrow_mut();
+        let scroll = &mut self.scroll;
         if row <= rect.y {
             scroll.offset = scroll.offset.saturating_sub(1);
             scroll.sticky_bottom = false;
@@ -2251,18 +2287,18 @@ impl Chat {
         }
     }
 
-    fn clear_selection(&self) {
-        *self.selection.borrow_mut() = None;
-        self.pending_copy.set(false);
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.pending_copy = false;
     }
 
     /// Escalate a same-cell click inside [`MULTI_CLICK_WINDOW`]: double
     /// selects the word, triple the whole logical row. The selection is
     /// final (dragging stays disarmed, copy is flagged); `true` when the
     /// click was consumed, so a failed resolve falls through to point start.
-    fn escalated_click(&self, pos: SelPos) -> bool {
+    fn escalated_click(&mut self, pos: SelPos) -> bool {
         let now = Instant::now();
-        let count = match *self.last_click.borrow() {
+        let count = match self.last_click {
             Some((last, at, count))
                 if last == pos && now.duration_since(at) <= MULTI_CLICK_WINDOW =>
             {
@@ -2270,11 +2306,11 @@ impl Chat {
             }
             _ => 1,
         };
-        *self.last_click.borrow_mut() = Some((pos, now, count));
+        self.last_click = Some((pos, now, count));
         if count == 1 {
             return false;
         }
-        let width = self.width.get();
+        let width = self.width;
         if width == 0 {
             return false;
         }
@@ -2286,14 +2322,14 @@ impl Chat {
         let Some((anchor, head)) = span else {
             return false;
         };
-        *self.selection.borrow_mut() = Some(SelRange { anchor, head });
-        self.pending_copy.set(true);
+        self.selection = Some(SelRange { anchor, head });
+        self.pending_copy = true;
         true
     }
 
     /// Resolve the visual row under `pos` for word/row picking.
     fn resolved_visual_row(&self, pos: SelPos) -> Option<ResolvedRow> {
-        let width = self.width.get();
+        let width = self.width;
         self.with_turn(pos.turn, |slot| {
             let cache = slot.cache.as_ref()?;
             for seg in &cache.segs {
@@ -2382,9 +2418,9 @@ impl Chat {
 
     /// Re-address the selection after the in-flight turn committed: its
     /// index now addresses the committed turn; steered turns shift by one.
-    fn remap_after_commit(&self) {
-        let in_flight_idx = self.turns.borrow().len().saturating_sub(1);
-        if let Some(sel) = self.selection.borrow_mut().as_mut() {
+    fn remap_after_commit(&mut self) {
+        let in_flight_idx = self.turns.len().saturating_sub(1);
+        if let Some(sel) = self.selection.as_mut() {
             for pos in [&mut sel.anchor, &mut sel.head] {
                 if pos.turn > in_flight_idx {
                     pos.turn += 1;
@@ -2395,9 +2431,9 @@ impl Chat {
 
     /// Re-address the selection after steered[0] was dispatched: turns at
     /// its old index are gone, later steered turns shift down by one.
-    fn remap_after_steered_removed(&self) {
-        let removed = self.turns.borrow().len() + 1;
-        if let Some(sel) = self.selection.borrow_mut().as_mut() {
+    fn remap_after_steered_removed(&mut self) {
+        let removed = self.turns.len() + 1;
+        if let Some(sel) = self.selection.as_mut() {
             for pos in [&mut sel.anchor, &mut sel.head] {
                 if pos.turn > removed {
                     pos.turn -= 1;
@@ -2409,10 +2445,9 @@ impl Chat {
 
     /// Drop the selection when it references a turn at or past `from`
     /// (removed steered turn, wiped in-flight, session replacement).
-    fn clear_selection_from(&self, from: usize) {
+    fn clear_selection_from(&mut self, from: usize) {
         if self
             .selection
-            .borrow()
             .as_ref()
             .is_some_and(|sel| sel.anchor.turn >= from || sel.head.turn >= from)
         {
@@ -2424,13 +2459,13 @@ impl Chat {
     /// click) outside the render loop.
     fn ensure_materialized(&mut self, turn_idx: usize) {
         let marker = {
-            let turns = self.turns.borrow();
+            let turns = &self.turns;
             match turns.get(turn_idx) {
                 Some(slot) if slot.blocks.is_some() => return,
                 _ => self.interrupted && !self.streaming && turn_idx + 1 == turns.len(),
             }
         };
-        let mut turns = self.turns.borrow_mut();
+        let turns = &mut self.turns;
         let Some(slot) = turns.get_mut(turn_idx) else {
             return;
         };
@@ -2475,7 +2510,7 @@ impl Chat {
                 _ => block.tool_matches(name, None),
             }
         };
-        let mut in_flight = self.in_flight.borrow_mut();
+        let in_flight = &mut self.in_flight;
         if let Some(turn) = in_flight.as_mut()
             && let Some(blocks) = turn.blocks.as_mut()
             && let Some(block) = find_tool_block(blocks, is_match)
@@ -2485,7 +2520,7 @@ impl Chat {
         // A finish that arrives after the turn was committed (a straggler
         // drained late) still lands on its block in the committed turn; the
         // rev bump forces the cached render to rebuild.
-        let mut turns = self.turns.borrow_mut();
+        let turns = &mut self.turns;
         for turn in turns.iter_mut().rev() {
             let Some(blocks) = turn.blocks.as_mut() else {
                 continue;
@@ -2515,7 +2550,7 @@ impl Chat {
             return false;
         }
         let is_match = |block: &Block| block.subagent_call_id() == Some(call_id);
-        let mut in_flight = self.in_flight.borrow_mut();
+        let in_flight = &mut self.in_flight;
         if let Some(turn) = in_flight.as_mut()
             && let Some(blocks) = turn.blocks.as_mut()
             && let Some(block) = blocks.iter_mut().rev().find(|block| is_match(block))
@@ -2528,7 +2563,7 @@ impl Chat {
             }
             return changed;
         }
-        let mut turns = self.turns.borrow_mut();
+        let turns = &mut self.turns;
         for turn in turns.iter_mut().rev() {
             let Some(blocks) = turn.blocks.as_mut() else {
                 continue;
@@ -2551,25 +2586,22 @@ impl Chat {
 
     /// Whether the subagent drawer is open.
     pub fn is_drawer_open(&self) -> bool {
-        self.drawer.borrow().is_some()
+        self.drawer.is_some()
     }
 
     /// Open the drawer on the subagent block at `addr` (materializing its
     /// turn first). A second call for the same block closes it again.
     pub fn open_drawer(&mut self, addr: BlockAddr) {
-        let same = self
-            .drawer
-            .borrow()
-            .is_some_and(|state| state.target == addr);
+        let same = self.drawer.is_some_and(|state| state.target == addr);
         if same {
             self.close_drawer();
             return;
         }
         self.clear_selection();
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if addr.turn < turns_len {
             self.ensure_materialized(addr.turn);
-            let is_subagent = self.turns.borrow()[addr.turn]
+            let is_subagent = self.turns[addr.turn]
                 .blocks
                 .as_ref()
                 .and_then(|blocks| blocks.get(addr.block))
@@ -2578,7 +2610,7 @@ impl Chat {
                 return;
             }
         } else {
-            let is_subagent = self.in_flight.borrow().as_ref().is_some_and(|turn| {
+            let is_subagent = self.in_flight.as_ref().is_some_and(|turn| {
                 turn.blocks
                     .as_deref()
                     .and_then(|blocks| blocks.get(addr.block))
@@ -2588,7 +2620,7 @@ impl Chat {
                 return;
             }
         }
-        *self.drawer.borrow_mut() = Some(DrawerState {
+        self.drawer = Some(DrawerState {
             target: addr,
             offset: 0,
             sticky_bottom: true,
@@ -2597,7 +2629,7 @@ impl Chat {
 
     /// Close the drawer (Esc, Ctrl+O again, or the block it showed went away).
     pub fn close_drawer(&mut self) {
-        *self.drawer.borrow_mut() = None;
+        self.drawer = None;
     }
 
     /// Apply a drawer move: scroll the inner chat's viewport or close it.
@@ -2605,7 +2637,7 @@ impl Chat {
         if matches!(mv, DrawerMove::Swallow) {
             return;
         }
-        let mut drawer = self.drawer.borrow_mut();
+        let drawer = &mut self.drawer;
         let Some(state) = drawer.as_mut() else {
             return;
         };
@@ -2613,8 +2645,8 @@ impl Chat {
             *drawer = None;
             return;
         }
-        let viewport = self.drawer_viewport.get();
-        let total = self.drawer_total.get();
+        let viewport = self.drawer_viewport;
+        let total = self.drawer_total;
         let max_scroll = total.saturating_sub(viewport);
         let page = viewport.saturating_sub(1).max(1);
         let half = (viewport / 2).max(1);
@@ -2664,18 +2696,18 @@ impl Chat {
     }
 
     fn touch_in_flight(&mut self) {
-        if let Some(turn) = self.in_flight.borrow_mut().as_mut() {
+        if let Some(turn) = self.in_flight.as_mut() {
             turn.rev += 1;
             turn.refresh_est(false);
         }
     }
 
     fn commit_done(&mut self) {
-        if let Some(mut turn) = self.in_flight.borrow_mut().take() {
+        if let Some(mut turn) = self.in_flight.take() {
             turn.finish_thinking();
             turn.rev += 1;
             turn.refresh_est(false);
-            self.turns.borrow_mut().push(turn);
+            self.turns.push(turn);
             self.interrupted = false;
             self.remap_after_commit();
         }
@@ -2683,7 +2715,7 @@ impl Chat {
     }
 
     fn commit_interrupted(&mut self) {
-        if let Some(mut turn) = self.in_flight.borrow_mut().take() {
+        if let Some(mut turn) = self.in_flight.take() {
             turn.finish_thinking();
             turn.kill_running_tools();
             let has_content = turn.blocks.as_ref().is_some_and(|blocks| {
@@ -2699,10 +2731,10 @@ impl Chat {
                 self.interrupted = true;
                 turn.rev += 1;
                 turn.refresh_est(true);
-                self.turns.borrow_mut().push(turn);
+                self.turns.push(turn);
                 self.remap_after_commit();
             } else {
-                self.clear_selection_from(self.turns.borrow().len());
+                self.clear_selection_from(self.turns.len());
             }
         }
         self.streaming = false;
@@ -2714,7 +2746,7 @@ impl Chat {
         let interrupted = session.last_assistant_interrupted();
         let ests = build_turn_ests(&session, interrupted);
         let len = ests.len();
-        *self.turns.borrow_mut() = session
+        self.turns = session
             .messages
             .iter()
             .enumerate()
@@ -2724,7 +2756,7 @@ impl Chat {
                 TurnData::lazy(message.role, est, meta)
             })
             .collect();
-        *self.in_flight.borrow_mut() = None;
+        self.in_flight = None;
         let saved_scroll = session.scroll;
         self.stored = Some(session);
         self.stored_len = len;
@@ -2733,7 +2765,7 @@ impl Chat {
         self.toggled.clear();
         self.title_toggled.clear();
         self.code_collapsed.clear();
-        let mut scroll_state = self.scroll.borrow_mut();
+        let scroll_state = &mut self.scroll;
         scroll_state.bar_grab = None;
         scroll_state.bar_hold = None;
         match scroll {
@@ -2753,7 +2785,6 @@ impl Chat {
                 }
             }
         }
-        drop(scroll_state);
         self.request_session_media();
     }
 
@@ -2782,21 +2813,21 @@ impl Chat {
     {
         let missing = self.media.missing(shas);
         if !missing.is_empty() {
-            *self.pending_media.borrow_mut() = missing.into_iter().collect();
+            self.pending_media = missing.into_iter().collect();
         }
     }
 
     /// The pending media shas, draining them.
-    pub fn take_media_requests(&self) -> Vec<String> {
-        std::mem::take(&mut *self.pending_media.borrow_mut())
+    pub fn take_media_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_media)
             .into_iter()
             .collect()
     }
 
     /// A media click waiting to open the viewer: the turn index and the
     /// clicked image's slot in that turn's attachment strip.
-    pub fn take_media_open(&self) -> Option<(usize, u16)> {
-        self.pending_media_open.replace(None)
+    pub fn take_media_open(&mut self) -> Option<(usize, u16)> {
+        self.pending_media_open.take()
     }
 
     /// The session's images in display order (committed turns from the
@@ -2839,9 +2870,9 @@ impl Chat {
         }
         // Live pushed turns (begun while streaming) are materialized at
         // build time: read their media blocks.
-        let turns = self.turns.borrow();
-        for turn_idx in self.stored_len..turns.len() {
-            let Some(blocks) = turns[turn_idx].blocks.as_deref() else {
+        let turns = &self.turns;
+        for (turn_idx, turn) in turns.iter().enumerate().skip(self.stored_len) {
+            let Some(blocks) = turn.blocks.as_deref() else {
                 continue;
             };
             for block in blocks {
@@ -2884,14 +2915,14 @@ impl Chat {
                     .any(|mut iter| iter.any(|sha| arrived.iter().any(|a| a == sha)))
             })
         };
-        let mut turns = self.turns.borrow_mut();
+        let turns = &mut self.turns;
         for turn in turns.iter_mut() {
             if gained(turn) {
                 turn.rev += 1;
                 turn.cache = None;
             }
         }
-        if let Some(turn) = self.in_flight.borrow_mut().as_mut()
+        if let Some(turn) = self.in_flight.as_mut()
             && gained(turn)
         {
             turn.rev += 1;
@@ -2902,7 +2933,7 @@ impl Chat {
     /// bottom flag plus, when released from the bottom, the content anchor
     /// the viewport top was last held at (from the most recent frame).
     pub fn scroll_save(&self) -> StoredScroll {
-        let scroll = self.scroll.borrow();
+        let scroll = self.scroll;
         StoredScroll {
             sticky: scroll.sticky_bottom,
             anchor: scroll
@@ -2913,7 +2944,7 @@ impl Chat {
 
     /// Whether a chat selection is live.
     pub fn has_selection(&self) -> bool {
-        self.selection.borrow().is_some()
+        self.selection.is_some()
     }
 
     /// Text of the active chat selection, copied on demand; `None` when no
@@ -2921,8 +2952,8 @@ impl Chat {
     /// text (gutterless code, decorated tool rows); boundary rows copy the
     /// visual fragment the pixels show.
     pub fn selected_text(&self) -> Option<String> {
-        let (start, end) = (*self.selection.borrow()).and_then(|r| r.ordered())?;
-        let width = self.width.get();
+        let (start, end) = (self.selection).and_then(|r| r.ordered())?;
+        let width = self.width;
         if width == 0 {
             return None;
         }
@@ -3023,15 +3054,15 @@ impl Chat {
 
     /// Copy-on-select hook: the selection's text once, right after a drag
     /// finalized it, then cleared.
-    pub fn take_pending_copy(&self) -> Option<String> {
-        if !self.pending_copy.replace(false) {
+    pub fn take_pending_copy(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.pending_copy) {
             return None;
         }
         self.selected_text()
     }
 
     fn in_history(&self, column: u16, row: u16) -> bool {
-        let rect = self.history_rect.get();
+        let rect = self.history_rect;
         rect.width > 0
             && rect.height > 0
             && column >= rect.x
@@ -3068,16 +3099,16 @@ impl Chat {
 
     /// Take the block a mouse click landed on, so the session can shift focus
     /// to it.
-    pub fn take_pending_focus(&self) -> Option<BlockAddr> {
+    pub fn take_pending_focus(&mut self) -> Option<BlockAddr> {
         self.pending_focus.take()
     }
 
     /// Turn indices in content order: committed turns, the in-flight turn,
     /// then the steered queue — the same addressing as [`Chat::with_turn`].
     fn ordered_turn_indices(&self) -> Vec<usize> {
-        let turns_len = self.turns.borrow().len();
-        let in_flight = self.in_flight.borrow().is_some();
-        let steered_len = self.steered.borrow().len();
+        let turns_len = self.turns.len();
+        let in_flight = self.in_flight.is_some();
+        let steered_len = self.steered.len();
         let mut indices: Vec<usize> = (0..turns_len).collect();
         if in_flight {
             indices.push(turns_len);
@@ -3089,11 +3120,10 @@ impl Chat {
     /// How many blocks the addressed turn holds; lazy committed turns are
     /// materialized on demand.
     fn block_count_at(&mut self, turn_idx: usize) -> usize {
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if turn_idx < turns_len {
             if self
                 .turns
-                .borrow()
                 .get(turn_idx)
                 .is_some_and(|slot| slot.blocks.is_none())
             {
@@ -3101,7 +3131,6 @@ impl Chat {
             }
             return self
                 .turns
-                .borrow()
                 .get(turn_idx)
                 .and_then(|turn| turn.blocks.as_ref())
                 .map_or(0, Vec::len);
@@ -3109,7 +3138,6 @@ impl Chat {
         if turn_idx == turns_len {
             return self
                 .in_flight
-                .borrow()
                 .as_ref()
                 .and_then(|turn| turn.blocks.as_ref())
                 .map_or(0, Vec::len);
@@ -3118,7 +3146,6 @@ impl Chat {
             return 0;
         };
         self.steered
-            .borrow()
             .get(idx)
             .and_then(|turn| turn.blocks.as_ref())
             .map_or(0, Vec::len)
@@ -3198,9 +3225,9 @@ impl Chat {
     /// treated as holding it (its blocks are not materialized yet), so a
     /// focus pointing into one is kept rather than dropped on a transient.
     pub fn has_block(&self, addr: BlockAddr) -> bool {
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if addr.turn < turns_len {
-            let turns = self.turns.borrow();
+            let turns = &self.turns;
             return turns
                 .get(addr.turn)
                 .is_some_and(|turn| match turn.blocks.as_ref() {
@@ -3209,7 +3236,7 @@ impl Chat {
                 });
         }
         if addr.turn == turns_len {
-            return self.in_flight.borrow().as_ref().is_some_and(|turn| {
+            return self.in_flight.as_ref().is_some_and(|turn| {
                 turn.blocks
                     .as_ref()
                     .is_some_and(|blocks| addr.block < blocks.len())
@@ -3218,7 +3245,7 @@ impl Chat {
         let Some(idx) = addr.turn.checked_sub(turns_len + 1) else {
             return false;
         };
-        self.steered.borrow().get(idx).is_some_and(|turn| {
+        self.steered.get(idx).is_some_and(|turn| {
             turn.blocks
                 .as_ref()
                 .is_some_and(|blocks| addr.block < blocks.len())
@@ -3230,18 +3257,17 @@ impl Chat {
     /// The current content heights of every turn slot (committed, in-flight,
     /// then steered), matching how [`Chat::view`] lays them out.
     fn content_heights(&self, width: u16, env_rev: u64) -> Vec<u32> {
-        let turns = self.turns.borrow();
+        let turns = &self.turns;
         let mut heights: Vec<u32> = turns
             .iter()
             .map(|slot| slot.height(width, env_rev))
             .collect();
         heights.push(
             self.in_flight
-                .borrow()
                 .as_ref()
                 .map_or(0, |slot| slot.height(width, env_rev)),
         );
-        for slot in self.steered.borrow().iter() {
+        for slot in self.steered.iter() {
             heights.push(slot.height(width, env_rev));
         }
         heights
@@ -3250,23 +3276,23 @@ impl Chat {
     /// The content-space row range of a block with the given turn heights, if
     /// its turn is cached.
     fn block_content_span(&self, heights: &[u32], addr: BlockAddr) -> Option<(u32, u32)> {
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         let span = if addr.turn < turns_len {
-            let turns = self.turns.borrow();
+            let turns = &self.turns;
             turns
                 .get(addr.turn)
                 .and_then(|turn| turn.cache())
                 .and_then(|cache| cache.block_spans.get(addr.block))
                 .copied()?
         } else if addr.turn == turns_len {
-            let in_flight = self.in_flight.borrow();
+            let in_flight = &self.in_flight;
             in_flight
                 .as_ref()
                 .and_then(|turn| turn.cache())
                 .and_then(|cache| cache.block_spans.get(addr.block))
                 .copied()?
         } else {
-            let steered = self.steered.borrow();
+            let steered = &self.steered;
             steered
                 .get(addr.turn.checked_sub(turns_len + 1)?)
                 .and_then(|turn| turn.cache())
@@ -3278,15 +3304,21 @@ impl Chat {
     }
 
     /// Ensure the render cache of one turn slot is fresh at `width`.
-    fn ensure_cache_at(&self, turn_idx: usize, width: u16, env: &ChatEnv, env_rev: u64) {
-        let turns_len = self.turns.borrow().len();
+    fn ensure_cache_at(&mut self, turn_idx: usize, width: u16, env_rev: u64) {
+        let turns_len = self.turns.len();
+        let env = ChatEnv {
+            lsp_diagnostics: &self.lsp_diagnostics,
+            rev: env_rev,
+            media: &self.media,
+        };
+
         if turn_idx < turns_len {
-            let mut turns = self.turns.borrow_mut();
+            let turns = &mut self.turns;
             if let Some(slot) = turns.get_mut(turn_idx) {
                 slot.ensure_cache(
                     turn_idx,
                     width,
-                    env,
+                    &env,
                     env_rev,
                     TurnFlags {
                         in_flight: false,
@@ -3297,11 +3329,11 @@ impl Chat {
                 );
             }
         } else if turn_idx == turns_len {
-            if let Some(slot) = self.in_flight.borrow_mut().as_mut() {
+            if let Some(slot) = self.in_flight.as_mut() {
                 slot.ensure_cache(
                     turn_idx,
                     width,
-                    env,
+                    &env,
                     env_rev,
                     TurnFlags {
                         in_flight: true,
@@ -3310,12 +3342,12 @@ impl Chat {
                 );
             }
         } else if let Some(idx) = turn_idx.checked_sub(turns_len + 1)
-            && let Some(slot) = self.steered.borrow_mut().get_mut(idx)
+            && let Some(slot) = self.steered.get_mut(idx)
         {
             slot.ensure_cache(
                 turn_idx,
                 width,
-                env,
+                &env,
                 env_rev,
                 TurnFlags {
                     in_flight: false,
@@ -3328,25 +3360,18 @@ impl Chat {
     /// Scroll the chat just enough to bring the focused block fully into the
     /// viewport, keeping the current viewport when it is already visible.
     pub fn scroll_to_block(&mut self, addr: BlockAddr) {
-        let width = self.width.get();
+        let width = self.width;
         if width == 0 {
             return;
         }
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if addr.turn < turns_len {
             self.ensure_materialized(addr.turn);
         }
         let env_rev = self.env_rev;
-        {
-            let env = ChatEnv {
-                lsp_diagnostics: &self.lsp_diagnostics,
-                rev: self.env_rev,
-                media: &self.media,
-            };
-            self.ensure_cache_at(addr.turn, width, &env, env_rev);
-        }
-        let viewport = self.viewport.get().max(1);
-        let current = self.scroll.borrow().offset;
+        self.ensure_cache_at(addr.turn, width, env_rev);
+        let viewport = self.viewport.max(1);
+        let current = self.scroll.offset;
         // The view re-anchors its top row when materializing the overscan band
         // changes a turn's measured height. Measure the band around the target
         // first — iterating as the measured heights settle — so the anchor
@@ -3377,25 +3402,12 @@ impl Chat {
                 y = y.saturating_add(*h);
             }
             for &i in &window {
-                if i < turns_len
-                    && self
-                        .turns
-                        .borrow()
-                        .get(i)
-                        .is_some_and(|slot| slot.blocks.is_none())
-                {
+                if i < turns_len && self.turns.get(i).is_some_and(|slot| slot.blocks.is_none()) {
                     self.ensure_materialized(i);
                 }
             }
-            {
-                let env = ChatEnv {
-                    lsp_diagnostics: &self.lsp_diagnostics,
-                    rev: self.env_rev,
-                    media: &self.media,
-                };
-                for &i in &window {
-                    self.ensure_cache_at(i, width, &env, env_rev);
-                }
+            for &i in &window {
+                self.ensure_cache_at(i, width, env_rev);
             }
         }
         let heights = self.content_heights(width, env_rev);
@@ -3411,7 +3423,7 @@ impl Chat {
         } else {
             current.min(max_scroll)
         };
-        let mut scroll = self.scroll.borrow_mut();
+        let scroll = &mut self.scroll;
         let before = scroll.offset;
         scroll.offset = desired;
         if scroll.offset != before {
@@ -3424,16 +3436,16 @@ impl Chat {
         if !self.in_history(column, row) {
             return;
         }
-        let rect = self.history_rect.get();
-        let content_y = self.scroll.borrow().offset + u32::from(row - rect.y);
-        let width = self.width.get();
+        let rect = self.history_rect;
+        let content_y = self.scroll.offset + u32::from(row - rect.y);
+        let width = self.width;
         let env_rev = self.env_rev;
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         let mut start = 0u32;
         let mut target: Option<(BlockAddr, HitKind)> = None;
         let mut focus_target: Option<BlockAddr> = None;
         {
-            let turns = self.turns.borrow();
+            let turns = &self.turns;
             for (i, slot) in turns.iter().enumerate() {
                 let h = slot.height(width, env_rev);
                 if content_y < start + h {
@@ -3456,7 +3468,7 @@ impl Chat {
             }
         }
         if target.is_none() && focus_target.is_none() {
-            let in_flight = self.in_flight.borrow();
+            let in_flight = &self.in_flight;
             if let Some(turn) = in_flight.as_ref() {
                 let h = turn.height(width, env_rev);
                 if content_y < start + h
@@ -3482,11 +3494,10 @@ impl Chat {
         if target.is_none() && focus_target.is_none() {
             let in_flight_h = self
                 .in_flight
-                .borrow()
                 .as_ref()
                 .map_or(0, |turn| turn.height(width, env_rev));
             start += in_flight_h;
-            let steered = self.steered.borrow();
+            let steered = &self.steered;
             for (i, turn) in steered.iter().enumerate() {
                 let h = turn.height(width, env_rev);
                 if content_y < start + h {
@@ -3512,7 +3523,7 @@ impl Chat {
             }
         }
         if let Some(addr) = focus_target.or_else(|| target.as_ref().map(|(addr, _)| *addr)) {
-            self.pending_focus.set(Some(addr));
+            self.pending_focus = Some(addr);
         }
         if let Some((addr, kind)) = target {
             match kind {
@@ -3520,7 +3531,7 @@ impl Chat {
                 // image; the session drains it into the open effect.
                 HitKind::Media(slot) => {
                     self.clear_selection();
-                    self.pending_media_open.set(Some((addr.turn, slot)));
+                    self.pending_media_open = Some((addr.turn, slot));
                 }
                 HitKind::Body => self.toggle_block(addr),
                 HitKind::Title => self.toggle_title(addr),
@@ -3532,12 +3543,12 @@ impl Chat {
     /// Whether the block at `addr` is a subagent block (materializing its
     /// turn first when it is a lazy stored one).
     fn block_is_subagent(&mut self, addr: BlockAddr) -> bool {
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if addr.turn > turns_len {
             return false;
         }
         if addr.turn == turns_len {
-            return self.in_flight.borrow().as_ref().is_some_and(|turn| {
+            return self.in_flight.as_ref().is_some_and(|turn| {
                 turn.blocks
                     .as_deref()
                     .and_then(|blocks| blocks.get(addr.block))
@@ -3545,7 +3556,7 @@ impl Chat {
             });
         }
         self.ensure_materialized(addr.turn);
-        self.turns.borrow()[addr.turn]
+        self.turns[addr.turn]
             .blocks
             .as_ref()
             .and_then(|blocks| blocks.get(addr.block))
@@ -3591,7 +3602,7 @@ impl Chat {
             BlockMessage::ToggleCode => Axis::Code,
             _ => Axis::Body,
         };
-        let turns_len = self.turns.borrow().len();
+        let turns_len = self.turns.len();
         if addr.turn > turns_len {
             return;
         }
@@ -3599,8 +3610,8 @@ impl Chat {
         if !live {
             self.ensure_materialized(addr.turn);
         }
-        let mut turns = self.turns.borrow_mut();
-        let mut in_flight = self.in_flight.borrow_mut();
+        let turns = &mut self.turns;
+        let in_flight = &mut self.in_flight;
         let Some(turn) = (if live {
             in_flight.as_mut()
         } else {
@@ -3662,8 +3673,8 @@ impl Chat {
     /// The newest block matching `pick`: in the in-flight turn first, then the
     /// committed turns from the end (lazy turns are materialized on the way).
     fn newest_block(&mut self, pick: impl Fn(&Block) -> bool) -> Option<BlockAddr> {
-        let turns_len = self.turns.borrow().len();
-        let in_flight = self.in_flight.borrow().as_ref().and_then(|turn| {
+        let turns_len = self.turns.len();
+        let in_flight = self.in_flight.as_ref().and_then(|turn| {
             turn.blocks
                 .as_ref()
                 .and_then(|blocks| blocks.iter().rposition(&pick))
@@ -3676,14 +3687,14 @@ impl Chat {
         }
         for turn_idx in (0..turns_len).rev() {
             {
-                let turns = self.turns.borrow();
+                let turns = &self.turns;
                 let slot = &turns[turn_idx];
                 if slot.blocks.is_none() && slot.est.tool_count == 0 {
                     continue;
                 }
             }
             self.ensure_materialized(turn_idx);
-            let found = self.turns.borrow()[turn_idx]
+            let found = self.turns[turn_idx]
                 .blocks
                 .as_ref()
                 .and_then(|blocks| blocks.iter().rposition(&pick));
@@ -3695,28 +3706,6 @@ impl Chat {
             }
         }
         None
-    }
-
-    /// Evict rendered state for turns far outside the viewport: lazy-backed
-    /// turns drop their block models too (re-materializable from the stored
-    /// session); live turns keep blocks but drop the render cache.
-    fn evict(&self, turns: &mut [TurnData], scroll_y: u32, viewport: u32) {
-        let margin = 3 * viewport.max(1);
-        let lo = scroll_y.saturating_sub(margin);
-        let hi = scroll_y + viewport + margin;
-        let width = self.width.get();
-        let env_rev = self.env_rev;
-        let mut y = 0u32;
-        for (i, slot) in turns.iter_mut().enumerate() {
-            let h = slot.height(width, env_rev);
-            if y + h <= lo || y >= hi {
-                if i < self.stored_len {
-                    slot.blocks = None;
-                }
-                slot.cache = None;
-            }
-            y += h;
-        }
     }
 
     fn render_scrollbar(
@@ -3741,17 +3730,16 @@ impl Chat {
     /// [`BAR_IDLE`] after the last scroll. Time-driven, so the render loop
     /// wakes on [`Chat::scrollbar_wake`] for the fade itself.
     fn bar_visible(&self) -> bool {
-        self.bar_hovered() || self.scroll.borrow().bar_awake()
+        self.bar_hovered() || self.scroll.bar_awake()
     }
 
     /// Whether the pointer is over the bar's gutter column, with something to
     /// scroll — hovering a column with no bar reveals nothing.
     fn bar_hovered(&self) -> bool {
-        let rect = self.history_rect.get();
-        bar_area(rect, self.total_height.get()).is_some()
+        let rect = self.history_rect;
+        bar_area(rect, self.total_height).is_some()
             && self
                 .pointer
-                .get()
                 .is_some_and(|(column, row)| Self::in_gutter(rect, column, row))
     }
 
@@ -3761,7 +3749,7 @@ impl Chat {
     /// held mid-drag, hovered (the bar stays up while the pointer is on it),
     /// or nothing to hide.
     pub fn scrollbar_wake(&self) -> Option<Duration> {
-        let scroll = self.scroll.borrow();
+        let scroll = self.scroll;
         if let Some(hold) = scroll.bar_hold {
             return Some(hold.next.saturating_duration_since(Instant::now()));
         }
@@ -3769,8 +3757,46 @@ impl Chat {
             return None;
         }
         let left = BAR_IDLE.checked_sub(scroll.bar_touched?.elapsed())?;
-        bar_area(self.history_rect.get(), self.total_height.get())?;
+        bar_area(self.history_rect, self.total_height)?;
         (!left.is_zero()).then_some(left)
+    }
+}
+
+/// The drawer body's rect inside the drawer's window: inset past the seam and
+/// the title rows, keeping a padding strip on the right.
+fn drawer_content(area: Rect) -> Rect {
+    Rect {
+        x: area.x + 2,
+        y: area.y + 2,
+        width: area.width.saturating_sub(4),
+        height: area.height.saturating_sub(3),
+    }
+}
+
+/// Evict rendered state for turns far outside the viewport: lazy-backed turns
+/// drop their block models too (re-materializable from the stored session);
+/// live turns keep blocks but drop the render cache.
+fn evict_turns(
+    turns: &mut [TurnData],
+    stored_len: usize,
+    width: u16,
+    env_rev: u64,
+    scroll_y: u32,
+    viewport: u32,
+) {
+    let margin = 3 * viewport.max(1);
+    let lo = scroll_y.saturating_sub(margin);
+    let hi = scroll_y + viewport + margin;
+    let mut y = 0u32;
+    for (i, slot) in turns.iter_mut().enumerate() {
+        let h = slot.height(width, env_rev);
+        if y + h <= lo || y >= hi {
+            if i < stored_len {
+                slot.blocks = None;
+            }
+            slot.cache = None;
+        }
+        y += h;
     }
 }
 

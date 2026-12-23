@@ -355,6 +355,17 @@ impl SideQuestionPanel {
         }
     }
 
+    /// The pre-frame layout pass for the side panel's chat: the body sits
+    /// between the header/divider rows and the note row.
+    pub fn layout(&mut self, area: Rect) {
+        if !self.open || area.is_empty() {
+            return;
+        }
+        let [_, _, body_area, _] =
+            Layout::vertical([Length(1), Length(1), Min(0), Length(1)]).areas(area);
+        self.chat.layout(body_area);
+    }
+
     pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
         if !self.open || area.is_empty() {
             return;

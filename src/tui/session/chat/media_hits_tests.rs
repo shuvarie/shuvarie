@@ -40,8 +40,8 @@ fn turn_hits(chat: &Chat, idx: Option<usize>, width: u16) -> Vec<HitRegion> {
         rev: 0,
         media: &chat.media,
     };
-    let turns = chat.turns.borrow();
-    let flight = chat.in_flight.borrow();
+    let turns = &chat.turns;
+    let flight = &chat.in_flight;
     let (turn, turn_idx) = match idx {
         Some(i) => (&turns[i], i),
         None => (
@@ -90,7 +90,7 @@ fn committed_image_inventory_orders_and_addresses() {
             Some(MediaBytes(media_png(48, 24).into())),
         )],
     });
-    chat.width.set(60);
+    chat.width = 60;
     chat.ensure_media_renders();
     let hits = turn_hits(&chat, Some(0), 60);
     let media_hit = hits
@@ -109,7 +109,7 @@ fn click_on_an_image_region_opens_the_viewer_at_it() {
     // Materialize, then paint once cold (chip) — that first paint stores
     // chat.width for the executor pass, exactly as the real loop runs.
     chat.ensure_materialized(0);
-    draw(&chat, 61, 20);
+    draw(&mut chat, 61, 20);
     chat.update(ChatMessage::MediaArrived {
         items: vec![(
             "sha_media".into(),
@@ -119,7 +119,7 @@ fn click_on_an_image_region_opens_the_viewer_at_it() {
     // The arrival bumped the materialized turn; the executor pass fills
     // the render entry, and the next paint rebuilds the cache warm.
     chat.ensure_media_renders();
-    draw(&chat, 61, 20);
+    draw(&mut chat, 61, 20);
     let hits = turn_hits(&chat, Some(0), 60);
     let media_hit = hits
         .iter()
@@ -127,7 +127,7 @@ fn click_on_an_image_region_opens_the_viewer_at_it() {
         .expect("image hit stamped");
     // The mouse click maps through the painted frame's hit rows using
     // the pane rect the paint stored.
-    let rect = chat.history_rect.get();
+    let rect = chat.history_rect;
     let row = rect.y + u16::try_from(media_hit.start).unwrap();
     chat.update(ChatMessage::Mouse {
         kind: MouseKind::Down,
@@ -170,7 +170,7 @@ fn live_turns_extend_the_inventory() {
     );
     // The live turn sits at stored_len; clicking its image maps through.
     // A between-frames pass fills its entry at the helpers' width first.
-    chat.width.set(60);
+    chat.width = 60;
     chat.ensure_media_renders();
     let hits = turn_hits(&chat, Some(1), 60);
     let media_hit = hits
@@ -214,7 +214,7 @@ fn prompt_table_paints_every_row_inside_its_block() {
 
     // Width 39: 38 content columns, a 34-column inset text width, and a
     // 37-column table row that wraps inside the block.
-    let buf = draw(&chat, 39, 20);
+    let buf = draw(&mut chat, 39, 20);
     let rows: Vec<String> = (0..20)
         .map(|y| {
             (0..39)

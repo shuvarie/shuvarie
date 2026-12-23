@@ -1373,6 +1373,29 @@ impl App {
         Ok(true)
     }
 
+    /// The pre-frame layout pass: feeds the frame's area to every model whose
+    /// geometry derives from it — the popup list heights and the session page's
+    /// chat (its viewport, render caches and scroll) — before [`App::view`]
+    /// paints. `view` stays read-only.
+    pub fn layout(&mut self, area: Rect) {
+        self.set_viewport(area);
+        if self.welcome.open {
+            return;
+        }
+        if self.screensaver.is_open() && !self.screensaver.sweeping_in() {
+            return;
+        }
+        let page = if self.shows_tab_bar() {
+            let [_, page] =
+                Layout::vertical([Constraint::Length(tabs::BAR_HEIGHT), Constraint::Min(0)])
+                    .areas(area);
+            page
+        } else {
+            area
+        };
+        self.session.layout(page);
+    }
+
     /// Pushes the frame's area into whichever overlay owns a scrollable list.
     ///
     /// Resize events only arrive on SIGWINCH, so a popup opened before the

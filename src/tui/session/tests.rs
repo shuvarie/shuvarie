@@ -39,10 +39,11 @@ fn todo_finish(output: &str) -> SessionMessage {
 }
 
 pub(in crate::tui::session) fn draw(
-    screen: &SessionScreen,
+    screen: &mut SessionScreen,
     w: u16,
     h: u16,
 ) -> ratatui::buffer::Buffer {
+    screen.layout(Rect::new(0, 0, w, h));
     let backend = TestBackend::new(w, h);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal
@@ -427,7 +428,7 @@ fn working_strip_renders_below_title_and_takes_layout_space() {
     screen.update(todo_finish(
         "Chapter 1 (0/1 done)\n  #1 [~] refactor the parser",
     ));
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     assert_eq!(row_text(&buf, 0).trim(), "T", "title row");
     let strip = row_text(&buf, 1);
     assert!(strip.contains("~ #1"), "strip row 1: {strip:?}");
@@ -456,7 +457,7 @@ fn provider_model_renders_right_aligned_on_status_row() {
     assert_eq!(screen.provider.as_deref(), Some("Anthropic"));
     assert_eq!(screen.model.as_deref(), Some("claude-sonnet-4-5"));
 
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let status_row = content_row_text(&buf, 22);
     assert!(
         status_row.ends_with("Anthropic:claude-sonnet-4-5"),
@@ -481,7 +482,7 @@ fn model_display_name_renders_instead_of_the_model_id() {
         peaks: None,
     });
 
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let status_row = content_row_text(&buf, 22);
     assert!(
         status_row.ends_with("Anthropic:Claude Sonnet 4.5"),
@@ -505,7 +506,7 @@ fn variant_renders_after_the_model_on_status_row() {
         peaks: None,
     });
 
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let status_row = content_row_text(&buf, 22);
     assert!(
         status_row.ends_with("Anthropic:claude-sonnet-4-5:high"),
@@ -520,7 +521,7 @@ fn variant_renders_after_the_model_on_status_row() {
         context_length: Some(200_000),
         peaks: None,
     });
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let status_row = content_row_text(&buf, 22);
     assert!(
         status_row.ends_with("Anthropic:claude-sonnet-4-5"),
@@ -540,7 +541,7 @@ fn variant_renders_after_the_model_display_name() {
         peaks: None,
     });
 
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let status_row = content_row_text(&buf, 22);
     assert!(
         status_row.ends_with("Anthropic:Claude Sonnet 4.5:high"),
@@ -555,7 +556,7 @@ fn working_strip_hidden_when_nothing_in_progress() {
         content: "first prompt".into(),
         attachments: Vec::new(),
     });
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     assert!(
         content_row_text(&buf, 1).trim().is_empty(),
         "no strip row when no todos: {:?}",
@@ -577,7 +578,7 @@ fn working_strip_caps_rows_with_overflow_hint() {
         .join("\n");
     screen.update(todo_finish(&format!("Chapter 1 (0/4 done)\n{rows}")));
     assert_eq!(screen.working_todos.len(), 4);
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let strip = (1..5)
         .map(|y| row_text(&buf, y as u16))
         .collect::<Vec<_>>()
@@ -599,7 +600,7 @@ fn working_strip_truncates_long_text() {
     screen.update(todo_finish(
         "Chapter 1 (0/1 done)\n  #1 [~] a very long todo text that should be cut off before the end",
     ));
-    let buf = draw(&screen, 60, 24);
+    let buf = draw(&mut screen, 60, 24);
     let strip = content_row_text(&buf, 1);
     assert!(strip.contains('…'), "elided: {strip:?}");
     assert!(
@@ -633,7 +634,7 @@ fn find_row(buf: &ratatui::buffer::Buffer, needle: &str) -> (u16, String) {
 
 #[test]
 fn retry_countdown_renders_in_status_row() {
-    let buf = draw(&retry_screen(3, 1), 100, 24);
+    let buf = draw(&mut retry_screen(3, 1), 100, 24);
     let (y, text) = find_row(&buf, "Retry in");
     assert!(
         text.contains("connection reset by peer (os error 104). Retry in 3s [1/10]"),
@@ -643,7 +644,7 @@ fn retry_countdown_renders_in_status_row() {
 
 #[test]
 fn retry_countdown_ceils_remaining_seconds() {
-    let buf = draw(&retry_screen(4, 2), 100, 24);
+    let buf = draw(&mut retry_screen(4, 2), 100, 24);
     let (_, text) = find_row(&buf, "Retry in");
     assert!(text.contains("Retry in 4s [2/10]"), "ceil: {text:?}");
 }
@@ -651,7 +652,7 @@ fn retry_countdown_ceils_remaining_seconds() {
 #[test]
 fn retry_countdown_is_red() {
     let _guard = crate::tui::theme::lock_for_tests();
-    let buf = draw(&retry_screen(3, 1), 100, 24);
+    let buf = draw(&mut retry_screen(3, 1), 100, 24);
     let (y, text) = find_row(&buf, "Retry in");
     let col = text.find("connection reset").unwrap() as u16;
     assert_eq!(
@@ -692,7 +693,7 @@ fn retry_row_shows_the_turn_error_not_the_kind_label() {
         max_attempts: 3,
         delay_ms: 2_000,
     });
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, text) = find_row(&buf, "Retry in");
     assert!(
         text.contains("429 rate limit exceeded. Retry in 2s [1/3]"),
@@ -716,7 +717,7 @@ fn a_blank_failure_message_falls_back_to_the_kind_label() {
         max_attempts: 10,
         delay_ms: 4_000,
     });
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, text) = find_row(&buf, "Retry in");
     assert!(
         text.contains("Connection reset. Retry in 4s [2/10]"),
@@ -732,7 +733,7 @@ fn a_long_failure_message_elides_before_the_countdown() {
         "500 Internal Server Error\n{{\"error\":{{\"message\":\"{}\"}}}}",
         "upstream failed ".repeat(20)
     );
-    let buf = draw(&retry_screen_with(&message, 3, 1), 100, 24);
+    let buf = draw(&mut retry_screen_with(&message, 3, 1), 100, 24);
     let (_, text) = find_row(&buf, "Retry in");
     assert!(
         text.contains("500 Internal Server Error {"),
@@ -933,7 +934,7 @@ fn configured_keys_rebind_session_chords_and_footer_hints() {
 
     // The footer hints follow the configured bindings.
     screen.update(queued("steered"));
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, footer) = find_row(&buf, hint_label("Ctrl+K").as_ref());
     assert!(footer.contains("commands"), "footer: {footer:?}");
     assert!(
@@ -1190,7 +1191,7 @@ fn turn_started_status_row_leads_with_the_initializing_spinner() {
         attachments: Vec::new(),
         steered: false,
     });
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let (y, _) = find_row(&buf, "Initializing...");
     let status = content_row_text(&buf, y);
     assert!(!status.contains("Thinking..."), "status row: {status:?}");
@@ -1268,7 +1269,7 @@ fn steered_prompts_render_in_chat_pane() {
     screen.update(SessionMessage::Chat(ChatMessage::SteeredQueued {
         content: "queued prompt".into(),
     }));
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, header) = find_row(&buf, "steered");
     assert!(
         header.contains("sends after the current action"),
@@ -1281,11 +1282,11 @@ fn steered_prompts_render_in_chat_pane() {
 #[test]
 fn footer_hints_recall_when_steered_present() {
     let mut screen = SessionScreen::new();
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     assert!(!row_text(&buf, buf.area().height - 1).contains("recall"));
 
     screen.update(queued("one"));
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, footer) = find_row(&buf, "recall steered");
     assert!(
         footer.contains(hint_label("Alt+↑").as_ref()),
@@ -1591,7 +1592,7 @@ fn the_prompt_paints_the_warning_files_and_bindings() {
     screen.input.buffer.set("hello agent");
     screen.update(SessionMessage::Text(TextAreaMessage::Submit));
 
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     assert!(
         find_row(&buf, "Unstaged changes")
             .1
@@ -1812,7 +1813,7 @@ fn guardrail_prompt_renders_in_the_input_area() {
     let mut screen = SessionScreen::new();
     screen.input.buffer.set(":nope");
     screen.update(SessionMessage::Text(TextAreaMessage::Submit));
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, title) = find_row(&buf, "invalid command");
     assert!(title.contains("This might be an invalid command"));
     let (_, preview) = find_row(&buf, ":nope");
@@ -1864,7 +1865,7 @@ fn footer_shows_run_hint_in_bash_mode() {
     for c in "!echo hi".chars() {
         screen.update(SessionMessage::Text(TextAreaMessage::Input(c)));
     }
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let input = screen.input_area.get();
     assert_eq!(
         buf[(input.x + 3, input.y + 1)].fg,
@@ -1891,7 +1892,7 @@ fn bash_events_open_the_popup_and_escape_dismisses_it() {
         stdout: "Compiling…".into(),
         stderr: String::new(),
     }));
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, header) = find_row(&buf, "$ cargo build");
     let (_, body) = find_row(&buf, "Compiling");
     assert!(body < header, "output rows render below the command header");
@@ -1923,7 +1924,7 @@ fn wheel_routes_to_the_popup_over_it_and_leaves_it_elsewhere() {
         stdout: body,
         stderr: String::new(),
     }));
-    draw(&screen, 100, 30);
+    draw(&mut screen, 100, 30);
     let input_area = screen.input_area.get();
     let history_area = screen.history_area.get();
     let popup = screen
@@ -1947,7 +1948,7 @@ fn wheel_routes_to_the_popup_over_it_and_leaves_it_elsewhere() {
     );
     assert_eq!(screen.bash.scroll.get(), 0);
 
-    let buf = draw(&screen, 100, 30);
+    let buf = draw(&mut screen, 100, 30);
     let popup_area = screen
         .bash
         .rect_for(history_area, input_area)
@@ -2137,7 +2138,7 @@ fn mouse_clicks_shift_focus_between_chat_blocks_and_input() {
         content: "focus me".into(),
         attachments: Vec::new(),
     }));
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let history = screen.history_area.get();
     let row = (history.y..history.bottom())
         .find(|y| {
@@ -2164,7 +2165,7 @@ fn mouse_clicks_shift_focus_between_chat_blocks_and_input() {
 #[test]
 fn focused_items_paint_a_left_bar() {
     let mut screen = SessionScreen::new();
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let input = screen.input_area.get();
     assert_eq!(buf[(input.x, input.y)].symbol(), "│");
     assert_eq!(buf[(input.x, input.y)].fg, theme::accent());
@@ -2180,7 +2181,7 @@ fn focused_items_paint_a_left_bar() {
     }));
     screen.input.buffer.set("draft");
     screen.update(SessionMessage::Focus(FocusMessage::Chat));
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let input = screen.input_area.get();
     assert_eq!(
         buf[(input.x, input.y)].symbol(),
@@ -2375,8 +2376,8 @@ fn escape_window_resets_when_a_new_turn_starts() {
 
 #[test]
 fn streaming_footer_hints_double_escape_interrupt() {
-    let screen = streaming_screen();
-    let buf = draw(&screen, 100, 24);
+    let mut screen = streaming_screen();
+    let buf = draw(&mut screen, 100, 24);
     let (_, footer) = find_row(&buf, "Esc×2");
     assert!(footer.contains("interrupt"), "footer: {footer:?}");
     assert!(
@@ -2389,7 +2390,7 @@ fn streaming_footer_hints_double_escape_interrupt() {
 fn idle_footer_hints_ctrl_c_clear_with_draft() {
     let mut screen = SessionScreen::new();
     screen.input.buffer.set("draft");
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, footer) = find_row(&buf, hint_label("Ctrl+C").as_ref());
     assert!(footer.contains("clear"), "footer: {footer:?}");
     assert!(!footer.contains("quit"), "footer: {footer:?}");
@@ -2399,7 +2400,7 @@ fn idle_footer_hints_ctrl_c_clear_with_draft() {
 fn streaming_footer_hints_ctrl_c_clear_with_draft() {
     let mut screen = streaming_screen();
     screen.input.buffer.set("draft");
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, footer) = find_row(&buf, hint_label("Ctrl+C").as_ref());
     assert!(footer.contains("clear"), "footer: {footer:?}");
     assert!(!footer.contains("quit"), "footer: {footer:?}");
@@ -2437,8 +2438,8 @@ fn info_screen() -> SessionScreen {
 
 #[test]
 fn narrow_screen_collapses_sidebar_and_shows_info_line() {
-    let screen = info_screen();
-    let buf = draw(&screen, 79, 24);
+    let mut screen = info_screen();
+    let buf = draw(&mut screen, 79, 24);
     let full: String = (0..24).map(|y| row_text(&buf, y)).collect();
     assert!(!full.contains("Skills"), "sidebar hidden: {full:?}");
     let (y, info) = find_row(&buf, "rust-analyzer");
@@ -2453,8 +2454,8 @@ fn narrow_screen_collapses_sidebar_and_shows_info_line() {
 
 #[test]
 fn wide_screen_keeps_sidebar_and_skips_info_line() {
-    let screen = info_screen();
-    let buf = draw(&screen, 80, 24);
+    let mut screen = info_screen();
+    let buf = draw(&mut screen, 80, 24);
     let (y, _) = find_row(&buf, "rust-analyzer");
     assert!(y < 20, "LSP renders in the sidebar column: row {y}");
     let (info_y, _) = find_row(&buf, "84k/200k");
@@ -2479,7 +2480,7 @@ fn collapsed_footer_shows_workspace_path_and_branch_on_the_right() {
             branch: Some("main".into()),
         },
     });
-    let buf = draw(&screen, 79, 24);
+    let buf = draw(&mut screen, 79, 24);
     let (footer_y, footer) = find_row(&buf, hint_label("Ctrl+M").as_ref());
     assert_eq!(footer_y, buf.area().height - 1, "footer is the last row");
     assert!(
@@ -2506,7 +2507,7 @@ fn wide_footer_leaves_workspace_to_the_sidebar() {
             branch: Some("main".into()),
         },
     });
-    let buf = draw(&screen, 80, 24);
+    let buf = draw(&mut screen, 80, 24);
     let (footer_y, footer) = find_row(&buf, hint_label("Ctrl+M").as_ref());
     assert_eq!(footer_y, buf.area().height - 1, "footer is the last row");
     assert!(!footer.contains("⎇"), "footer stays hint-only: {footer:?}");
@@ -2648,7 +2649,7 @@ fn search_mode_captures_paste() {
 fn search_tooltip_paints_over_the_history_top_right() {
     let mut screen = SessionScreen::new();
     screen.open_search(Some("zz"));
-    let buf = draw(&screen, 100, 30);
+    let buf = draw(&mut screen, 100, 30);
     // The tooltip floats over the history pane's top-right corner: the
     // needle row and the exit hint, with the "search" title above it.
     let title = content_row_text(&buf, 1);
@@ -2701,7 +2702,7 @@ fn subagent_drawer_opens_swallows_keys_and_closes_on_escape() {
     screen.update(msg);
     assert!(screen.chat.is_drawer_open(), "Enter opens the drawer");
 
-    let buf = draw(&screen, 100, 30);
+    let buf = draw(&mut screen, 100, 30);
     let (drawer_row, drawer_text) = find_row(&buf, "subagent · done");
     assert!(
         drawer_text.contains("subagent · done"),
@@ -2749,7 +2750,7 @@ fn subagent_drawer_opens_swallows_keys_and_closes_on_escape() {
     ));
     screen.update(msg);
     assert!(!screen.chat.is_drawer_open(), "Esc closes the drawer");
-    let buf = draw(&screen, 100, 30);
+    let buf = draw(&mut screen, 100, 30);
     let still_drawn =
         (0..buf.area().height).any(|y| row_text(&buf, y).contains("found the parser"));
     assert!(!still_drawn, "the inner chat is gone with the drawer");
@@ -2823,7 +2824,7 @@ fn side_question_tab_renders_the_fork_answer_and_closes_on_escape() {
         content: "side answer".into(),
     }));
 
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, header) = find_row(&buf, "Side question");
     assert!(header.contains("running"), "header: {header:?}");
     assert!(header.contains("not saved"), "header: {header:?}");
@@ -2834,7 +2835,7 @@ fn side_question_tab_renders_the_fork_answer_and_closes_on_escape() {
     screen.update(SessionMessage::SideQuestion(SideQuestionEvent::Done));
     assert!(!screen.side.is_running());
     assert!(screen.side.is_open(), "the finished answer stays up");
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, header) = find_row(&buf, "Side question");
     assert!(header.contains("done"), "header: {header:?}");
     find_row(&buf, "Esc close");
@@ -2888,7 +2889,7 @@ fn a_closed_side_question_screen_ignores_late_events() {
         content: "late".into(),
     }));
     assert!(!screen.side.is_open());
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     assert!(
         !(0..buf.area().height).any(|y| row_text(&buf, y).contains("late")),
         "the closed tab paints no straggler text"
@@ -2902,7 +2903,7 @@ fn side_question_tab_renders_its_error() {
         error: "no active provider".into(),
     }));
     assert!(!screen.side.is_running());
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     let (_, header) = find_row(&buf, "Side question");
     assert!(header.contains("error"), "header: {header:?}");
     let (_, error) = find_row(&buf, "no active provider");
@@ -2923,7 +2924,7 @@ fn side_question_tab_routes_permission_keys_first_and_stays_idle() {
     assert_eq!(screen.busy_kind, BusyKind::Idle);
     assert!(screen.status.is_none());
     assert!(screen.permission.open);
-    let buf = draw(&screen, 100, 24);
+    let buf = draw(&mut screen, 100, 24);
     find_row(&buf, "Permission required");
     let msg = key(&screen, KeyCode::Char('y')).expect("allow key maps");
     assert!(matches!(

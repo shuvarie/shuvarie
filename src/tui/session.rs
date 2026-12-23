@@ -556,6 +556,50 @@ pub struct SessionScreen {
     deferred_effects: Vec<SessionEffect>,
 }
 
+/// The session page's geometry for one frame, computed by
+/// [`SessionScreen::page_layout`] and read by both the layout pass and the
+/// paint pass.
+struct PageLayout {
+    /// The sidebar column, or `None` when it is collapsed into the content.
+    sidebar_area: Option<Rect>,
+    content_area: Rect,
+    title_area: Rect,
+    todos_area: Rect,
+    history_area: Rect,
+    /// The history pane inside its horizontal padding: the chat's (or the side
+    /// panel's) area.
+    history_inner: Rect,
+    strip_area: Rect,
+    input_area: Rect,
+    status_area: Rect,
+    info_area: Rect,
+    footer_area: Rect,
+    working_rows: u16,
+    strip_rows: u16,
+    collapsed: bool,
+}
+
+/// The subagent drawer's rect inside the content column, plus the strip of the
+/// chat left visible on its left (dimmed behind it).
+fn drawer_rects(content_area: Rect) -> (Rect, Rect) {
+    let keep = (content_area.width / 4)
+        .clamp(6, 24)
+        .min(content_area.width);
+    let drawer = Rect {
+        x: content_area.x + keep,
+        y: content_area.y,
+        width: content_area.width.saturating_sub(keep),
+        height: content_area.height,
+    };
+    let behind = Rect {
+        x: content_area.x,
+        y: content_area.y,
+        width: keep,
+        height: content_area.height,
+    };
+    (drawer, behind)
+}
+
 impl SessionScreen {
     pub fn new() -> Self {
         let mut screen = Self {
@@ -2252,27 +2296,42 @@ impl SessionScreen {
         None
     }
 
-    pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
+    /// The pre-frame layout pass: hands the frame's area to the chat (or the
+    /// side panel, or the subagent drawer) so it settles its viewport, render
+    /// caches and scroll position before [`SessionScreen::view`] paints.
+    pub fn layout(&mut self, area: Rect) {
         if self.mode == ScreenMode::SideQuestion {
-            self.view_side_question(frame, area);
+            let (body_area, _, _) = self.side_question_areas(area);
+            self.side.layout(body_area);
             return;
         }
+        let lay = self.page_layout(area);
+        self.history_area.set(lay.history_area);
+        self.input_area.set(lay.input_area);
+        if self.side.is_open() {
+            self.side.layout(lay.history_inner);
+        } else {
+            self.chat.layout(lay.history_inner);
+        }
+        if self.chat.is_drawer_open() {
+            let (drawer, _) = drawer_rects(lay.content_area);
+            self.chat.layout_drawer(drawer);
+        }
+    }
+
+    /// The page geometry at `area` from the sidebar, composer and panel state.
+    /// Both the layout pass and the paint pass read it, so the chat's viewport
+    /// and the panels painted over it can never disagree.
+    fn page_layout(&self, area: Rect) -> PageLayout {
         let collapsed = self.sidebar.collapsed_at(area.width);
-        let content_area = if collapsed {
-            area
+        let (sidebar_area, content_area) = if collapsed {
+            (None, area)
         } else {
             let [sidebar_area, content_area] = Layout::horizontal([Length(30), Min(0)])
                 .spacing(1)
                 .areas(area);
-            self.sidebar.view(frame, sidebar_area);
-            content_area
+            (Some(sidebar_area), content_area)
         };
-
-        let title = match &self.session_title {
-            Some(t) if !t.is_empty() => t.clone(),
-            _ => NEW_SESSION_TITLE.to_string(),
-        };
-        let bash_mode = self.is_bash_mode();
         // The composer's focus bar column sits outside the text input; the
         // input wraps against the width that remains.
         let prompt_width = content_area.width.saturating_sub(FOCUS_BAR_WIDTH);
@@ -2317,8 +2376,58 @@ impl SessionScreen {
             Length(1),
         ])
         .areas(content_area);
-        self.history_area.set(history_area);
-        self.input_area.set(input_area);
+        let history_inner = Block::new()
+            .padding(Padding::horizontal(2))
+            .inner(history_area);
+        PageLayout {
+            sidebar_area,
+            content_area,
+            title_area,
+            todos_area,
+            history_area,
+            history_inner,
+            strip_area,
+            input_area,
+            status_area,
+            info_area,
+            footer_area,
+            working_rows,
+            strip_rows,
+            collapsed,
+        }
+    }
+
+    pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
+        if self.mode == ScreenMode::SideQuestion {
+            self.view_side_question(frame, area);
+            return;
+        }
+        let lay = self.page_layout(area);
+        if let Some(sidebar_area) = lay.sidebar_area {
+            self.sidebar.view(frame, sidebar_area);
+        }
+        let PageLayout {
+            content_area,
+            title_area,
+            todos_area,
+            history_area,
+            history_inner,
+            strip_area,
+            input_area,
+            status_area,
+            info_area,
+            footer_area,
+            working_rows,
+            strip_rows,
+            collapsed,
+            ..
+        } = lay;
+
+        let title = match &self.session_title {
+            Some(t) if !t.is_empty() => t.clone(),
+            _ => NEW_SESSION_TITLE.to_string(),
+        };
+        let bash_mode = self.is_bash_mode();
 
         frame.render_widget(
             Paragraph::new(theme::title_header(&title))
@@ -2340,7 +2449,6 @@ impl SessionScreen {
         }
 
         let history_block = Block::new().padding(Padding::horizontal(2));
-        let history_inner = history_block.inner(history_area);
         frame.render_widget(history_block, history_area);
         if self.side.is_open() {
             self.side.view(frame, history_inner);
@@ -2588,21 +2696,7 @@ impl SessionScreen {
         // composer both) from the right, leaving a strip of the chat visible
         // on the left, dimmed to push it back.
         if self.chat.is_drawer_open() {
-            let keep = (content_area.width / 4)
-                .clamp(6, 24)
-                .min(content_area.width);
-            let drawer = Rect {
-                x: content_area.x + keep,
-                y: content_area.y,
-                width: content_area.width.saturating_sub(keep),
-                height: content_area.height,
-            };
-            let behind = Rect {
-                x: content_area.x,
-                y: content_area.y,
-                width: keep,
-                height: content_area.height,
-            };
+            let (drawer, behind) = drawer_rects(content_area);
             dim_area(frame.buffer_mut(), behind);
             self.chat.view_drawer(frame, drawer);
             return;
@@ -2616,10 +2710,10 @@ impl SessionScreen {
     /// A `/btw` side question's own tab: the side panel filled across the
     /// column, with its permission/passphrase prompt over the footer when a
     /// fork tool pauses on one.
-    fn view_side_question(&self, frame: &mut Frame<'_>, area: Rect) {
-        let block = Block::new().padding(Padding::horizontal(2));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
+    /// The side-question page's geometry: the padded inner, the body (the
+    /// side panel's chat), and the prompt and footer rows under it.
+    fn side_question_areas(&self, area: Rect) -> (Rect, Rect, Rect) {
+        let inner = Block::new().padding(Padding::horizontal(2)).inner(area);
         let prompt_height = if self.permission.open {
             self.permission.desired_height(inner.width as usize)
         } else if self.passphrase.open {
@@ -2629,6 +2723,13 @@ impl SessionScreen {
         };
         let [body_area, prompt_area, footer_area] =
             Layout::vertical([Min(0), Length(prompt_height), Length(1)]).areas(inner);
+        (body_area, prompt_area, footer_area)
+    }
+
+    fn view_side_question(&self, frame: &mut Frame<'_>, area: Rect) {
+        let block = Block::new().padding(Padding::horizontal(2));
+        frame.render_widget(block, area);
+        let (body_area, prompt_area, footer_area) = self.side_question_areas(area);
         self.side.view(frame, body_area);
         if self.permission.open {
             self.permission.view(frame, prompt_area);
