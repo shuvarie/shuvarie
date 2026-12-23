@@ -850,6 +850,24 @@ impl App {
         self.tabs.len() > 1
     }
 
+    /// The screen a tab owns: the active tab's is staged into `self.session`
+    /// while the others live in the strip.
+    fn tab_screen<'a>(&'a self, tab: &'a Tab) -> Option<&'a SessionScreen> {
+        if tab.id == self.active {
+            Some(&self.session)
+        } else {
+            tab.screen.as_ref()
+        }
+    }
+
+    /// Whether any tab's agent still has work in flight (streaming, running a
+    /// tool, waiting on the user, or a running `/btw` fork).
+    fn any_agent_running(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| self.tab_screen(tab).is_some_and(screen_agent_running))
+    }
+
     fn active_index(&self) -> usize {
         self.tabs
             .iter()
@@ -2368,8 +2386,7 @@ impl App {
                 if let Some(ConfirmQuitEffect::Confirm) =
                     self.confirm_quit.update(ConfirmQuitMessage::Confirm)
                 {
-                    self.save_scroll();
-                    return Some(AppEffect::Quit);
+                    return Some(self.quit_now());
                 }
             }
             AppMessage::CancelQuit => {
@@ -4101,14 +4118,26 @@ impl App {
                 }
             }
             CommandAction::Quit => {
-                if self.session.is_streaming() {
-                    self.ctx.send(shuvarie_core::Command::CancelStream);
+                // Quitting with an agent still running, or with other tabs to
+                // lose, asks first; a lone idle tab exits as before.
+                if self.any_agent_running() || self.tabs.len() > 1 {
+                    self.open_confirm_quit();
+                } else {
+                    return Some(self.quit_now());
                 }
-                self.save_scroll();
-                return Some(AppEffect::Quit);
             }
         }
         None
+    }
+
+    /// Leaves the app: cuts a running turn, persists every tab's scroll
+    /// position, and asks the render loop to stop.
+    fn quit_now(&mut self) -> AppEffect {
+        if self.session.is_streaming() {
+            self.ctx.send(shuvarie_core::Command::CancelStream);
+        }
+        self.save_scroll();
+        AppEffect::Quit
     }
 
     /// Opens the quit confirmation prompt over whatever overlay is active.
@@ -4618,18 +4647,12 @@ impl App {
             .iter()
             .enumerate()
             .map(|(position, tab)| {
-                let active_screen = (tab.id == self.active).then_some(&self.session);
-                let screen = active_screen.or(tab.screen.as_ref());
+                let screen = self.tab_screen(tab);
                 let label = match &tab.kind {
                     TabKind::Session => tabs::tab_label(screen, &tab.root),
                     TabKind::SideQuestion { label, .. } => label.clone(),
                 };
-                let busy = match &tab.kind {
-                    TabKind::Session => screen.is_some_and(SessionScreen::is_busy),
-                    TabKind::SideQuestion { .. } => {
-                        screen.is_some_and(SessionScreen::side_question_running)
-                    }
-                };
+                let busy = screen.is_some_and(screen_agent_running);
                 TabBarEntry {
                     position,
                     label,
@@ -4649,6 +4672,12 @@ impl App {
         self.auth.view(frame, area, self.warning.open);
         self.warning.view(frame, area, false);
     }
+}
+
+/// Whether a screen has agent work in flight: the busy row, a running tool
+/// block, or a running `/btw` fork. A local bash run is not an agent.
+fn screen_agent_running(screen: &SessionScreen) -> bool {
+    screen.is_busy() || screen.chat.has_running_tool_blocks() || screen.side_question_running()
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -5976,6 +6005,89 @@ mod tests {
         app.update(AppMessage::RequestQuit);
         app.update(AppMessage::CancelQuit);
         assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn quit_on_an_idle_single_tab_exits_without_a_prompt() {
+        let (mut app, _receivers) = app_with_tabs(1);
+        let effect = app.run_command(CommandAction::Quit, None);
+        assert!(matches!(effect, Some(AppEffect::Quit)));
+        assert!(!app.confirm_quit.open, "a lone idle tab needs no prompt");
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn quit_confirms_while_an_agent_is_running() {
+        let (mut app, mut receivers) = app_with_tabs(1);
+        app.update(AppMessage::Session(SessionMessage::TurnStarted {
+            content: "hi".into(),
+            attachments: Vec::new(),
+            steered: false,
+        }));
+        app.update(AppMessage::Session(SessionMessage::Chat(
+            ChatMessage::TokenReceived {
+                content: "answer".into(),
+            },
+        )));
+        assert!(app.session.is_busy());
+
+        assert!(
+            app.run_command(CommandAction::Quit, None).is_none(),
+            "the command waits for confirmation"
+        );
+        assert!(app.confirm_quit.open, "quit prompt opens");
+        assert!(matches!(app.overlay, Overlay::ConfirmQuit));
+
+        assert!(app.update(AppMessage::CancelQuit).is_none());
+        assert!(!app.confirm_quit.open);
+        assert!(matches!(app.overlay, Overlay::None));
+        assert!(app.session.is_busy(), "canceling leaves the turn running");
+        assert!(
+            take_commands(&mut receivers[0]).is_empty(),
+            "nothing is cancelled before confirming"
+        );
+
+        assert!(app.run_command(CommandAction::Quit, None).is_none());
+        let effect = app.update(AppMessage::ConfirmQuit);
+        assert!(matches!(effect, Some(AppEffect::Quit)));
+        assert!(!app.confirm_quit.open);
+        let commands = take_commands(&mut receivers[0]);
+        assert!(
+            commands
+                .iter()
+                .any(|cmd| matches!(cmd, shuvarie_core::Command::CancelStream)),
+            "the running turn is cut on the way out: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn quit_confirms_when_another_tab_is_open() {
+        let (mut app, _receivers) = app_with_tabs(2);
+        assert!(!app.any_agent_running(), "both tabs are idle");
+        assert!(app.run_command(CommandAction::Quit, None).is_none());
+        assert!(app.confirm_quit.open, "other tabs are worth a prompt");
+        assert!(matches!(app.overlay, Overlay::ConfirmQuit));
+
+        assert!(app.update(AppMessage::CancelQuit).is_none());
+        assert!(!app.confirm_quit.open);
+        assert_eq!(app.tabs.len(), 2, "canceling keeps every tab");
+        assert!(matches!(app.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn typed_quit_goes_through_the_confirmation() {
+        let (mut app, _receivers) = app_with_tabs(2);
+        app.session.input.buffer.set("/quit");
+        let effect = app.update(AppMessage::Session(SessionMessage::Text(
+            TextAreaMessage::Submit,
+        )));
+        assert!(effect.is_none(), "the slash command only raises the prompt");
+        assert!(app.confirm_quit.open);
+        assert!(matches!(app.overlay, Overlay::ConfirmQuit));
+        assert!(matches!(
+            app.update(AppMessage::ConfirmQuit),
+            Some(AppEffect::Quit)
+        ));
     }
 
     fn live_model(id: &str) -> Model {
