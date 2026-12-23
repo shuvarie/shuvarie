@@ -27,12 +27,53 @@ use shuvarie_core::{ResolvedTheme, Rgb, ThemeColors, ThemeVariant};
 use super::escape;
 use super::utils::hint_label;
 
+/// The active palette. In the running application one process-wide cell: every
+/// thread that paints reads it and [`set`] swaps it for all of them. Under
+/// `cfg(test)` it is per-thread instead, so a test that swaps the palette — a
+/// [`TestPage`], or `set` under [`lock_for_tests`] — can never repaint a frame
+/// another test in the same process is in the middle of asserting on.
+#[cfg(not(test))]
 static ACTIVE: RwLock<ThemeColors> = RwLock::new(ThemeColors::faerun());
+#[cfg(test)]
+thread_local! {
+    static ACTIVE: RwLock<ThemeColors> = const { RwLock::new(ThemeColors::faerun()) };
+}
 
 /// The terminal's own background as the startup probe found it
 /// ([`detect_variant`] records it): the session page's cover is mixed against
 /// it. Live scheme reports ([`record_scheme`]) update it during the run.
+/// Per-thread under `cfg(test)`, for the same reason as [`ACTIVE`].
+#[cfg(not(test))]
 static TERMINAL: RwLock<TerminalBackground> = RwLock::new(TerminalBackground::DARK);
+#[cfg(test)]
+thread_local! {
+    static TERMINAL: RwLock<TerminalBackground> = const { RwLock::new(TerminalBackground::DARK) };
+}
+
+/// Runs `f` against this thread's palette cell: the process-wide one in the
+/// application, the thread-local one in tests.
+fn with_active<R>(f: impl FnOnce(&RwLock<ThemeColors>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        f(&ACTIVE)
+    }
+    #[cfg(test)]
+    {
+        ACTIVE.with(f)
+    }
+}
+
+/// Runs `f` against this thread's terminal-background cell.
+fn with_terminal<R>(f: impl FnOnce(&RwLock<TerminalBackground>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        f(&TERMINAL)
+    }
+    #[cfg(test)]
+    {
+        TERMINAL.with(f)
+    }
+}
 
 /// Installs the resolved theme for this run: every palette access below
 /// paints its colors from then on. Without a call the built-in Faerun
@@ -45,7 +86,7 @@ pub fn init(resolved: ResolvedTheme) {
 /// Used by the theme picker to preview a highlighted palette and to restore
 /// the previous one. The markdown/code renderer palette is kept in lockstep.
 pub fn set(colors: ThemeColors) {
-    *ACTIVE.write().expect("theme palette lock") = colors;
+    with_active(|active| *active.write().expect("theme palette lock") = colors);
     shuvarie_highlight::theme::set(colors);
 }
 
@@ -55,10 +96,13 @@ pub fn current() -> ThemeColors {
 }
 
 fn active() -> ThemeColors {
-    *ACTIVE.read().expect("theme palette")
+    with_active(|active| *active.read().expect("theme palette"))
 }
 
-/// Serializes the palette-mutating tests (the palette is process-wide state).
+/// Serializes the palette-mutating tests. The TUI palette is per-thread in
+/// tests, but the renderer palette [`set`] mirrors it into
+/// [`shuvarie_highlight::theme`] is still one process-wide cell, so two tests
+/// swapping at once would restore each other's palette.
 #[cfg(test)]
 pub(crate) fn lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -105,10 +149,12 @@ impl TestPage {
 
     fn install(theme: ThemeColors, terminal: TerminalBackground) -> Self {
         let lock = lock_for_tests();
-        let previous_terminal = std::mem::replace(
-            &mut *TERMINAL.write().expect("terminal background lock"),
-            terminal,
-        );
+        let previous_terminal = with_terminal(|cell| {
+            std::mem::replace(
+                &mut *cell.write().expect("terminal background lock"),
+                terminal,
+            )
+        });
         let previous_theme = current();
         set(theme);
         Self {
@@ -123,7 +169,9 @@ impl TestPage {
 impl Drop for TestPage {
     fn drop(&mut self) {
         set(self.previous_theme);
-        *TERMINAL.write().expect("terminal background lock") = self.previous_terminal;
+        with_terminal(|cell| {
+            *cell.write().expect("terminal background lock") = self.previous_terminal;
+        });
     }
 }
 
@@ -153,7 +201,7 @@ const COVER_TRANSLUCENCY: f32 = 0.15;
 /// terminal's tone showing faintly through the page instead of repainting it
 /// flat.
 pub fn session_cover() -> Option<Color> {
-    let terminal = *TERMINAL.read().expect("terminal background lock");
+    let terminal = with_terminal(|cell| *cell.read().expect("terminal background lock"));
     let bg = active().bg;
     (luminance_variant(bg.0, bg.1, bg.2) != terminal.variant)
         .then(|| paint(blend(terminal.color(), bg, 1.0 - COVER_TRANSLUCENCY)))
@@ -436,29 +484,32 @@ pub enum SchemeReport {
 /// the tone [`session_cover`] mixes against — while a mode flip drops the old
 /// color, which belonged to the other mode.
 pub fn record_scheme(report: SchemeReport) -> Option<ThemeVariant> {
-    let mut terminal = TERMINAL.write().expect("terminal background lock");
-    let previous = *terminal;
-    let next = match report {
-        SchemeReport::Mode(variant) => TerminalBackground {
-            variant,
-            reported: if previous.variant == variant {
-                previous.reported
-            } else {
-                None
+    let (previous, next) = with_terminal(|cell| {
+        let mut terminal = cell.write().expect("terminal background lock");
+        let previous = *terminal;
+        let next = match report {
+            SchemeReport::Mode(variant) => TerminalBackground {
+                variant,
+                reported: if previous.variant == variant {
+                    previous.reported
+                } else {
+                    None
+                },
+                mode_reported: true,
             },
-            mode_reported: true,
-        },
-        SchemeReport::Background(rgb) => TerminalBackground {
-            variant: if previous.mode_reported {
-                previous.variant
-            } else {
-                luminance_variant(rgb.0, rgb.1, rgb.2)
+            SchemeReport::Background(rgb) => TerminalBackground {
+                variant: if previous.mode_reported {
+                    previous.variant
+                } else {
+                    luminance_variant(rgb.0, rgb.1, rgb.2)
+                },
+                reported: Some(rgb),
+                mode_reported: previous.mode_reported,
             },
-            reported: Some(rgb),
-            mode_reported: previous.mode_reported,
-        },
-    };
-    *terminal = next;
+        };
+        *terminal = next;
+        (previous, next)
+    });
     (next.variant != previous.variant).then_some(next.variant)
 }
 
@@ -470,7 +521,7 @@ pub fn record_scheme(report: SchemeReport) -> Option<ThemeVariant> {
 /// answers within the timeout, or the answer carries no color.
 pub fn detect_variant(term: &mut PlatformTerminal, reader: &EventReader) -> ThemeVariant {
     let background = detect_background(term, reader);
-    *TERMINAL.write().expect("terminal background lock") = background;
+    with_terminal(|cell| *cell.write().expect("terminal background lock") = background);
     background.variant
 }
 
@@ -532,6 +583,11 @@ fn relative_luminance(red: u8, green: u8, blue: u8) -> f64 {
 mod tests {
     use super::*;
 
+    /// The terminal background recorded for this test's thread.
+    fn terminal_background() -> TerminalBackground {
+        with_terminal(|cell| *cell.read().expect("terminal background lock"))
+    }
+
     /// The cover's channels, which every test expects as RGB.
     fn channels(cover: Option<Color>) -> Rgb {
         match cover {
@@ -575,12 +631,12 @@ mod tests {
 
     #[test]
     fn set_swaps_the_active_palette_and_restores_it() {
-        // Swap, observe, restore, inside one test so cross-test interleaving
-        // cannot flake (the palette global is process-wide).
+        // Swap, observe, restore. The lock guards the renderer palette the
+        // swap mirrors into, which is still one process-wide cell.
         let _guard = lock_for_tests();
-        let previous = *ACTIVE.read().unwrap();
+        let previous = current();
         set(ThemeColors::tokyo_night_night());
-        assert_eq!(*ACTIVE.read().unwrap(), ThemeColors::tokyo_night_night());
+        assert_eq!(current(), ThemeColors::tokyo_night_night());
         assert_eq!(accent(), Color::Rgb(122, 162, 247));
         assert_eq!(bg(), Color::Rgb(26, 27, 38));
         // The markdown/code renderer palette follows the same swap.
@@ -590,7 +646,7 @@ mod tests {
                 .code_string
         );
         set(previous);
-        assert_eq!(*ACTIVE.read().unwrap(), previous);
+        assert_eq!(current(), previous);
         assert_eq!(
             shuvarie_highlight::theme::current(),
             shuvarie_highlight::theme::Palette::from_theme(&previous),
@@ -654,7 +710,7 @@ mod tests {
             record_scheme(SchemeReport::Mode(ThemeVariant::Light)),
             Some(ThemeVariant::Light)
         );
-        let terminal = *TERMINAL.read().expect("terminal background lock");
+        let terminal = terminal_background();
         assert_eq!(terminal.reported, None, "the old mode's color is dropped");
         assert!(terminal.mode_reported);
 
@@ -665,7 +721,7 @@ mod tests {
             None
         );
         assert_eq!(record_scheme(SchemeReport::Mode(ThemeVariant::Light)), None);
-        let terminal = *TERMINAL.read().expect("terminal background lock");
+        let terminal = terminal_background();
         assert_eq!(
             terminal.reported,
             Some((250, 246, 238)),
@@ -677,7 +733,7 @@ mod tests {
             Some(ThemeVariant::Dark)
         );
         assert_eq!(
-            TERMINAL.read().expect("terminal background lock").reported,
+            terminal_background().reported,
             None,
             "flipping back drops the color that belonged to light"
         );
@@ -700,7 +756,7 @@ mod tests {
             None,
             "the declared mode outranks the color's luminance"
         );
-        let terminal = *TERMINAL.read().expect("terminal background lock");
+        let terminal = terminal_background();
         assert_eq!(terminal.variant, ThemeVariant::Light);
         assert_eq!(terminal.reported, Some((10, 10, 10)));
     }

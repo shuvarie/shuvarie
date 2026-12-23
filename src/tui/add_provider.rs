@@ -1374,7 +1374,7 @@ mod tests {
 
     fn form() -> AddProviderForm {
         AddProviderForm::with_registries(
-            RegistryManager::from_config(&shuvarie_core::RegistriesConfig::default())
+            RegistryManager::fixtures_from_config(&shuvarie_core::RegistriesConfig::default())
                 .with_state_providers(shuvarie_core::catalog::SELUNE_REGISTRY, providers()),
             &["Existing".to_string()],
             &[],
@@ -1390,7 +1390,7 @@ mod tests {
             ..shuvarie_core::CustomRegistry::default()
         });
         AddProviderForm::with_registries(
-            RegistryManager::from_config(&config)
+            RegistryManager::fixtures_from_config(&config)
                 .with_state_providers(shuvarie_core::catalog::SELUNE_REGISTRY, providers())
                 .with_state_providers(
                     "acme",
@@ -1561,7 +1561,7 @@ mod tests {
             })
             .collect();
         AddProviderForm::with_registries(
-            RegistryManager::from_config(&shuvarie_core::RegistriesConfig::default())
+            RegistryManager::fixtures_from_config(&shuvarie_core::RegistriesConfig::default())
                 .with_state_providers(shuvarie_core::catalog::SELUNE_REGISTRY, providers),
             &[],
             &[],
@@ -1635,8 +1635,9 @@ mod tests {
 
     #[test]
     fn an_idle_empty_group_keeps_its_header() {
-        let registries = RegistryManager::from_config(&shuvarie_core::RegistriesConfig::default())
-            .with_state_providers(shuvarie_core::catalog::SELUNE_REGISTRY, vec![]);
+        let registries =
+            RegistryManager::fixtures_from_config(&shuvarie_core::RegistriesConfig::default())
+                .with_state_providers(shuvarie_core::catalog::SELUNE_REGISTRY, vec![]);
         let form = AddProviderForm::with_registries(registries, &[], &[]);
         assert_eq!(list_strings(&form), vec!["HEADER:Selune", "scan", "custom"]);
         assert_eq!(form.selected, 1, "the custom row is selectable");

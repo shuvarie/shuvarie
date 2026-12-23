@@ -699,7 +699,7 @@ mod tests {
     /// built-in registry's group serving Catalog Co's catalog id.
     fn picker() -> ModelPicker {
         picker_with_registries(
-            RegistryManager::from_config(&shuvarie_core::RegistriesConfig::default())
+            RegistryManager::fixtures_from_config(&shuvarie_core::RegistriesConfig::default())
                 .with_state_providers(
                     shuvarie_core::catalog::SELUNE_REGISTRY,
                     vec![registry_provider(
@@ -927,7 +927,7 @@ mod tests {
             }],
             ..shuvarie_core::RegistriesConfig::default()
         };
-        let manager = RegistryManager::from_config(&config)
+        let manager = RegistryManager::fixtures_from_config(&config)
             .with_state_providers(
                 shuvarie_core::catalog::SELUNE_REGISTRY,
                 vec![registry_provider("catalog-co", "Catalog Co", &["co-1"])],
@@ -1021,7 +1021,7 @@ mod tests {
         p.open_with(
             Vec::new(),
             HashMap::new(),
-            RegistryManager::from_config(&shuvarie_core::RegistriesConfig::default()),
+            RegistryManager::fixtures_from_config(&shuvarie_core::RegistriesConfig::default()),
         );
         assert!(p.rows.is_empty());
         assert_eq!(p.active_default_model(), None);

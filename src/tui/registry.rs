@@ -298,6 +298,20 @@ impl RegistryManager {
     /// not seeded at all — the popups never show them (mirroring the core
     /// catalog, which does not register them).
     pub fn from_config(config: &RegistriesConfig) -> Self {
+        Self::new(Self::seeds_from_config(config))
+    }
+
+    /// Test-only twin of [`Self::from_config`]: the same descriptors, seeded
+    /// from an empty snapshot so nothing the process catalog synced for them —
+    /// in this or any other test's core — leaks into the fixture.
+    #[cfg(test)]
+    pub(crate) fn fixtures_from_config(config: &RegistriesConfig) -> Self {
+        Self::fixtures(Self::seeds_from_config(config))
+    }
+
+    /// The descriptors `[registries]` configures: the built-in registry first
+    /// unless disabled, then the custom ones in config order.
+    fn seeds_from_config(config: &RegistriesConfig) -> Vec<RegistrySeed> {
         let selune_entry = config.selune();
         let mut seeds = Vec::new();
         if !selune_entry.disabled {
@@ -310,7 +324,7 @@ impl RegistryManager {
                 .filter(|registry| !registry.disabled)
                 .map(RegistrySeed::custom),
         );
-        Self::new(seeds)
+        seeds
     }
 
     /// Seeds from explicit descriptors.
@@ -527,7 +541,7 @@ mod tests {
             }],
             ..RegistriesConfig::default()
         };
-        let manager = RegistryManager::from_config(&config);
+        let manager = RegistryManager::fixtures_from_config(&config);
         let ids: Vec<&str> = manager.registries().iter().map(|r| r.id()).collect();
         assert_eq!(ids, vec!["selune", "acme"]);
         assert_eq!(manager.state("selune").unwrap().name(), "Selune");
@@ -549,7 +563,7 @@ mod tests {
             disabled: true,
             ..CustomRegistry::default()
         });
-        let manager = RegistryManager::from_config(&config);
+        let manager = RegistryManager::fixtures_from_config(&config);
         assert_eq!(
             manager.registries().len(),
             0,
