@@ -8,7 +8,17 @@ use crate::tui::utils::ctrl;
 
 use super::components::InputBuffer;
 use super::list::{render_list_item_line, scroll_offset_for};
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, theme};
+/// The dialog's share of the frame: `(x%, y%)`.
+const POPUP_PERCENT: (u16, u16) = (64, 40);
+/// Rows outside the list: the query input, the status line, and the hint bar.
+const FIXED_ROWS: u16 = 3;
+
+/// The height of the result list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, POPUP_PERCENT, FIXED_ROWS)
+}
+
 pub enum HistorySearchMessage {
     Open,
     Input(char),
@@ -220,7 +230,7 @@ impl HistorySearch {
         if !self.open {
             return;
         }
-        let popup = centered_rect(64, 40, area);
+        let popup = popup::centered_rect(POPUP_PERCENT.0, POPUP_PERCENT.1, area);
         popup::dialog(frame, popup, "Search history", dimmed, |inner, buf| {
             let [input_area, status_area, list_area, hint_area] =
                 Layout::vertical([Length(1), Length(1), Min(0), Length(1)]).areas(inner);

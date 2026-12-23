@@ -22,9 +22,7 @@ use crate::tui::utils::KeyMap;
 use super::add_decision_provider::{
     AddDecisionProviderForm, AddDecisionProviderMessage, AddDecisionProviderOutcome,
 };
-use super::add_provider::{
-    AddProviderForm, AddProviderMessage, AddProviderOutcome, AddProviderStage, fullscreen_rect,
-};
+use super::add_provider::{AddProviderForm, AddProviderMessage, AddProviderOutcome};
 use super::assisted_by::{AssistedByEffect, AssistedByMessage, AssistedByPopup};
 use super::attach::{
     AttachEffect, AttachFinder, AttachMessage, DirPrompt, DirPromptEffect, DirPromptMessage, Roots,
@@ -1386,14 +1384,14 @@ impl App {
     pub fn set_viewport(&mut self, area: Rect) {
         match self.overlay {
             Overlay::CommandMenu => {
-                if let Some(h) = command_menu_list_height(area) {
+                if let Some(h) = super::command_menu::list_height(area) {
                     self.command_menu
                         .update(CommandMenuMessage::Resize { viewport_height: h });
                 }
             }
             Overlay::ModelPicker => {
                 let fullscreen = self.welcome.open;
-                if let Some(h) = model_picker_list_height(area, fullscreen) {
+                if let Some(h) = super::model_picker::list_height(area, fullscreen) {
                     self.model_picker
                         .update(ModelPickerMessage::Resize { viewport_height: h });
                 }
@@ -1401,68 +1399,51 @@ impl App {
             Overlay::AddProvider => {
                 let fullscreen = self.welcome.open;
                 if let Some(form) = &mut self.add_provider_form
-                    && let Some(h) = add_provider_list_height(area, form.stage, fullscreen)
+                    && let Some(h) = super::add_provider::list_height(area, form.stage, fullscreen)
                 {
                     form.update(AddProviderMessage::Resize { viewport_height: h });
                 }
             }
             Overlay::SessionPicker => {
-                if let Some(h) = session_picker_list_height(area) {
+                if let Some(h) = super::session_picker::list_height(area) {
                     self.session_picker
                         .update(SessionPickerMessage::Resize { viewport_height: h });
                 }
             }
             Overlay::Attach => {
-                if let Some(h) = attach_list_height(area) {
+                if let Some(h) = super::attach::list_height(area) {
                     self.attach
                         .update(AttachMessage::Resize { viewport_height: h });
                 }
             }
             Overlay::ManageAttachments => {
-                if let Some(h) = manage_attachments_list_height(area) {
+                if let Some(h) = super::manage_attachments::list_height(area) {
                     let len = self.session.pending_attachments().len();
                     self.manage_attachments
                         .update(ManageAttachmentsMessage::Resize { viewport_height: h }, len);
                 }
             }
             Overlay::HistorySearch => {
-                if let Some(h) = history_search_list_height(area) {
+                if let Some(h) = super::history_search::list_height(area) {
                     self.history_search
                         .update(HistorySearchMessage::Resize { viewport_height: h });
                 }
             }
             Overlay::SyncFrom => {
-                if let Some(h) = sync_from_list_height(area) {
+                if let Some(h) = super::sync_from::list_height(area) {
                     self.sync_from
                         .update(SyncFromMessage::Resize { viewport_height: h });
                 }
             }
             Overlay::Settings => {
-                if let Some(h) = settings_list_height(area) {
+                if let Some(h) = super::settings::list_height(area) {
                     self.settings_editor
                         .update(SettingsMessage::Resize { viewport_height: h });
                 }
             }
-            // The decision-provider dialog is a fixed-size form with no list,
-            // so it needs no viewport recalculation; the rest paint no
-            // `scroll_offset_for` list at all.
-            Overlay::None
-            | Overlay::Welcome
-            | Overlay::AddDecisionProvider
-            | Overlay::AttachDir
-            | Overlay::ConfirmQuit
-            | Overlay::ProviderScan
-            | Overlay::TitleEdit
-            | Overlay::Tree
-            | Overlay::Scene
-            | Overlay::Variant
-            | Overlay::ThemePicker
-            | Overlay::Codemode
-            | Overlay::AssistedBy
-            | Overlay::MediaViewer
-            | Overlay::Screensaver
-            | Overlay::Todos
-            | Overlay::PeakTable => {}
+            // Every other overlay paints a fixed-size dialog with no
+            // scrollable list, so it has no viewport to push.
+            _ => {}
         }
     }
 
@@ -4703,14 +4684,6 @@ fn screen_agent_running(screen: &SessionScreen) -> bool {
     screen.is_busy() || screen.chat.has_running_tool_blocks() || screen.side_question_running()
 }
 
-fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let pop_w = area.width * percent_x / 100;
-    let pop_h = area.height * percent_y / 100;
-    let x = area.x + (area.width.saturating_sub(pop_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(pop_h)) / 2;
-    Rect::new(x, y, pop_w, pop_h)
-}
-
 /// The tab label for a `/btw` side question: a one-line preview of the
 /// question, marked so it reads apart from the session tabs around it.
 fn side_question_label(question: &str) -> String {
@@ -4733,96 +4706,6 @@ fn welcome_overlay(stage: WelcomeStage) -> Overlay {
         WelcomeStage::AddProvider => Overlay::AddProvider,
         WelcomeStage::ModelPicker => Overlay::ModelPicker,
     }
-}
-
-/// The height of the list a dialog paints into `popup`: the frame's inner area
-/// minus the `fixed_rows` its layout spends on everything but the list (a
-/// search input, a status line, the hint bar).
-fn dialog_inner_list_height(popup: Rect, fixed_rows: u16) -> Option<u16> {
-    if popup.width < 2 || popup.height < 2 {
-        return None;
-    }
-    let inner_height = popup.height - 2;
-    (inner_height > fixed_rows).then(|| inner_height - fixed_rows)
-}
-
-/// The height of the list an overlay dialog paints: the dialog's inner area
-/// minus the `fixed_rows` its layout spends on everything but the list (a
-/// search input, a status line, the hint bar).
-fn overlay_inner_list_height(
-    area: Rect,
-    percent_x: u16,
-    percent_y: u16,
-    fixed_rows: u16,
-) -> Option<u16> {
-    dialog_inner_list_height(centered_rect(percent_x, percent_y, area), fixed_rows)
-}
-
-fn command_menu_list_height(area: Rect) -> Option<u16> {
-    // Search input + hint bar.
-    overlay_inner_list_height(area, 60, 40, 2)
-}
-
-/// The model picker's list height: an onboarding page fills the viewport, the
-/// ordinary popup stays centred. Either way the search input and the hint bar
-/// sit outside the list.
-fn model_picker_list_height(area: Rect, fullscreen: bool) -> Option<u16> {
-    if fullscreen {
-        return dialog_inner_list_height(fullscreen_rect(area), 2);
-    }
-    overlay_inner_list_height(area, 60, 60, 2)
-}
-
-/// The "sync from…" picker's list height: its dialog spends one row on the
-/// hint bar.
-fn sync_from_list_height(area: Rect) -> Option<u16> {
-    overlay_inner_list_height(area, 50, 50, 1)
-}
-
-/// The add-provider dialog's list height for its stage: the select stage
-/// spends a search input and a hint bar outside the list, the transport picker
-/// only the hint bar, and the details form paints no list at all.
-fn add_provider_list_height(area: Rect, stage: AddProviderStage, fullscreen: bool) -> Option<u16> {
-    let fixed_rows = match stage {
-        AddProviderStage::Select => 2,
-        AddProviderStage::KindList => 1,
-        AddProviderStage::Details => return None,
-    };
-    if fullscreen {
-        return dialog_inner_list_height(fullscreen_rect(area), fixed_rows);
-    }
-    overlay_inner_list_height(area, 50, 55, fixed_rows)
-}
-
-fn session_picker_list_height(area: Rect) -> Option<u16> {
-    // Query row + hint bar.
-    overlay_inner_list_height(area, 64, 36, 2)
-}
-
-fn attach_list_height(area: Rect) -> Option<u16> {
-    // Query row + hint bar.
-    overlay_inner_list_height(area, 64, 60, 2)
-}
-
-fn manage_attachments_list_height(area: Rect) -> Option<u16> {
-    // Hint bar.
-    overlay_inner_list_height(area, 70, 60, 1)
-}
-
-fn history_search_list_height(area: Rect) -> Option<u16> {
-    // Query input + status line + hint bar.
-    overlay_inner_list_height(area, 64, 40, 3)
-}
-
-/// The `/settings` dialog's list height: the tab bar, path line, note area,
-/// and hint bar sit outside the list.
-fn settings_list_height(area: Rect) -> Option<u16> {
-    overlay_inner_list_height(
-        area,
-        super::settings::POPUP_PERCENT_X,
-        super::settings::POPUP_PERCENT_Y,
-        super::settings::FIXED_ROWS,
-    )
 }
 
 #[cfg(test)]

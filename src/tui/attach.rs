@@ -18,11 +18,21 @@ use ratatui::widgets::{List, ListItem, Paragraph, Widget};
 use std::path::{Component, Path, PathBuf};
 use termina::event::{KeyCode, KeyEvent};
 
-use super::add_provider::centered_rect;
 use super::components::{InputBuffer, flatten_newlines};
 use super::list::{render_list_item_line, scroll_offset_for};
+use super::popup::centered_rect;
 use super::utils::{alt, ctrl};
 use super::{popup, theme};
+
+/// The finder dialog's share of the frame: `(x%, y%)`.
+const FINDER_POPUP_PERCENT: (u16, u16) = (64, 60);
+/// Rows outside the finder's list: the query row and the hint bar.
+const FINDER_FIXED_ROWS: u16 = 2;
+
+/// The height of the finder's list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, FINDER_POPUP_PERCENT, FINDER_FIXED_ROWS)
+}
 
 pub enum AttachMessage {
     Input(char),
@@ -351,7 +361,7 @@ impl AttachFinder {
         if !self.open {
             return;
         }
-        let popup = centered_rect(64, 60, area);
+        let popup = popup::centered_rect(FINDER_POPUP_PERCENT.0, FINDER_POPUP_PERCENT.1, area);
         let title = format!("Attach · {}", self.root_label());
         popup::dialog(frame, popup, &title, dimmed, |inner, buf| {
             let [query_area, list_area, hint_area] =

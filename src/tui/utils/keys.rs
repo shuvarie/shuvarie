@@ -31,44 +31,6 @@ pub fn alt(key: &KeyEvent) -> bool {
     key.modifiers.contains(Modifiers::ALT)
 }
 
-/// Map ctrl+alt key
-///
-/// Match nice: -1
-#[allow(dead_code)]
-#[inline]
-pub fn ctrl_alt(key: &KeyEvent) -> bool {
-    key.modifiers.contains(Modifiers::CONTROL | Modifiers::ALT)
-}
-
-/// Map ctrl+shift key
-///
-/// Match nice: -1
-#[allow(dead_code)]
-#[inline]
-pub fn ctrl_shift(key: &KeyEvent) -> bool {
-    key.modifiers
-        .contains(Modifiers::CONTROL | Modifiers::SHIFT)
-}
-
-/// Map ctrl+alt+shift key
-///
-/// Match nice: -2
-#[allow(dead_code)]
-#[inline]
-pub fn ctrl_alt_shift(key: &KeyEvent) -> bool {
-    key.modifiers
-        .contains(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT)
-}
-
-/// Map alt+shift key
-///
-/// Match nice: -1
-#[allow(dead_code)]
-#[inline]
-pub fn alt_shift(key: &KeyEvent) -> bool {
-    key.modifiers.contains(Modifiers::SHIFT | Modifiers::ALT)
-}
-
 /// The platform's label for a shortcut hint.
 ///
 /// On macOS builds the leading modifier tokens are rewritten to Apple's
@@ -236,32 +198,10 @@ mod tests {
     #[test]
     fn control_chords_match_and_plain_keys_do_not() {
         assert!(ctrl(&key(KeyCode::Char('c'), Modifiers::CONTROL)));
-        assert!(ctrl_shift(&key(
-            KeyCode::Char('v'),
-            Modifiers::CONTROL | Modifiers::SHIFT
-        )));
-        assert!(ctrl_alt(&key(
-            KeyCode::Right,
-            Modifiers::CONTROL | Modifiers::ALT
-        )));
-        assert!(ctrl_alt_shift(&key(
-            KeyCode::Right,
-            Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT
-        )));
         assert!(!ctrl(&key(KeyCode::Char('c'), Modifiers::NONE)));
         assert!(!ctrl(&key(KeyCode::Char('c'), Modifiers::SUPER)));
-        assert!(!ctrl_alt(&key(KeyCode::Right, Modifiers::CONTROL)));
-    }
-
-    #[test]
-    fn alt_chords_need_alt() {
         assert!(alt(&key(KeyCode::Up, Modifiers::ALT)));
-        assert!(alt_shift(&key(
-            KeyCode::Up,
-            Modifiers::ALT | Modifiers::SHIFT
-        )));
         assert!(!alt(&key(KeyCode::Up, Modifiers::SHIFT)));
-        assert!(!alt_shift(&key(KeyCode::Up, Modifiers::ALT)));
     }
 
     #[test]

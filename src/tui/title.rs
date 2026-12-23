@@ -7,7 +7,7 @@ use termina::event::{KeyCode, KeyEvent};
 use crate::tui::utils::{alt, ctrl};
 
 use super::components::{InputBuffer, flatten_newlines};
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, popup::centered_rect, theme};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TitleMessage {

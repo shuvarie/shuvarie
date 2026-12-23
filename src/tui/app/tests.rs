@@ -1782,7 +1782,12 @@ fn provider_popup_scrolls_only_once_the_highlight_leaves_the_page() {
     app.welcome.close();
     let area = Rect::new(0, 0, 120, 40);
     let viewport = usize::from(
-        add_provider_list_height(area, AddProviderStage::Select, false).expect("room for a list"),
+        crate::tui::add_provider::list_height(
+            area,
+            crate::tui::add_provider::AddProviderStage::Select,
+            false,
+        )
+        .expect("room for a list"),
     );
     let providers: Vec<_> = shuvarie_core::catalog::providers()
         .into_iter()

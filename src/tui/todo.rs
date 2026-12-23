@@ -15,8 +15,8 @@ use termina::event::{KeyCode, KeyEvent};
 use shuvarie_core::tools::todos::{TodoChapter, TodoItem, TodoStatus, format_chapter};
 
 use super::{list, popup, theme};
-use crate::tui::add_provider::centered_rect;
 use crate::tui::list::scroll_offset_for;
+use crate::tui::popup::centered_rect;
 use crate::tui::utils::ctrl;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

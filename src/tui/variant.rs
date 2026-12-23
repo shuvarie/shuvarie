@@ -4,8 +4,8 @@ use ratatui::widgets::{List, ListItem, Paragraph};
 use termina::event::{KeyCode, KeyEvent};
 
 use super::{popup, theme};
-use crate::tui::add_provider::centered_rect;
 use crate::tui::list::scroll_offset_for;
+use crate::tui::popup::centered_rect;
 use crate::tui::utils::ctrl;
 
 /// The label of the unset-default row — also the `/variant` argument that

@@ -12,10 +12,17 @@ use ratatui::widgets::{List, ListItem, Paragraph};
 use shuvarie_core::catalog::RegistrySource;
 use termina::event::{KeyCode, KeyEvent};
 
-use super::add_provider::dialog_rect;
 use super::list::{render_list_item_line, scroll_offset_for};
 use super::registry::SyncSource;
 use super::{popup, theme};
+
+/// Rows outside the list: the hint bar.
+const FIXED_ROWS: u16 = 1;
+
+/// The height of the source list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, (PERCENT_X, PERCENT_Y), FIXED_ROWS)
+}
 
 /// The picker's rect: half the page each way, whatever the row count (the
 /// list scrolls).
@@ -80,7 +87,7 @@ impl SyncFromPicker {
 
     /// The offered copies, in list order. (Tests read the list the picker was
     /// opened with.)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn sources(&self) -> &[SyncSource] {
         &self.sources
     }
@@ -153,7 +160,7 @@ impl SyncFromPicker {
         if !self.open {
             return;
         }
-        let rect = dialog_rect(area, false, PERCENT_X, PERCENT_Y);
+        let rect = popup::dialog_rect(area, false, PERCENT_X, PERCENT_Y);
         if rect.width < 2 || rect.height < 2 {
             return;
         }

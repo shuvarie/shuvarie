@@ -3,7 +3,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Paragraph, Wrap};
 use termina::event::{KeyCode, KeyEvent, KeyEventKind};
 
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, popup::centered_rect, theme};
 
 /// Device-flow sign-in messages for the TUI auth popup.
 #[derive(Debug, Clone, PartialEq, Eq)]

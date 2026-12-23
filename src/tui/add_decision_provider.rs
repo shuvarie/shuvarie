@@ -25,8 +25,8 @@ use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::{alt, ctrl};
 
-use super::add_provider::centered_rect;
 use super::components::InputBuffer;
+use super::popup::centered_rect;
 use super::{popup, theme};
 
 /// The form's fields, in Tab order.

@@ -3,9 +3,6 @@ use ratatui::layout::Rect;
 use ratatui::prelude::*;
 use ratatui::style::Modifier;
 use ratatui::widgets::Paragraph;
-use termina::event::{KeyCode, KeyEvent};
-
-use crate::tui::utils::ctrl;
 
 use super::theme;
 
@@ -16,12 +13,6 @@ pub enum SearchMessage {
     /// query as one edit.
     Paste(String),
     Backspace,
-    #[allow(dead_code)]
-    Clear,
-    #[allow(dead_code)]
-    Activate,
-    #[allow(dead_code)]
-    Deactivate,
 }
 
 pub fn filter_indices<F>(query: &str, count: usize, key: F) -> Vec<usize>
@@ -60,15 +51,6 @@ impl Search {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn map_event(&self, key: &KeyEvent) -> Option<SearchMessage> {
-        match key.code {
-            KeyCode::Backspace => Some(SearchMessage::Backspace),
-            KeyCode::Char(c) if !ctrl(key) => Some(SearchMessage::Input(c)),
-            _ => None,
-        }
-    }
-
     pub fn update(&mut self, msg: SearchMessage) {
         match msg {
             SearchMessage::Input(c) => {
@@ -80,15 +62,6 @@ impl Search {
             }
             SearchMessage::Backspace => {
                 self.query.pop();
-            }
-            SearchMessage::Clear => {
-                self.query.clear();
-            }
-            SearchMessage::Activate => {
-                self.active = true;
-            }
-            SearchMessage::Deactivate => {
-                self.active = false;
             }
         }
     }
@@ -220,7 +193,7 @@ mod tests {
     fn clear_resets_query() {
         let mut search = Search::new();
         search.query = "abc".into();
-        search.update(SearchMessage::Clear);
+        search.clear();
         assert_eq!(search.query, "");
     }
 

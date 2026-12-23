@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -375,7 +374,7 @@ pub enum BodyChunk {
 #[derive(Clone)]
 pub struct FixedChunk {
     pub lines: Vec<Line<'static>>,
-    counts: RefCell<Option<(u16, Rc<[u32]>)>>,
+    counts: crate::tui::utils::memo::Memo<u16, Rc<[u32]>>,
 }
 
 #[derive(Clone)]
@@ -406,7 +405,7 @@ impl BodyChunk {
             let lines = (start..end).map(|i| source.row(i)).collect();
             BodyChunk::Fixed(FixedChunk {
                 lines,
-                counts: RefCell::new(None),
+                counts: crate::tui::utils::memo::Memo::new(),
             })
         } else {
             let counts: Rc<[u32]> = (start..end)
@@ -441,7 +440,7 @@ impl BodyChunk {
     pub fn fixed(lines: Vec<Line<'static>>) -> Self {
         BodyChunk::Fixed(FixedChunk {
             lines,
-            counts: RefCell::new(None),
+            counts: crate::tui::utils::memo::Memo::new(),
         })
     }
 
@@ -912,19 +911,12 @@ impl SlicedChunk {
 impl FixedChunk {
     /// Wrapped-row count per resident line at `width`, memoized per width.
     fn counts(&self, width: u16, trim: bool) -> Rc<[u32]> {
-        let mut memo = self.counts.borrow_mut();
-        if let Some((memo_width, counts)) = memo.as_ref()
-            && *memo_width == width
-        {
-            return counts.clone();
-        }
-        let counts: Rc<[u32]> = self
-            .lines
-            .iter()
-            .map(|line| wrapped_line_count(line, width, trim))
-            .collect();
-        *memo = Some((width, counts.clone()));
-        counts
+        self.counts.get_or_insert_with(width, || {
+            self.lines
+                .iter()
+                .map(|line| wrapped_line_count(line, width, trim))
+                .collect()
+        })
     }
 }
 

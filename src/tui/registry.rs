@@ -17,17 +17,7 @@ pub enum SyncState {
     Failed(String),
 }
 
-impl SyncState {
-    /// The failure message, when failed. (The group headers render the error
-    /// inline.)
-    #[allow(dead_code)]
-    pub fn error(&self) -> Option<&str> {
-        match self {
-            SyncState::Failed(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl SyncState {}
 
 /// The static description of one registry: its identity and what the
 /// `[registries]` config allows it to do.

@@ -8,7 +8,17 @@ use crate::tui::utils::ctrl;
 use super::commands::{CommandAction, CommandEntry, CommandRef, default_commands};
 use super::list::{render_list_item_line, scroll_offset_for};
 use super::search::{Search, SearchMessage};
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, theme};
+
+/// The dialog's share of the frame: `(x%, y%)`.
+const POPUP_PERCENT: (u16, u16) = (60, 40);
+/// Rows outside the list: the search input and the hint bar.
+const FIXED_ROWS: u16 = 2;
+
+/// The height of the command list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, POPUP_PERCENT, FIXED_ROWS)
+}
 
 pub enum CommandMenuMessage {
     Search(SearchMessage),
@@ -180,7 +190,7 @@ impl CommandMenu {
         if !self.open {
             return;
         }
-        let popup = centered_rect(60, 40, area);
+        let popup = popup::centered_rect(POPUP_PERCENT.0, POPUP_PERCENT.1, area);
         popup::dialog(frame, popup, "Command Menu", dimmed, |inner, buf| {
             let [input_area, list_area, hint_area] =
                 Layout::vertical([Length(1), Min(0), Length(1)]).areas(inner);

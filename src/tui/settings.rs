@@ -19,7 +19,6 @@ use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use termina::event::{KeyCode, KeyEvent};
 
 use super::{popup, theme};
-use crate::tui::add_provider::centered_rect;
 use crate::tui::list::{render_list_item_line, scroll_offset_for_row};
 use crate::tui::utils::ctrl;
 use crate::tui::utils::text::truncate_spans;
@@ -27,6 +26,11 @@ use crate::tui::utils::text::truncate_spans;
 use shuvarie_core::{
     Config, SettingEdit, SettingId, SettingKind, SettingValue, SettingsScope, SettingsSnapshot,
 };
+
+/// The height of the settings list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, (POPUP_PERCENT_X, POPUP_PERCENT_Y), FIXED_ROWS)
+}
 
 /// Popup geometry, shared with `App`'s viewport mirror so scroll offsets track
 /// the painted list height.
@@ -619,7 +623,7 @@ impl SettingsEditor {
         if !self.open {
             return;
         }
-        let popup_area = centered_rect(POPUP_PERCENT_X, POPUP_PERCENT_Y, area);
+        let popup_area = popup::centered_rect(POPUP_PERCENT_X, POPUP_PERCENT_Y, area);
         popup::dialog(frame, popup_area, "Settings", dimmed, |inner, buf| {
             let [tabs_area, path_area, list_area, note_area, hint_area] =
                 Layout::vertical([Length(1), Length(1), Min(1), Length(2), Length(1)]).areas(inner);

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use crate::tui::utils::memo::Memo;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -113,16 +113,8 @@ pub struct ToolBlock {
     /// by `(width, env_rev, body_rev)`: the header and the elapsed row change
     /// per spinner frame, the body only on content/expansion/diagnostic
     /// changes.
-    body: RefCell<Option<CachedBody>>,
-    est_cache: RefCell<Option<(u64, TurnEst)>>,
-}
-
-#[derive(Clone)]
-struct CachedBody {
-    width: u16,
-    env_rev: u64,
-    body_rev: u64,
-    chunks: Rc<[BodyChunk]>,
+    body: Memo<(u16, u64, u64), Rc<[BodyChunk]>>,
+    est_cache: Memo<u64, TurnEst>,
 }
 
 impl ToolBlock {
@@ -143,8 +135,8 @@ impl ToolBlock {
             started_at: Some(Instant::now()),
             duration_ms: 0,
             body_rev: 0,
-            body: RefCell::new(None),
-            est_cache: RefCell::new(None),
+            body: Memo::new(),
+            est_cache: Memo::new(),
         }
     }
 
@@ -179,8 +171,8 @@ impl ToolBlock {
             started_at: None,
             duration_ms: record.duration_ms,
             body_rev: 0,
-            body: RefCell::new(None),
-            est_cache: RefCell::new(None),
+            body: Memo::new(),
+            est_cache: Memo::new(),
         }
     }
 
@@ -316,14 +308,8 @@ impl ToolBlock {
     /// diagnostics rows are environment-dependent and not estimated. Cached
     /// per `body_rev` — streaming output updates are the only frequent bumps.
     pub(super) fn est(&self) -> TurnEst {
-        if let Some((rev, est)) = self.est_cache.borrow().as_ref()
-            && *rev == self.body_rev
-        {
-            return *est;
-        }
-        let est = self.compute_est();
-        *self.est_cache.borrow_mut() = Some((self.body_rev, est));
-        est
+        self.est_cache
+            .get_or_insert_with(self.body_rev, || self.compute_est())
     }
 
     fn compute_est(&self) -> TurnEst {
@@ -530,21 +516,10 @@ impl ToolBlock {
     /// The body chunks between the header and the elapsed row, keyed by
     /// `(width, env_rev, body_rev)` so spinner frames reuse them unchanged.
     fn cached_body(&self, width: u16, env: &ChatEnv) -> Rc<[BodyChunk]> {
-        if let Some(cached) = self.body.borrow().as_ref()
-            && cached.width == width
-            && cached.env_rev == env.rev
-            && cached.body_rev == self.body_rev
-        {
-            return cached.chunks.clone();
-        }
-        let chunks: Rc<[BodyChunk]> = self.build_body(width, env).into();
-        *self.body.borrow_mut() = Some(CachedBody {
-            width,
-            env_rev: env.rev,
-            body_rev: self.body_rev,
-            chunks: chunks.clone(),
-        });
-        chunks
+        self.body
+            .get_or_insert_with((width, env.rev, self.body_rev), || {
+                self.build_body(width, env).into()
+            })
     }
 
     fn build_body(&self, width: u16, env: &ChatEnv) -> Vec<BodyChunk> {

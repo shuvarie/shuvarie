@@ -9,7 +9,7 @@ use termina::{EventStream, PlatformTerminal, Terminal};
 
 use shuvarie_core::{Category, TrustGrants, WorkspaceScan};
 
-use super::add_provider::centered_rect;
+use super::popup::centered_rect;
 use super::utils::ctrl;
 use super::{escape, list, popup, theme};
 
