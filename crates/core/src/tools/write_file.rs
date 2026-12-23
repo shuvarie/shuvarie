@@ -6,7 +6,7 @@ use shuvarie_llm::{FileChange, Tool, ToolContext, ToolExecutionError, ToolOutput
 use crate::lsp_manager::SharedManager;
 use crate::permissions::{Access, PathKind};
 
-use super::{FileChangeTx, FileLocks, ReadCache, arg_value};
+use super::{FileLocks, ReadCache, ToolProgressTx, arg_value};
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -15,7 +15,7 @@ pub(crate) struct WriteFile {
     lsp: Option<SharedManager>,
     locks: FileLocks,
     access: Access,
-    file_changes: Option<FileChangeTx>,
+    progress: Option<ToolProgressTx>,
 }
 
 impl WriteFile {
@@ -30,15 +30,16 @@ impl WriteFile {
             lsp,
             locks,
             access,
-            file_changes: None,
+            progress: None,
         }
     }
 
     /// Stream the change to the core task as soon as it is written, before
-    /// the (bounded) LSP diagnostics wait that follows: the TUI shows the diff
-    /// while the tool is still running.
-    pub(crate) fn with_file_changes(mut self, file_changes: FileChangeTx) -> Self {
-        self.file_changes = Some(file_changes);
+    /// the (bounded) LSP diagnostics wait that follows, and report that wait
+    /// for the TUI to show at the block's bottom: the diff shows while the
+    /// tool is still running and says what it is waiting on.
+    pub(crate) fn with_progress(mut self, progress: ToolProgressTx) -> Self {
+        self.progress = Some(progress);
         self
     }
 }
@@ -79,7 +80,7 @@ impl Tool for WriteFile {
         let lsp = self.lsp.clone();
         let locks = self.locks.clone();
         let access = self.access.clone();
-        let file_changes = self.file_changes.clone();
+        let progress = self.progress.clone();
         let result: Result<ToolOutput, String> = async move {
             let path = arg_value(&args, "path")?;
             let content = arg_value(&args, "content")?;
@@ -145,8 +146,8 @@ impl Tool for WriteFile {
                 content: content.clone(),
                 original: original_text,
             };
-            if let Some(file_changes) = &file_changes {
-                file_changes.report(Self::NAME, ctx, file_change.clone());
+            if let Some(progress) = &progress {
+                progress.report_file_change(Self::NAME, ctx, file_change.clone());
             }
             let mut summary = format!("wrote {} bytes to {path}", content.len());
             if let Some(lsp) = &lsp {
@@ -154,8 +155,13 @@ impl Tool for WriteFile {
                     path: Path::new(&path),
                     content: &content,
                 }];
+                let on_wait = || {
+                    if let Some(progress) = &progress {
+                        progress.report_waiting(Self::NAME, ctx, "LSP diagnostics");
+                    }
+                };
                 if let Some(diagnostics) =
-                    crate::lsp_manager::diagnostics_after_changes(lsp, &changed).await
+                    crate::lsp_manager::diagnostics_after_changes(lsp, &changed, on_wait).await
                 {
                     summary.push_str(&diagnostics);
                 }

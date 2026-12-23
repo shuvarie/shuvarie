@@ -52,11 +52,16 @@ pub struct ChangedFile<'a> {
 /// serves any of the files (LSP disabled, no matching spec, or no binary on
 /// PATH) — there is nothing to report or wait for then.
 ///
+/// `on_wait` runs once, when a warm server's publish will actually be waited
+/// for (never for files that are merely warming or unserved), so the caller
+/// can tell the UI what the call is blocked on.
+///
 /// The manager lock is released between polls so other tools and the core
 /// task's diagnostic pump can run while this call waits.
 pub(crate) async fn diagnostics_after_changes(
     lsp: &SharedManager,
     changed: &[ChangedFile<'_>],
+    on_wait: impl FnOnce(),
 ) -> Option<String> {
     if changed.is_empty() {
         return None;
@@ -93,6 +98,15 @@ pub(crate) async fn diagnostics_after_changes(
     }
     if pending.is_empty() {
         return None;
+    }
+
+    // A warm server's publish is awaited below; a cold one (or an unserved
+    // file) is not, so it never reports a wait.
+    if pending
+        .iter()
+        .any(|entry| matches!(entry, Pending::Warm { .. }))
+    {
+        on_wait();
     }
 
     let deadline = tokio::time::Instant::now() + DIAGNOSTICS_TIMEOUT;
@@ -314,8 +328,12 @@ mod tests {
             path: Path::new("a.rs"),
             content: "fn main() {}",
         }];
-        assert!(diagnostics_after_changes(&lsp, &changed).await.is_none());
-        assert!(diagnostics_after_changes(&lsp, &[]).await.is_none());
+        assert!(
+            diagnostics_after_changes(&lsp, &changed, || {})
+                .await
+                .is_none()
+        );
+        assert!(diagnostics_after_changes(&lsp, &[], || {}).await.is_none());
     }
 
     /// End to end: the edit's changed file is announced; a server that is
@@ -350,9 +368,11 @@ mod tests {
             path: path.as_path(),
             content: "ok\nBROKEN\n",
         }];
-        let report = diagnostics_after_changes(&lsp, &changed)
+        let mut waited = false;
+        let report = diagnostics_after_changes(&lsp, &changed, || waited = true)
             .await
             .expect("a serving server yields a section");
+        assert!(!waited, "a server that is still starting is not waited on");
         assert!(
             report.contains(
                 "a.fake: pending (LSP server still starting; call `lsp analyze` to wait for diagnostics)"
@@ -389,9 +409,11 @@ mod tests {
             path: path.as_path(),
             content: "ok\nok\nBROKEN\n",
         }];
-        let report = diagnostics_after_changes(&lsp, &changed)
+        let mut waited = false;
+        let report = diagnostics_after_changes(&lsp, &changed, || waited = true)
             .await
             .expect("a serving server yields a section");
+        assert!(waited, "a warm server's publish is waited on");
         assert_eq!(
             report,
             "\nLSP diagnostics:\n  a.fake:3:1: error: found BROKEN\n"
@@ -410,7 +432,7 @@ mod tests {
             path: path.as_path(),
             content: "ok\n",
         }];
-        let report = diagnostics_after_changes(&lsp, &changed)
+        let report = diagnostics_after_changes(&lsp, &changed, || {})
             .await
             .expect("a serving server yields a section");
         assert_eq!(report, "\nLSP diagnostics:\n  a.fake: none\n");

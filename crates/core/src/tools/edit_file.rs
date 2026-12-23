@@ -6,13 +6,13 @@ use shuvarie_llm::{FileChange, Tool, ToolContext, ToolExecutionError, ToolOutput
 use crate::lsp_manager::SharedManager;
 use crate::permissions::{Access, PathKind};
 
-use super::{FileChangeTx, FileLocks, arg_value, compute_diff};
+use super::{FileLocks, ToolProgressTx, arg_value, compute_diff};
 
 pub(crate) struct EditFile {
     lsp: Option<SharedManager>,
     locks: FileLocks,
     access: Access,
-    file_changes: Option<FileChangeTx>,
+    progress: Option<ToolProgressTx>,
 }
 
 impl EditFile {
@@ -21,15 +21,16 @@ impl EditFile {
             lsp,
             locks,
             access,
-            file_changes: None,
+            progress: None,
         }
     }
 
     /// Stream the change to the core task as soon as it is written, before
-    /// the (bounded) LSP diagnostics wait that follows: the TUI shows the
-    /// diff while the tool is still running.
-    pub(crate) fn with_file_changes(mut self, file_changes: FileChangeTx) -> Self {
-        self.file_changes = Some(file_changes);
+    /// the (bounded) LSP diagnostics wait that follows, and report that wait
+    /// for the TUI to show at the block's bottom: the diff shows while the
+    /// tool is still running and says what it is waiting on.
+    pub(crate) fn with_progress(mut self, progress: ToolProgressTx) -> Self {
+        self.progress = Some(progress);
         self
     }
 }
@@ -89,7 +90,7 @@ impl Tool for EditFile {
         let lsp = self.lsp.clone();
         let locks = self.locks.clone();
         let access = self.access.clone();
-        let file_changes = self.file_changes.clone();
+        let progress = self.progress.clone();
         let result: Result<ToolOutput, String> = async move {
             let path = arg_value(&args, "path")?;
             let edits = parse_edits(&args)?;
@@ -125,8 +126,8 @@ impl Tool for EditFile {
                 original: raw,
                 new: final_content.clone(),
             };
-            if let Some(file_changes) = &file_changes {
-                file_changes.report(Self::NAME, ctx, file_change.clone());
+            if let Some(progress) = &progress {
+                progress.report_file_change(Self::NAME, ctx, file_change.clone());
             }
             let mut summary = match edits.len() {
                 1 => format!("edited {path}: 1 edit applied"),
@@ -137,8 +138,13 @@ impl Tool for EditFile {
                     path: Path::new(&path),
                     content: &final_content,
                 }];
+                let on_wait = || {
+                    if let Some(progress) = &progress {
+                        progress.report_waiting(Self::NAME, ctx, "LSP diagnostics");
+                    }
+                };
                 if let Some(diagnostics) =
-                    crate::lsp_manager::diagnostics_after_changes(lsp, &changed).await
+                    crate::lsp_manager::diagnostics_after_changes(lsp, &changed, on_wait).await
                 {
                     summary.push_str(&diagnostics);
                 }
@@ -1201,6 +1207,7 @@ mod tests {
         use std::time::Duration;
 
         use crate::lsp_manager::{ChangedFile, SharedManager};
+        use crate::tools::ToolProgress;
 
         let Some(bin) = crate::test_util::fake_lsp_server() else {
             return;
@@ -1238,9 +1245,14 @@ mod tests {
             path: std::path::Path::new("a.fake"),
             content: "one\nBROKEN\n",
         }];
-        crate::lsp_manager::diagnostics_after_changes(&lsp, &changed)
+        let mut cold_waited = false;
+        crate::lsp_manager::diagnostics_after_changes(&lsp, &changed, || cold_waited = true)
             .await
             .expect("the cold server yields a pending section");
+        assert!(
+            !cold_waited,
+            "a server that is still starting is never waited on"
+        );
         std::fs::write(&sentinel, "").unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -1261,7 +1273,7 @@ mod tests {
         let locks = FileLocks::new();
         let (change_tx, mut change_rx) = tokio::sync::mpsc::channel(4);
         let tool = EditFile::new(Some(lsp.clone()), locks.clone(), crate::test_util::access())
-            .with_file_changes(FileChangeTx::new(change_tx));
+            .with_progress(ToolProgressTx::new(change_tx));
         let edit = tokio::spawn(async move {
             let mut ctx = new_ctx();
             ctx.insert(shuvarie_llm::CallId::from_wire("call-1"))
@@ -1292,12 +1304,24 @@ mod tests {
             .expect("a chunk");
         assert_eq!(chunk.tool, "edit_file");
         assert_eq!(chunk.call_id, "call-1");
-        match &chunk.file_change {
-            FileChange::Edit { path, new, .. } => {
+        match &chunk.progress {
+            ToolProgress::FileChange(FileChange::Edit { path, new, .. }) => {
                 assert_eq!(path, "a.fake");
                 assert_eq!(new, "two\nBROKEN\n");
             }
-            other => panic!("unexpected change: {other:?}"),
+            other => panic!("unexpected progress: {other:?}"),
+        }
+        // As the tool blocks on the warm server's publish, it reports what it
+        // is waiting on so the block's bottom row can say so.
+        let waiting = tokio::time::timeout(Duration::from_secs(2), change_rx.recv())
+            .await
+            .expect("the wait is reported while the tool runs")
+            .expect("a chunk");
+        assert_eq!(waiting.tool, "edit_file");
+        assert_eq!(waiting.call_id, "call-1");
+        match &waiting.progress {
+            ToolProgress::Waiting(waiting_for) => assert_eq!(waiting_for, "LSP diagnostics"),
+            other => panic!("unexpected progress: {other:?}"),
         }
 
         // The per-file lock is free while the diagnostics wait is pending.

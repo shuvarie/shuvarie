@@ -74,6 +74,18 @@ pub enum StreamItem {
         call_id: String,
         file_change: FileChange,
     },
+    /// A still-running tool is blocked waiting on something external — e.g.
+    /// the language server publishing diagnostics for a file it just wrote.
+    /// `waiting_for` names it (the UI renders `Waiting for <waiting_for>…`);
+    /// the call's result or finish clears it.
+    ToolWaiting {
+        tool: String,
+        /// The subagent spawn the call happened inside (`None` for the main
+        /// agent's own calls).
+        parent: Option<String>,
+        call_id: String,
+        waiting_for: String,
+    },
     /// Usage for one completed provider request within the run. Emitted once
     /// per agent iteration (main stream and subagents), so consumers can track
     /// token consumption before the run finishes. `parent` is `None` for the

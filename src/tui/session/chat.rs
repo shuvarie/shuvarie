@@ -372,6 +372,15 @@ pub enum ChatMessage {
         call_id: Option<String>,
         file_change: FileChange,
     },
+    /// A still-running tool is blocked waiting on something external (e.g.
+    /// `LSP diagnostics`): its block shows what it is waiting for at the
+    /// bottom until the call finishes.
+    ToolWaiting {
+        tool: String,
+        parent: Option<String>,
+        call_id: Option<String>,
+        waiting_for: String,
+    },
     /// A `subagent` spawn opened: the main chat shows its block; its inner
     /// activity (text, reasoning, tool calls) carries the spawn's call id as
     /// its `parent`.
@@ -1164,6 +1173,32 @@ impl Chat {
                 }
                 let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::FileChange(file_change)))
+                });
+                if updated {
+                    self.touch_in_flight();
+                }
+            }
+            ChatMessage::ToolWaiting {
+                tool,
+                parent,
+                call_id,
+                waiting_for,
+            } => {
+                if let Some(parent) = parent {
+                    let applied = self.with_subagent(&parent, |subagent| {
+                        subagent.update(SubagentMessage::ToolWaiting {
+                            tool: tool.clone(),
+                            call_id: call_id.clone(),
+                            waiting_for: waiting_for.clone(),
+                        })
+                    });
+                    if applied {
+                        self.touch_in_flight();
+                    }
+                    return;
+                }
+                let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
+                    block.update(BlockMessage::Tool(ToolMessage::Waiting(waiting_for)))
                 });
                 if updated {
                     self.touch_in_flight();

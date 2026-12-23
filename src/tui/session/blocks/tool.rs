@@ -57,6 +57,11 @@ pub enum ToolMessage {
     /// the diff before any post-write diagnostics wait): show it now, with
     /// the live diagnostics column refreshing as the server publishes.
     FileChange(FileChange),
+    /// The running call is blocked waiting on something external (e.g. the
+    /// language server publishing diagnostics for a file it just wrote):
+    /// show a spinner row at the bottom of the block naming what it waits
+    /// for. The finish and the kill clear it.
+    Waiting(String),
     Finish {
         ok: bool,
         output: String,
@@ -96,6 +101,9 @@ pub struct ToolBlock {
     /// control, independent of the body's `expanded`.
     title_expanded: bool,
     file_change: Option<FileChange>,
+    /// What the running call is blocked waiting on, shown as a spinner row at
+    /// the bottom of the block while it is set (`None` when not waiting).
+    waiting_for: Option<String>,
     started_at: Option<Instant>,
     duration_ms: u64,
     /// Bumped whenever output, stderr, status, or expansion change: the key
@@ -131,6 +139,7 @@ impl ToolBlock {
             code_expanded: true,
             title_expanded: false,
             file_change: None,
+            waiting_for: None,
             started_at: Some(Instant::now()),
             duration_ms: 0,
             body_rev: 0,
@@ -166,6 +175,7 @@ impl ToolBlock {
             code_expanded: true,
             title_expanded: false,
             file_change: record.file_change.clone(),
+            waiting_for: None,
             started_at: None,
             duration_ms: record.duration_ms,
             body_rev: 0,
@@ -395,6 +405,10 @@ impl ToolBlock {
         if let Some(change) = &self.file_change {
             est.tool_rows += file_change_row_est(change);
         }
+        // The bottom waiting row a blocked running call shows.
+        if self.is_running() && self.waiting_for.is_some() {
+            est.tool_rows += 1;
+        }
         est
     }
 
@@ -428,6 +442,14 @@ impl ToolBlock {
                 self.body_rev += 1;
                 true
             }
+            ToolMessage::Waiting(waiting_for) => {
+                if !self.is_active() || self.waiting_for.as_deref() == Some(waiting_for.as_str()) {
+                    return false;
+                }
+                self.waiting_for = Some(waiting_for);
+                self.body_rev += 1;
+                true
+            }
             ToolMessage::Finish {
                 ok,
                 output,
@@ -442,6 +464,7 @@ impl ToolBlock {
                 self.output = output;
                 self.stderr = stderr;
                 self.file_change = file_change;
+                self.waiting_for = None;
                 self.started_at = None;
                 self.duration_ms = duration_ms;
                 self.expanded = self.status != ToolStatus::Killed
@@ -470,6 +493,7 @@ impl ToolBlock {
                     return false;
                 }
                 self.status = ToolStatus::Killed;
+                self.waiting_for = None;
                 self.duration_ms = self
                     .started_at
                     .take()
@@ -489,6 +513,9 @@ impl ToolBlock {
         chunks.extend(body.iter().cloned());
         if self.shows_elapsed_row() {
             chunks.push(BodyChunk::fixed(vec![elapsed_line(self)]));
+        }
+        if let Some(line) = waiting_line(self) {
+            chunks.push(BodyChunk::fixed(vec![line]));
         }
         Segment {
             chunks,
@@ -1056,6 +1083,24 @@ fn elapsed_line(tool: &ToolBlock) -> Line<'static> {
                 .italic(),
         ])
     }
+}
+
+/// The bottom status row of a running call blocked on something external —
+/// `⠋ Waiting for LSP diagnostics…` — with its own spinner. Kept outside the
+/// cached body so it animates like the header; `None` once the call is not
+/// running or no longer waiting.
+fn waiting_line(tool: &ToolBlock) -> Option<Line<'static>> {
+    if !tool.is_running() {
+        return None;
+    }
+    let waiting_for = tool.waiting_for.as_deref()?;
+    Some(Line::from(vec![
+        Span::raw("  "),
+        spinner::spinner(),
+        Span::raw(format!(" Waiting for {waiting_for}…"))
+            .fg(theme::text_muted())
+            .italic(),
+    ]))
 }
 
 fn push_question_block_lines(body: &mut BodyBuilder, tool: &ToolBlock) {
@@ -1651,6 +1696,54 @@ mod tests {
             })),
             "a change arriving after the finish is ignored"
         );
+    }
+
+    /// A running call blocked on something external (the language server
+    /// publishing diagnostics for a file it just wrote) shows a spinner row
+    /// naming the wait at the bottom of its block; the finish and the kill
+    /// both clear it, and a duplicate wait is a no-op.
+    #[test]
+    fn a_running_block_shows_what_it_is_waiting_for() {
+        let env = ChatEnv {
+            rev: 0,
+            lsp_diagnostics: &BTreeMap::new(),
+            media: crate::tui::session::media::shared_test_store(),
+        };
+        let mut block = ToolBlock::new("edit_file", r#"{"path":"src/main.rs"}"#.to_string(), None);
+        assert!(
+            !block_text(&block, &env).contains("Waiting for"),
+            "a running call that is not blocked shows no wait row"
+        );
+        assert!(block.update(ToolMessage::Waiting("LSP diagnostics".into())));
+        let text = block_text(&block, &env);
+        assert!(text.ends_with("Waiting for LSP diagnostics…"), "{text}");
+        assert!(block.is_running(), "waiting is not a status change");
+        assert!(
+            !block.update(ToolMessage::Waiting("LSP diagnostics".into())),
+            "the same wait again is a no-op"
+        );
+
+        // A waiting call that is finished drops the row: the elapsed/taken
+        // meta row is the bottom again.
+        let mut finished = block;
+        finished.update(ToolMessage::Finish {
+            ok: true,
+            output: String::new(),
+            stderr: String::new(),
+            file_change: None,
+            duration_ms: 10,
+        });
+        assert!(!block_text(&finished, &env).contains("Waiting for"));
+        assert!(
+            !finished.update(ToolMessage::Waiting("LSP diagnostics".into())),
+            "a finish drops a straggler wait"
+        );
+
+        // A waiting call that is cut clears the row too.
+        let mut cut = ToolBlock::new("edit_file", r#"{"path":"src/main.rs"}"#.to_string(), None);
+        assert!(cut.update(ToolMessage::Waiting("LSP diagnostics".into())));
+        assert!(cut.update(ToolMessage::Kill));
+        assert!(!block_text(&cut, &env).contains("Waiting for"));
     }
 
     #[test]

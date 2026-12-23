@@ -92,6 +92,13 @@ pub enum SubagentMessage {
         call_id: Option<String>,
         file_change: FileChange,
     },
+    /// One of the subagent's running tools is blocked waiting on something
+    /// external: its block shows what it is waiting for until it finishes.
+    ToolWaiting {
+        tool: String,
+        call_id: Option<String>,
+        waiting_for: String,
+    },
     /// The spawn answered: `ok` with the report as the main agent's tool
     /// result.
     Finish { ok: bool, duration_ms: u64 },
@@ -292,6 +299,19 @@ impl SubagentBlock {
             } => {
                 let applied = with_inner_tool(&mut self.chat, &tool, call_id.as_deref(), |block| {
                     block.update(ToolMessage::FileChange(file_change))
+                });
+                if applied {
+                    self.rev += 1;
+                }
+                applied
+            }
+            SubagentMessage::ToolWaiting {
+                tool,
+                call_id,
+                waiting_for,
+            } => {
+                let applied = with_inner_tool(&mut self.chat, &tool, call_id.as_deref(), |block| {
+                    block.update(ToolMessage::Waiting(waiting_for))
                 });
                 if applied {
                     self.rev += 1;

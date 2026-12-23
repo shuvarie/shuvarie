@@ -1963,6 +1963,19 @@ impl App {
                     file_change,
                 },
             ))),
+            CoreEvent::ToolWaiting {
+                tool,
+                parent,
+                call_id,
+                waiting_for,
+            } => Some(AppMessage::Session(SessionMessage::Chat(
+                ChatMessage::ToolWaiting {
+                    tool,
+                    parent,
+                    call_id: Some(call_id),
+                    waiting_for,
+                },
+            ))),
             CoreEvent::BashStarted { id, command } => Some(AppMessage::Session(
                 SessionMessage::Bash(BashMessage::Started { id, command }),
             )),

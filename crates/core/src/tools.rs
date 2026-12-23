@@ -182,37 +182,48 @@ impl FileLocks {
     }
 }
 
-/// One file change a tool made, streamed to the core task the moment the write
-/// lands — before the call returns. The edit tools may still wait (bounded)
+/// One progress report a running tool streams to the core task the moment it
+/// happens — before the call returns. The edit tools may still wait (bounded)
 /// for the language server's diagnostics after writing; streaming the change
 /// lets the TUI show the diff right away instead of holding it behind that
-/// wait.
+/// wait, and streaming the wait lets its block show what the call is blocked
+/// on.
+#[derive(Debug, Clone)]
+pub enum ToolProgress {
+    /// The call wrote its change.
+    FileChange(FileChange),
+    /// The call is blocked waiting on something external, named by the
+    /// string (e.g. `LSP diagnostics`).
+    Waiting(String),
+}
+
+/// One [`ToolProgress`] report, tagged with the call it belongs to.
 #[derive(Clone)]
-pub struct FileChangeChunk {
-    /// The subagent spawn the change happened under (`None` for the main
+pub struct ToolProgressChunk {
+    /// The subagent spawn the progress happened under (`None` for the main
     /// agent's own calls).
     pub parent: Option<String>,
     /// The agent-facing tool name (the fallback block match, and the name the
-    /// core reports the change under).
+    /// core reports the progress under).
     pub tool: String,
-    /// The provider call id that ties the change to its own block while the
+    /// The provider call id that ties the progress to its own block while the
     /// call is still running.
     pub call_id: String,
-    pub file_change: FileChange,
+    pub progress: ToolProgress,
 }
 
-/// Bounded channel sender carrying live file changes from the edit tools to
-/// the core task, mirroring [`ShellOutputTx`] for shell output. Each clone is
-/// tagged with the owning subagent spawn so a subagent's change lands in its
-/// own block.
+/// Bounded channel sender carrying live tool progress (file changes, waits)
+/// from the tools to the core task, mirroring [`ShellOutputTx`] for shell
+/// output. Each clone is tagged with the owning subagent spawn so a
+/// subagent's progress lands in its own block.
 #[derive(Clone)]
-pub struct FileChangeTx {
-    tx: tokio::sync::mpsc::Sender<FileChangeChunk>,
+pub struct ToolProgressTx {
+    tx: tokio::sync::mpsc::Sender<ToolProgressChunk>,
     parent: Option<String>,
 }
 
-impl FileChangeTx {
-    pub fn new(tx: tokio::sync::mpsc::Sender<FileChangeChunk>) -> Self {
+impl ToolProgressTx {
+    pub fn new(tx: tokio::sync::mpsc::Sender<ToolProgressChunk>) -> Self {
         Self { tx, parent: None }
     }
 
@@ -224,13 +235,29 @@ impl FileChangeTx {
         }
     }
 
-    /// Report a change for the call `ctx` serves. A call outside rig's
-    /// dispatch (a codemode script's nested call, a direct test call) carries
-    /// no call id and has no block of its own to draw the change in, so it
-    /// reports nothing; the final tool result still carries the change.
-    /// Delivery never blocks the tool: a full channel (the core task wedged)
-    /// drops the early update rather than stalling the write.
-    pub(crate) fn report(&self, tool: &str, ctx: &ToolContext, file_change: FileChange) {
+    /// Report a change for the call `ctx` serves.
+    pub(crate) fn report_file_change(
+        &self,
+        tool: &str,
+        ctx: &ToolContext,
+        file_change: FileChange,
+    ) {
+        self.send(tool, ctx, ToolProgress::FileChange(file_change));
+    }
+
+    /// Report that the call `ctx` serves is blocked waiting for
+    /// `waiting_for`, so its block can show what it is waiting on.
+    pub(crate) fn report_waiting(&self, tool: &str, ctx: &ToolContext, waiting_for: &str) {
+        self.send(tool, ctx, ToolProgress::Waiting(waiting_for.to_string()));
+    }
+
+    /// A call outside rig's dispatch (a codemode script's nested call, a
+    /// direct test call) carries no call id and has no block of its own to
+    /// draw the progress in, so it reports nothing; the final tool result
+    /// still carries the change. Delivery never blocks the tool: a full
+    /// channel (the core task wedged) drops the update rather than stalling
+    /// the write.
+    fn send(&self, tool: &str, ctx: &ToolContext, progress: ToolProgress) {
         let Some(call_id) = ctx
             .get::<shuvarie_llm::CallId>()
             .ok()
@@ -239,11 +266,11 @@ impl FileChangeTx {
         else {
             return;
         };
-        let _ = self.tx.try_send(FileChangeChunk {
+        let _ = self.tx.try_send(ToolProgressChunk {
             parent: self.parent.clone(),
             tool: tool.to_string(),
             call_id,
-            file_change,
+            progress,
         });
     }
 }
@@ -330,7 +357,7 @@ pub(crate) fn compute_diff(old: &str, new: &str) -> Vec<DiffLine> {
 pub fn all_tools(
     lsp: SharedManager,
     locks: FileLocks,
-    file_changes: FileChangeTx,
+    progress: ToolProgressTx,
     read_cache: ReadCache,
     max_output_chars: usize,
     max_output_bytes: usize,
@@ -369,15 +396,14 @@ pub fn all_tools(
     }));
     tools.extend(scene_tool("write_file", scene, &access, true, |access| {
         WriteFile::new(read_cache.clone(), Some(lsp.clone()), locks.clone(), access)
-            .with_file_changes(file_changes.clone())
+            .with_progress(progress.clone())
     }));
     tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
-        EditFile::new(Some(lsp.clone()), locks.clone(), access)
-            .with_file_changes(file_changes.clone())
+        EditFile::new(Some(lsp.clone()), locks.clone(), access).with_progress(progress.clone())
     }));
     tools.extend(scene_tool("apply_patch", scene, &access, true, |access| {
         crate::apply_patch::ApplyPatch::new(Some(lsp.clone()), locks.clone(), access)
-            .with_file_changes(file_changes.clone())
+            .with_progress(progress.clone())
     }));
     tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
         DeleteFile::new(locks.clone(), access)
@@ -498,7 +524,7 @@ pub fn all_tools(
 pub fn subagent_tools(
     lsp: SharedManager,
     locks: FileLocks,
-    file_changes: FileChangeTx,
+    progress: ToolProgressTx,
     max_output_chars: usize,
     max_output_bytes: usize,
     access: Access,
@@ -525,15 +551,14 @@ pub fn subagent_tools(
     }));
     tools.extend(scene_tool("write_file", scene, &access, true, |access| {
         WriteFile::new(read_cache.clone(), Some(lsp.clone()), locks.clone(), access)
-            .with_file_changes(file_changes.clone())
+            .with_progress(progress.clone())
     }));
     tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
-        EditFile::new(Some(lsp.clone()), locks.clone(), access)
-            .with_file_changes(file_changes.clone())
+        EditFile::new(Some(lsp.clone()), locks.clone(), access).with_progress(progress.clone())
     }));
     tools.extend(scene_tool("apply_patch", scene, &access, true, |access| {
         crate::apply_patch::ApplyPatch::new(Some(lsp.clone()), locks.clone(), access)
-            .with_file_changes(file_changes.clone())
+            .with_progress(progress.clone())
     }));
     tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
         DeleteFile::new(locks.clone(), access)
@@ -610,7 +635,7 @@ mod tests {
     ) -> Vec<String> {
         let (question_tx, _question_rx) = tokio::sync::mpsc::channel(1);
         let (shell_tx, _shell_rx) = tokio::sync::mpsc::channel(1);
-        let (file_change_tx, _file_change_rx) = tokio::sync::mpsc::channel(1);
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::channel(1);
         let lsp = std::sync::Arc::new(tokio::sync::Mutex::new(shuvarie_lsp::LspManager::new(
             std::path::PathBuf::from("."),
             false,
@@ -619,7 +644,7 @@ mod tests {
         all_tools(
             lsp,
             FileLocks::new(),
-            FileChangeTx::new(file_change_tx),
+            ToolProgressTx::new(progress_tx),
             ReadCache::new(),
             100,
             100,

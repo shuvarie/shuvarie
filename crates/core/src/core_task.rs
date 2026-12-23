@@ -231,6 +231,7 @@ fn shows_progress(item: &shuvarie_llm::StreamItem) -> bool {
         shuvarie_llm::StreamItem::ToolStart { .. }
         | shuvarie_llm::StreamItem::ToolResult { .. }
         | shuvarie_llm::StreamItem::ToolFileChange { .. }
+        | shuvarie_llm::StreamItem::ToolWaiting { .. }
         | shuvarie_llm::StreamItem::SubagentStart { .. }
         | shuvarie_llm::StreamItem::ShellOutput { .. }
         | shuvarie_llm::StreamItem::Usage { .. }
@@ -3367,9 +3368,9 @@ impl CoreCtx {
         let passphrase_gate =
             (!self.headless).then(|| PassphraseGate::new(self.passphrase_tx.clone()).tagged(id));
         let (shell_tx, shell_rx) = tokio::sync::mpsc::channel::<crate::tools::ShellChunk>(64);
-        let (file_change_tx, file_change_rx) =
-            tokio::sync::mpsc::channel::<crate::tools::FileChangeChunk>(64);
-        let file_changes = crate::tools::FileChangeTx::new(file_change_tx);
+        let (progress_tx, progress_rx) =
+            tokio::sync::mpsc::channel::<crate::tools::ToolProgressChunk>(64);
+        let progress = crate::tools::ToolProgressTx::new(progress_tx);
         let file_locks = crate::tools::FileLocks::new();
         let tool_scene = scene.tools();
         let mcp_roster = {
@@ -3419,7 +3420,7 @@ impl CoreCtx {
         let tools = crate::tools::all_tools(
             self.lsp.clone(),
             file_locks.clone(),
-            file_changes.clone(),
+            progress.clone(),
             crate::tools::ReadCache::new(),
             self.max_output_chars,
             self.max_output_bytes,
@@ -3458,7 +3459,7 @@ impl CoreCtx {
             &model,
             self.lsp.clone(),
             file_locks,
-            file_changes,
+            progress,
             self.worker_turns,
             self.max_output_chars,
             self.max_output_bytes,
@@ -3497,7 +3498,7 @@ impl CoreCtx {
             )
             .await;
         let flow = controlled.control;
-        let stream = merge_turn_channels(controlled.stream, shell_rx, file_change_rx);
+        let stream = merge_turn_channels(controlled.stream, shell_rx, progress_rx);
         let tx = self.event_tx.clone();
         let task = tokio::spawn(async move {
             stream_side_question_to_events(id, stream, tx, tool_concurrency, side_cut).await;
@@ -3928,9 +3929,9 @@ impl CoreCtx {
         let passphrase_gate =
             (!self.headless).then(|| PassphraseGate::new(self.passphrase_tx.clone()));
         let (shell_tx, shell_rx) = tokio::sync::mpsc::channel::<crate::tools::ShellChunk>(64);
-        let (file_change_tx, file_change_rx) =
-            tokio::sync::mpsc::channel::<crate::tools::FileChangeChunk>(64);
-        let file_changes = crate::tools::FileChangeTx::new(file_change_tx);
+        let (progress_tx, progress_rx) =
+            tokio::sync::mpsc::channel::<crate::tools::ToolProgressChunk>(64);
+        let progress = crate::tools::ToolProgressTx::new(progress_tx);
         let file_locks = crate::tools::FileLocks::new();
         let tool_scene = scene.tools();
         // Connect the configured MCP servers before the roster is built so
@@ -3995,7 +3996,7 @@ impl CoreCtx {
         let tools = crate::tools::all_tools(
             self.lsp.clone(),
             file_locks.clone(),
-            file_changes.clone(),
+            progress.clone(),
             crate::tools::ReadCache::new(),
             self.max_output_chars,
             self.max_output_bytes,
@@ -4066,7 +4067,7 @@ impl CoreCtx {
             &model,
             self.lsp.clone(),
             file_locks,
-            file_changes,
+            progress,
             self.worker_turns,
             self.max_output_chars,
             self.max_output_bytes,
@@ -4125,7 +4126,7 @@ impl CoreCtx {
         // the agent's own items, so a chunk is always processed after its call's
         // `ToolStart` (the sub-streams poll after the agent stream) and resolves
         // to its own call id in the stream loop.
-        let stream = merge_turn_channels(controlled.stream, shell_rx, file_change_rx);
+        let stream = merge_turn_channels(controlled.stream, shell_rx, progress_rx);
         let tx = self.event_tx.clone();
         let session_shared = s.clone();
         let client_shared = client.clone();
@@ -4634,7 +4635,7 @@ fn args_command(args_json: &str) -> Option<String> {
 fn merge_turn_channels(
     stream: shuvarie_llm::StreamStream,
     shell_rx: tokio::sync::mpsc::Receiver<crate::tools::ShellChunk>,
-    file_change_rx: tokio::sync::mpsc::Receiver<crate::tools::FileChangeChunk>,
+    progress_rx: tokio::sync::mpsc::Receiver<crate::tools::ToolProgressChunk>,
 ) -> shuvarie_llm::StreamStream {
     let chunks = futures_util::stream::unfold(shell_rx, |mut rx| async move {
         let chunk = rx.recv().await?;
@@ -4648,25 +4649,36 @@ fn merge_turn_channels(
             rx,
         ))
     });
-    // A file change a tool made, delivered the moment the write lands so the
-    // TUI shows the diff while the tool may still be waiting on the language
-    // server for diagnostics.
-    let changes = futures_util::stream::unfold(file_change_rx, |mut rx| async move {
+    // A tool's progress reports, delivered the moment they happen: the file
+    // change so the TUI shows the diff while the tool may still be waiting on
+    // the language server for diagnostics, and the wait itself so the block
+    // can say what it is blocked on.
+    let updates = futures_util::stream::unfold(progress_rx, |mut rx| async move {
         let chunk = rx.recv().await?;
-        Some((
-            shuvarie_llm::StreamItem::ToolFileChange {
-                tool: chunk.tool,
-                parent: chunk.parent,
-                call_id: chunk.call_id,
-                file_change: chunk.file_change,
-            },
-            rx,
-        ))
+        let item = match chunk.progress {
+            crate::tools::ToolProgress::FileChange(file_change) => {
+                shuvarie_llm::StreamItem::ToolFileChange {
+                    tool: chunk.tool,
+                    parent: chunk.parent,
+                    call_id: chunk.call_id,
+                    file_change,
+                }
+            }
+            crate::tools::ToolProgress::Waiting(waiting_for) => {
+                shuvarie_llm::StreamItem::ToolWaiting {
+                    tool: chunk.tool,
+                    parent: chunk.parent,
+                    call_id: chunk.call_id,
+                    waiting_for,
+                }
+            }
+        };
+        Some((item, rx))
     });
     Box::pin(futures_util::stream::select_all([
         stream,
         Box::pin(chunks),
-        Box::pin(changes),
+        Box::pin(updates),
     ]))
 }
 
@@ -4929,6 +4941,24 @@ async fn stream_side_question_to_events(
                             parent,
                             call_id,
                             file_change,
+                        },
+                    })
+                    .await;
+            }
+            shuvarie_llm::StreamItem::ToolWaiting {
+                tool,
+                parent,
+                call_id,
+                waiting_for,
+            } => {
+                let _ = event_tx
+                    .send(Event::SideQuestion {
+                        id,
+                        event: SideQuestionEvent::ToolWaiting {
+                            tool,
+                            parent,
+                            call_id,
+                            waiting_for,
                         },
                     })
                     .await;
@@ -5668,6 +5698,24 @@ async fn stream_stream_to_events(
                         parent,
                         call_id,
                         file_change,
+                    })
+                    .await;
+            }
+            shuvarie_llm::StreamItem::ToolWaiting {
+                tool,
+                parent,
+                call_id,
+                waiting_for,
+            } => {
+                // The call is blocked on something external (the language
+                // server publishing diagnostics): let its block show what it
+                // is waiting for until the result arrives.
+                let _ = event_tx
+                    .send(Event::ToolWaiting {
+                        tool,
+                        parent,
+                        call_id,
+                        waiting_for,
                     })
                     .await;
             }

@@ -111,6 +111,15 @@ pub enum Event {
         call_id: String,
         file_change: FileChange,
     },
+    /// A still-running tool is blocked waiting on something external — e.g.
+    /// the language server publishing diagnostics for a file it just edited —
+    /// so the block can show what it is waiting on at its bottom.
+    ToolWaiting {
+        tool: String,
+        parent: Option<String>,
+        call_id: String,
+        waiting_for: String,
+    },
     /// A bash-mode (`!`) command started running; display-only, never
     /// persisted or sent to the model. `id` routes the follow-up events.
     BashStarted {
@@ -568,6 +577,12 @@ pub enum SideQuestionEvent {
         parent: Option<String>,
         call_id: String,
         file_change: FileChange,
+    },
+    ToolWaiting {
+        tool: String,
+        parent: Option<String>,
+        call_id: String,
+        waiting_for: String,
     },
     SubagentStarted {
         instruction: String,

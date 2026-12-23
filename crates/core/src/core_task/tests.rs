@@ -3224,7 +3224,7 @@ async fn merged_turn_channels_follow_their_tool_start() {
         }]));
     // No file change is streamed: drop the sender so the change sub-stream
     // ends and `select_all` can finish once the other channels drain.
-    let (change_tx, change_rx) = tokio::sync::mpsc::channel::<crate::tools::FileChangeChunk>(4);
+    let (change_tx, change_rx) = tokio::sync::mpsc::channel::<crate::tools::ToolProgressChunk>(4);
     drop(change_tx);
     let merged = merge_turn_channels(llm, chunk_rx, change_rx);
 
