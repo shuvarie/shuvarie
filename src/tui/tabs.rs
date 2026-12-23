@@ -133,7 +133,7 @@ pub fn tab_label(screen: Option<&SessionScreen>, root: &Path) -> String {
 /// whether it is the tab being shown.
 pub struct TabBarEntry {
     /// The tab's position in the strip, 0-based; rendered 1-based, because that
-    /// is what `Alt+<n>` takes.
+    /// is what `Ctrl+<n>` takes.
     pub position: usize,
     pub label: String,
     pub busy: bool,

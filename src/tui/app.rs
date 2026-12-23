@@ -142,7 +142,7 @@ pub enum AppMessage {
     CycleTab {
         forward: bool,
     },
-    /// Show the tab at this position in the strip (`Alt+1` … `Alt+9`).
+    /// Show the tab at this position in the strip (`Ctrl+1` … `Ctrl+9`).
     GotoTab {
         position: usize,
     },
@@ -1712,6 +1712,16 @@ impl App {
                             if ctrl(&key) && key.code == KeyCode::Char('c') {
                                 return Some(AppMessage::RequestQuit);
                             }
+                            // Tabs: `Ctrl+<digit>` jumps by position, `Alt+←/→`
+                            // cycles, exactly as on a session tab.
+                            if ctrl(&key)
+                                && self.tabs.len() > 1
+                                && let KeyCode::Char(digit @ '1'..='9') = key.code
+                            {
+                                return Some(AppMessage::GotoTab {
+                                    position: usize::from(digit as u8 - b'1'),
+                                });
+                            }
                             if alt(&key) && self.tabs.len() > 1 {
                                 match key.code {
                                     KeyCode::Left => {
@@ -1719,11 +1729,6 @@ impl App {
                                     }
                                     KeyCode::Right => {
                                         return Some(AppMessage::CycleTab { forward: true });
-                                    }
-                                    KeyCode::Char(digit @ '1'..='9') => {
-                                        return Some(AppMessage::GotoTab {
-                                            position: usize::from(digit as u8 - b'1'),
-                                        });
                                     }
                                     _ => {}
                                 }
@@ -1781,7 +1786,7 @@ impl App {
                                 return Some(AppMessage::CycleTab { forward: true });
                             }
                             KeyCode::Char(digit @ '1'..='9')
-                                if alt(&key) && self.tabs.len() > 1 =>
+                                if ctrl(&key) && self.tabs.len() > 1 =>
                             {
                                 return Some(AppMessage::GotoTab {
                                     position: usize::from(digit as u8 - b'1'),
@@ -7839,7 +7844,7 @@ mod tests {
 
         app.update(AppMessage::GotoTab { position: 1 });
         assert_eq!(app.active_index(), 1);
-        // Out of range is a no-op rather than a panic: `Alt+9` on a three-tab
+        // Out of range is a no-op rather than a panic: `Ctrl+9` on a three-tab
         // strip lands nowhere.
         app.update(AppMessage::GotoTab { position: 8 });
         assert_eq!(app.active_index(), 1);
@@ -7883,7 +7888,12 @@ mod tests {
     fn the_tab_keys_are_free_when_a_single_tab_is_open() {
         let (app, _receivers) = app_with_tabs(1);
         for code in [KeyCode::Left, KeyCode::Right, KeyCode::Char('2')] {
-            let key = termina::event::KeyEvent::new(code, Modifiers::ALT);
+            let modifiers = if matches!(code, KeyCode::Char(_)) {
+                Modifiers::CONTROL
+            } else {
+                Modifiers::ALT
+            };
+            let key = termina::event::KeyEvent::new(code, modifiers);
             assert!(
                 !matches!(
                     app.map_event(Event::Terminal(TermEvent::Key(key))),
@@ -8287,33 +8297,47 @@ mod tests {
     }
 
     #[test]
-    fn alt_arrows_cycle_and_alt_digits_jump() {
+    fn alt_arrows_cycle_and_ctrl_digits_jump() {
         let (app, _receivers) = app_with_tabs(3);
-        let key = |code| {
+        let alt = |code| {
             Event::Terminal(TermEvent::Key(termina::event::KeyEvent::new(
                 code,
                 Modifiers::ALT,
             )))
         };
+        let ctrl = |code| {
+            Event::Terminal(TermEvent::Key(termina::event::KeyEvent::new(
+                code,
+                Modifiers::CONTROL,
+            )))
+        };
 
         assert!(matches!(
-            app.map_event(key(KeyCode::Right)),
+            app.map_event(alt(KeyCode::Right)),
             Some(AppMessage::CycleTab { forward: true })
         ));
         assert!(matches!(
-            app.map_event(key(KeyCode::Left)),
+            app.map_event(alt(KeyCode::Left)),
             Some(AppMessage::CycleTab { forward: false })
         ));
         assert!(matches!(
-            app.map_event(key(KeyCode::Char('3'))),
+            app.map_event(ctrl(KeyCode::Char('3'))),
             Some(AppMessage::GotoTab { position: 2 })
         ));
         // A digit with no tab behind it still maps; the update is what ignores
         // it, so the key never falls through to the composer and gets typed.
         assert!(matches!(
-            app.map_event(key(KeyCode::Char('9'))),
+            app.map_event(ctrl(KeyCode::Char('9'))),
             Some(AppMessage::GotoTab { position: 8 })
         ));
+        // `Alt+<digit>` no longer jumps: that chord belongs to the composer.
+        assert!(
+            !matches!(
+                app.map_event(alt(KeyCode::Char('3'))),
+                Some(AppMessage::GotoTab { .. })
+            ),
+            "Alt+digit is not a tab key"
+        );
         // The plain digit is text.
         assert!(matches!(
             app.map_event(Event::Terminal(TermEvent::Key(
@@ -8707,6 +8731,15 @@ mod tests {
         app.update(msg);
         assert_eq!(app.active, main_tab);
         assert_ne!(app.active, side_tab);
+
+        // And `Ctrl+<digit>` jumps by position from a side tab too.
+        let ctrl_2 = termina::event::KeyEvent::new(KeyCode::Char('2'), Modifiers::CONTROL);
+        let msg = app
+            .map_event(Event::Terminal(TermEvent::Key(ctrl_2)))
+            .expect("Ctrl+2 maps while on a side tab");
+        assert!(matches!(msg, AppMessage::GotoTab { position: 1 }));
+        app.update(msg);
+        assert_eq!(app.active, side_tab);
     }
 
     /// Closing the main session tab while its side questions are open takes

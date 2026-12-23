@@ -254,7 +254,7 @@ fill reaches the screen rather than only the span. When the strip does not fit, 
 `…`. A bar that dropped the tab you are looking at would be worse than no bar, and a bar anchored at
 the start would do exactly that as soon as you moved past its width.
 
-Keys: `Alt+Left` / `Alt+Right` cycle with wrap, `Alt+1` … `Alt+9` jump. All of them are gated on
+Keys: `Alt+Left` / `Alt+Right` cycle with wrap, `Ctrl+1` … `Ctrl+9` jump. All of them are gated on
 `tabs.len() > 1`, so with a single tab every chord the composer had before tabs is still the
 composer's — including `Alt+Left` / `Alt+Right`, which no longer have a tab to move to.
 

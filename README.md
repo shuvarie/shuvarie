@@ -29,7 +29,7 @@
 - **Rule by the code of chivalry** — every tool call passes the permission wards: allowed, denied, or brought before your seat.
 - **Swear oaths (scenes)** — each scene bundles a system prelude, hooks, and a tool roster in KDL; `Ctrl+Alt+←`/`Ctrl+Alt+→` cycle them, `/scene` picks one. Built-in oaths: **Advisor** (read-only advice and planning), **Reviewer** (read-only review), and **Orchestrator** (delegates subtasks to subagents, then verifies and integrates).
 - **Gather a party** — one `subagent` tool: the main agent writes the brief, spawns as many subagents as the task needs (several in one reply ride out together), and each is a single block on the chat whose own conversation opens in a right-hand drawer (`Ctrl+O`, Enter, or a click; `Esc` closes it).
-- **Ride several quests at once (tabs)** — each tab is its own knight in its own keep: `/newtab [path]`, `/closetab`, `Alt+←`/`Alt+→`, `Alt+1…9`.
+- **Ride several quests at once (tabs)** — each tab is its own knight in its own keep: `/newtab [path]`, `/closetab`, `Alt+←`/`Alt+→`, `Ctrl+1…9`.
 - **Walk the threads of fate** — `/tree` walks, forks, and prunes the turn tree; `/undo` and `/replay` ride the roads not taken. No file is ever reverted.
 - **Employ scribes of Candlekeep** — the elder scrolls are condensed into a summary while the recent past stays verbatim.
 - **Fill the spellbook (skills)** — `SKILL.md` scrolls in `.agents/skills` are found, validated, shelved in the sidebar, and cast with `/skill:<name>`.
@@ -132,6 +132,6 @@ The whole hall can be sworn at once: `/scan-providers` reads every variable the 
 - `/export [path]` — have this quest's chronicle scribed to JSON
 - `/reload` — re-read the scrolls and spellbooks without leaving the saddle
 - `/skill:<name> [args]` — cast a learned spell
-- `/newtab [path]`, `/closetab` — summon another knight in another keep, or send one home; `Alt+←`/`Alt+→` and `Alt+1…9` ride between them
+- `/newtab [path]`, `/closetab` — summon another knight in another keep, or send one home; `Alt+←`/`Alt+→` and `Ctrl+1…9` ride between them
 
 > The wards are set, the pact is sworn, the dice are cast. Ride forth, True Soul — the dungeon awaits. ⚔️
