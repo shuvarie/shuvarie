@@ -6090,6 +6090,22 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn typed_exit_is_typed_quit() {
+        let (mut app, _receivers) = app_with_tabs(2);
+        app.session.input.buffer.set("/exit");
+        let effect = app.update(AppMessage::Session(SessionMessage::Text(
+            TextAreaMessage::Submit,
+        )));
+        assert!(effect.is_none(), "the slash command only raises the prompt");
+        assert!(app.confirm_quit.open, "`/exit` asks like `/quit`");
+        assert!(matches!(app.overlay, Overlay::ConfirmQuit));
+        assert!(matches!(
+            app.update(AppMessage::ConfirmQuit),
+            Some(AppEffect::Quit)
+        ));
+    }
+
     fn live_model(id: &str) -> Model {
         Model {
             id: id.to_string(),

@@ -137,6 +137,28 @@ impl CommandAction {
         }
     }
 
+    /// Alternate slash names this command answers to besides
+    /// [`slash_name`](Self::slash_name). They parse to the same action, but the
+    /// menu keeps showing the canonical name.
+    pub fn slash_aliases(self) -> &'static [&'static str] {
+        match self {
+            // `/exit` reads naturally next to `/quit`; the canonical name stays
+            // `quit` so the menu and the error hints keep one spelling.
+            CommandAction::Quit => &["exit"],
+            _ => &[],
+        }
+    }
+
+    /// Whether `alias` (case-insensitive) names this command, either through
+    /// its canonical slash name or one of its [`slash_aliases`](Self::slash_aliases).
+    pub fn answers_to(self, alias: &str) -> bool {
+        self.slash_name().eq_ignore_ascii_case(alias)
+            || self
+                .slash_aliases()
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(alias))
+    }
+
     /// Whether the command accepts free-form arguments after its name
     /// (e.g. `/title My title`, `/compact focus on the parser work`).
     pub fn takes_args(self) -> bool {
@@ -188,12 +210,29 @@ impl CommandRef {
         match self {
             CommandRef::Builtin(action) => action.slash_name().to_string(),
             CommandRef::Custom { name, .. } => {
-                if CommandAction::ALL.iter().any(|a| a.slash_name() == name) {
+                if CommandAction::ALL.iter().any(|a| a.answers_to(name)) {
                     format!("custom:{name}")
                 } else {
                     name.clone()
                 }
             }
+        }
+    }
+
+    /// The text the slash menu matches a query against: the alias the row
+    /// renders, plus any alternates, so typing `/exit` still finds the quit
+    /// row.
+    pub fn filter_text(&self) -> String {
+        match self {
+            CommandRef::Builtin(action) => {
+                let mut text = action.slash_name().to_string();
+                for alias in action.slash_aliases() {
+                    text.push(' ');
+                    text.push_str(alias);
+                }
+                text
+            }
+            CommandRef::Custom { .. } => self.slash_alias(),
         }
     }
 }
@@ -466,7 +505,7 @@ pub fn parse_command(text: &str) -> Option<ParsedCommand> {
     let action = CommandAction::ALL
         .iter()
         .copied()
-        .find(|a| a.slash_name().eq_ignore_ascii_case(alias))?;
+        .find(|a| a.answers_to(alias))?;
     if !args.is_empty() && !action.takes_args() {
         return None;
     }
@@ -547,7 +586,7 @@ pub fn parse_custom_invocation(text: &str) -> Option<CustomInvocation> {
     if name.is_empty() || !is_command_name(name) {
         return None;
     }
-    if !prefixed && CommandAction::ALL.iter().any(|a| a.slash_name() == name) {
+    if !prefixed && CommandAction::ALL.iter().any(|a| a.answers_to(name)) {
         return None;
     }
     Some(CustomInvocation {
@@ -658,6 +697,27 @@ mod tests {
                 action: CommandAction::Quit,
                 args: None
             })
+        );
+        // `/exit` is the quit action's alias, under either trigger and in any
+        // casing.
+        assert_eq!(
+            parse_command("/exit"),
+            Some(ParsedCommand {
+                action: CommandAction::Quit,
+                args: None
+            })
+        );
+        assert_eq!(
+            parse_command(":EXIT"),
+            Some(ParsedCommand {
+                action: CommandAction::Quit,
+                args: None
+            })
+        );
+        assert_eq!(
+            parse_command("/exit now"),
+            None,
+            "the alias takes no arguments, like `/quit`"
         );
         assert_eq!(
             parse_command("/compact"),
@@ -1034,6 +1094,16 @@ mod tests {
         // Invalid name charset: falls through to a literal send.
         assert_eq!(parse_custom_invocation("/usr/bin/ls"), None);
         assert_eq!(parse_custom_invocation("/Commit"), None);
+        // A builtin's alias is reserved too: `/exit` is the builtin quit, so a
+        // custom command of that name is only reachable as `/custom:exit`.
+        assert_eq!(parse_custom_invocation("/exit"), None);
+        assert_eq!(
+            parse_custom_invocation("/custom:exit"),
+            Some(CustomInvocation {
+                name: "exit".into(),
+                args: None
+            })
+        );
         assert_eq!(parse_custom_invocation("/skill:x"), None);
         assert_eq!(parse_custom_invocation("hello"), None);
     }
@@ -1059,6 +1129,20 @@ mod tests {
         assert_eq!(
             CommandRef::Builtin(CommandAction::OpenModelSelect).slash_alias(),
             "model"
+        );
+        // An alias is reserved the same way its canonical name is.
+        assert_eq!(
+            CommandRef::Custom {
+                name: "exit".into(),
+                model: None
+            }
+            .slash_alias(),
+            "custom:exit"
+        );
+        assert_eq!(
+            CommandRef::Builtin(CommandAction::Quit).slash_alias(),
+            "quit",
+            "an alias never displaces the canonical name"
         );
     }
 }

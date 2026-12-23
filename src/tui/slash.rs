@@ -145,7 +145,7 @@ impl SlashMenu {
     fn refilter(&mut self) {
         let query = self.query.clone();
         let new_filtered = search::filter_indices(&query, self.commands.len(), |i| {
-            self.commands[i].action.slash_alias()
+            self.commands[i].action.filter_text()
         })
         .into_iter()
         .filter(|&i| self.commands[i].available)
@@ -361,6 +361,22 @@ mod tests {
         menu.sync("/zzz");
         assert!(menu.filtered.is_empty());
         assert!(!menu.active());
+    }
+
+    #[test]
+    fn quit_is_reachable_through_its_exit_alias() {
+        let mut menu = SlashMenu::new();
+        menu.sync("/exit");
+        assert_eq!(
+            menu.selected_action(),
+            Some(CommandRef::Builtin(CommandAction::Quit)),
+            "typing the alias selects the quit row"
+        );
+        // The row still renders the canonical name, not the alias.
+        assert_eq!(
+            CommandRef::Builtin(CommandAction::Quit).slash_alias(),
+            "quit"
+        );
     }
 
     #[test]
