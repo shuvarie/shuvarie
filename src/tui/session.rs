@@ -46,6 +46,10 @@ use segment::BlockAddr;
 /// centred rule so it reads as a marker beside the content, not as text.
 const FOCUS_BAR: &str = "│";
 
+/// The header title shown until the session has one of its own; the terminal
+/// tab title falls back to it too.
+pub const NEW_SESSION_TITLE: &str = "New Session";
+
 /// The width of the left column reserved for the focus bar.
 const FOCUS_BAR_WIDTH: u16 = 1;
 
@@ -2220,7 +2224,7 @@ impl SessionScreen {
 
         let title = match &self.session_title {
             Some(t) if !t.is_empty() => t.clone(),
-            _ => "New Session".to_string(),
+            _ => NEW_SESSION_TITLE.to_string(),
         };
         let bash_mode = self.is_bash_mode();
         // The composer's focus bar column sits outside the text input; the

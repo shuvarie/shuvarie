@@ -50,7 +50,8 @@ use super::search::SearchMessage;
 use super::session::media::MediaBytes;
 use super::session::tree::{TreeEffect, TreeMessage, TreePopup};
 use super::session::{
-    BashMessage, ChatMessage, MouseKind, SessionEffect, SessionMessage, SessionScreen,
+    BashMessage, ChatMessage, MouseKind, NEW_SESSION_TITLE, SessionEffect, SessionMessage,
+    SessionScreen,
 };
 use super::session_picker::{SessionPicker, SessionPickerEffect, SessionPickerMessage};
 use super::settings::{SettingsEditor, SettingsEffect, SettingsMessage};
@@ -1451,23 +1452,11 @@ impl App {
     }
 
     /// Tab title shown by the terminal emulator: the active session title
-    /// (first line only) once a session exists, otherwise the app name with
-    /// the active provider/model when one is configured.
+    /// (first line only), or [`NEW_SESSION_TITLE`] until the session has one.
+    /// Always prefixed with the app name.
     pub fn window_title(&self) -> String {
-        if let Some(session) = self.session_title_line() {
-            return format!("Shuvarie — {session}");
-        }
-        let active = self.ctx.connections.active.as_ref();
-        let model = active.and_then(|a| a.model.as_deref());
-        let provider = active
-            .and_then(|a| self.ctx.connections.providers.get(&a.provider))
-            .map(|p| p.name.as_str());
-        match (model, provider) {
-            (Some(model), Some(provider)) => format!("Shuvarie — {model} · {provider}"),
-            (Some(model), None) => format!("Shuvarie — {model}"),
-            (None, Some(provider)) => format!("Shuvarie — {provider}"),
-            (None, None) => "Shuvarie".to_string(),
-        }
+        let title = self.session_title_line().unwrap_or(NEW_SESSION_TITLE);
+        format!("Shuvarie — {title}")
     }
 
     /// The active session's title, first line only, when it has one: the tab
@@ -5846,18 +5835,15 @@ mod tests {
     }
 
     #[test]
-    fn window_title_falls_back_to_active_provider_and_model() {
+    fn window_title_falls_back_to_new_session_title() {
         let app = app_with(connected());
-        assert_eq!(
-            app.window_title(),
-            "Shuvarie — claude-sonnet-4-5 · Anthropic"
-        );
+        assert_eq!(app.window_title(), "Shuvarie — New Session");
     }
 
     #[test]
-    fn window_title_shows_app_name_without_connections() {
+    fn window_title_falls_back_to_new_session_title_without_connections() {
         let app = app_with(Connections::default());
-        assert_eq!(app.window_title(), "Shuvarie");
+        assert_eq!(app.window_title(), "Shuvarie — New Session");
     }
 
     #[test]
@@ -5878,10 +5864,7 @@ mod tests {
     fn window_title_falls_back_when_session_title_is_blank() {
         let mut app = app_with(connected());
         app.session.session_title = Some("\n".into());
-        assert_eq!(
-            app.window_title(),
-            "Shuvarie — claude-sonnet-4-5 · Anthropic"
-        );
+        assert_eq!(app.window_title(), "Shuvarie — New Session");
     }
 
     #[test]
