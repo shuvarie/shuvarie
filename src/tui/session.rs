@@ -542,7 +542,7 @@ pub struct SessionScreen {
 
 impl SessionScreen {
     pub fn new() -> Self {
-        Self {
+        let mut screen = Self {
             mode: ScreenMode::Session,
             input: TextArea::with_max_height("Type a message", 8),
             question: QuestionUI::new(),
@@ -580,7 +580,11 @@ impl SessionScreen {
             requested_probes: Vec::new(),
             pending: Vec::new(),
             deferred_effects: Vec::new(),
-        }
+        };
+        // The composer opens focused; the paint state goes in the same way
+        // every update refreshes it.
+        screen.sync_input_style();
+        screen
     }
 
     /// A screen for a `/btw` side question's own tab: the side panel opens on
@@ -1114,7 +1118,21 @@ impl SessionScreen {
         self.sync_slash();
         let effect = self.update_effect(msg);
         self.sync_compose();
+        self.sync_input_style();
         effect
+    }
+
+    /// Push the composer's own paint state into the text area: whether it holds
+    /// focus, and whether the prompt is in bash mode. Both are derived from the
+    /// screen — the focus, and the prompt text — so they are refreshed after
+    /// every message rather than threaded through the view.
+    fn sync_input_style(&mut self) {
+        self.input.update(TextAreaMessage::SetFocused(matches!(
+            self.focus,
+            Focus::Input
+        )));
+        self.input
+            .update(TextAreaMessage::SetBashMode(self.is_bash_mode()));
     }
 
     /// Handle a composer submit: a bash-mode run, a builtin slash command, a
@@ -2321,15 +2339,10 @@ impl SessionScreen {
         } else if self.slash_guard.active() {
             self.slash_guard.view(frame, input_area);
         } else {
-            let text_color = if bash_mode {
-                theme::accent()
-            } else {
-                theme::text()
-            };
             let [bar_area, text_area] =
                 Layout::horizontal([Length(FOCUS_BAR_WIDTH), Min(0)]).areas(input_area);
             let input_focused = matches!(self.focus, Focus::Input);
-            self.input.view(frame, text_area, text_color, input_focused);
+            self.input.view(frame, text_area);
             if input_focused {
                 // The reserved column outside the text input; left blank while
                 // the composer is not focused.
@@ -4748,8 +4761,16 @@ mod tests {
     #[test]
     fn footer_shows_run_hint_in_bash_mode() {
         let mut screen = SessionScreen::new();
-        screen.input.buffer.set("!echo hi");
+        for c in "!echo hi".chars() {
+            screen.update(SessionMessage::Text(TextAreaMessage::Input(c)));
+        }
         let buf = draw(&screen, 100, 24);
+        let input = screen.input_area.get();
+        assert_eq!(
+            buf[(input.x + 3, input.y + 1)].fg,
+            theme::accent(),
+            "the prompt text takes the accent in bash mode"
+        );
         let (_, footer) = find_row(&buf, "Enter");
         assert!(footer.contains("run"), "footer: {footer:?}");
         assert!(!footer.contains("send"), "footer: {footer:?}");
@@ -5057,8 +5078,8 @@ mod tests {
             content: "hello".into(),
             attachments: Vec::new(),
         }));
-        screen.update(SessionMessage::Focus(FocusMessage::Chat));
         screen.input.buffer.set("draft");
+        screen.update(SessionMessage::Focus(FocusMessage::Chat));
         let buf = draw(&screen, 80, 24);
         let input = screen.input_area.get();
         assert_eq!(

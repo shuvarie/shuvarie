@@ -683,6 +683,8 @@ pub enum TextAreaMessage {
     MouseUp,
     Submit,
     Clear,
+    SetBashMode(bool),
+    SetFocused(bool),
 }
 
 pub enum TextAreaEffect {
@@ -700,20 +702,14 @@ pub struct TextArea {
     up_stack: Vec<String>,
     /// Drafts displaced by an up-recall, recallable with Down/Ctrl+N.
     down_stack: Vec<String>,
+    bash_mode: bool,
+    focused: bool,
 }
 
 impl TextArea {
     #[allow(dead_code)]
     pub fn new(placeholder: &'static str) -> Self {
-        Self {
-            buffer: InputBuffer::new(),
-            placeholder,
-            max_height: 8,
-            width: Cell::new(0),
-            view_area: Cell::new(Rect::default()),
-            up_stack: Vec::new(),
-            down_stack: Vec::new(),
-        }
+        Self::with_max_height(placeholder, 8)
     }
 
     pub fn with_max_height(placeholder: &'static str, max_height: u16) -> Self {
@@ -725,6 +721,8 @@ impl TextArea {
             view_area: Cell::new(Rect::default()),
             up_stack: Vec::new(),
             down_stack: Vec::new(),
+            bash_mode: false,
+            focused: false,
         }
     }
 
@@ -939,6 +937,14 @@ impl TextArea {
                 self.buffer.clear();
                 None
             }
+            TextAreaMessage::SetFocused(focused) => {
+                self.focused = focused;
+                None
+            }
+            TextAreaMessage::SetBashMode(is_bash_mode) => {
+                self.bash_mode = is_bash_mode;
+                None
+            }
         }
     }
 
@@ -1047,12 +1053,13 @@ impl TextArea {
         self.buffer.set(s);
     }
 
-    /// `text_color` recolors the buffer text — bash mode, where a submit
-    /// runs the prompt as a local shell command. Unfocused, the box, its text,
-    /// and its cursor dim and the placeholder is hidden.
-    pub fn view(&self, frame: &mut Frame<'_>, area: Rect, text_color: Color, focused: bool) {
+    /// Paints from the state [`TextAreaMessage::SetFocused`] and
+    /// [`TextAreaMessage::SetBashMode`] push in. Bash mode recolors the buffer
+    /// text, since a submit runs the prompt as a local shell command; unfocused,
+    /// the box, its text, and its cursor dim and the placeholder is hidden.
+    pub fn view(&self, frame: &mut Frame<'_>, area: Rect) {
         self.view_area.set(area);
-        let block = input_block(focused);
+        let block = input_block(self.focused);
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1061,12 +1068,21 @@ impl TextArea {
         let viewport = inner.height as usize;
         self.buffer.ensure_cursor_visible(width, viewport);
 
-        let text_color = if focused {
-            text_color
-        } else {
-            theme::text_dim()
+        let text_color = match self {
+            Self { focused: false, .. } => theme::text_dim(),
+            Self {
+                focused: true,
+                bash_mode: true,
+                ..
+            } => theme::accent(),
+            Self {
+                focused: true,
+                bash_mode: false,
+                ..
+            } => theme::text(),
         };
-        let cursor_color = if focused {
+
+        let cursor_color = if self.focused {
             theme::accent()
         } else {
             theme::text_dim()
@@ -1074,7 +1090,7 @@ impl TextArea {
 
         if self.buffer.value.is_empty() {
             let mut placeholder_line = self.buffer.cursor_line(text_color, cursor_color);
-            if focused {
+            if self.focused {
                 let ph = format!(" {}", self.placeholder);
                 placeholder_line.push_span(Span::raw(ph).fg(theme::text_muted()));
             }
@@ -1361,10 +1377,12 @@ mod tests {
 
         let mut area = TextArea::with_max_height("p", 8);
         area.set("hi");
-        for text_color in [crate::tui::theme::text(), crate::tui::theme::accent()] {
+        area.update(TextAreaMessage::SetFocused(true));
+        for (bash_mode, text_color) in [(false, theme::text()), (true, theme::accent())] {
+            area.update(TextAreaMessage::SetBashMode(bash_mode));
             let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
             terminal
-                .draw(|frame| area.view(frame, Rect::new(0, 0, 40, 5), text_color, true))
+                .draw(|frame| area.view(frame, Rect::new(0, 0, 40, 5)))
                 .unwrap();
             let buf = terminal.backend().buffer();
             let cell = &buf[(2, 1)];
@@ -1377,25 +1395,20 @@ mod tests {
     fn unfocused_view_dims_box_text_and_cursor_and_hides_placeholder() {
         use ratatui::{Terminal, backend::TestBackend};
 
-        let draw = |area: &TextArea, focused: bool| {
+        let draw = |area: &TextArea| {
             let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
             terminal
-                .draw(|frame| {
-                    area.view(
-                        frame,
-                        Rect::new(0, 0, 40, 5),
-                        crate::tui::theme::text(),
-                        focused,
-                    )
-                })
+                .draw(|frame| area.view(frame, Rect::new(0, 0, 40, 5)))
                 .unwrap();
             terminal.backend().buffer().clone()
         };
 
         let mut area = TextArea::with_max_height("Type a message", 8);
         area.set("hi");
-        let focused = draw(&area, true);
-        let unfocused = draw(&area, false);
+        area.update(TextAreaMessage::SetFocused(true));
+        let focused = draw(&area);
+        area.update(TextAreaMessage::SetFocused(false));
+        let unfocused = draw(&area);
         assert_eq!(focused[(0, 0)].bg, theme::surface());
         assert_eq!(
             unfocused[(0, 0)].bg,
@@ -1411,9 +1424,11 @@ mod tests {
         assert!(unfocused[cursor].modifier.contains(Modifier::REVERSED));
 
         // Unfocused, the empty composer hides its placeholder entirely.
-        let empty = TextArea::with_max_height("Type a message", 8);
-        let focused = draw(&empty, true);
-        let unfocused = draw(&empty, false);
+        let mut empty = TextArea::with_max_height("Type a message", 8);
+        empty.update(TextAreaMessage::SetFocused(true));
+        let focused = draw(&empty);
+        empty.update(TextAreaMessage::SetFocused(false));
+        let unfocused = draw(&empty);
         let row_text = |buf: &ratatui::buffer::Buffer| {
             (0..buf.area().width)
                 .map(|x| buf[(x, 1)].symbol().to_string())
