@@ -23,7 +23,10 @@ use crate::session::{Continuation, ResumePlan, Session};
 use crate::shell::Shell;
 use crate::tool_record::SubagentItem;
 use shuvarie_config::Config;
-use shuvarie_config::{Connections, ProviderConfig, TitleConfig, TrustGrants};
+use shuvarie_config::{
+    Category, Connections, ProviderConfig, SettingEdit, SettingsScope, SettingsSnapshot,
+    TitleConfig, TrustGrants,
+};
 
 mod steer;
 #[cfg(test)]
@@ -921,6 +924,81 @@ pub async fn run(
                             &ctx.event_tx,
                         )
                         .await;
+                    }
+                    Command::LoadSettings => {
+                        match build_settings_snapshot(
+                            &ctx.config,
+                            &ctx.workspace_root,
+                            &ctx.trust,
+                            config_path.as_deref(),
+                        ) {
+                            Ok(snapshot) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::SettingsLoaded {
+                                        snapshot: Box::new(snapshot),
+                                    })
+                                    .await;
+                            }
+                            Err(error) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::ConfigError {
+                                        error: error.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Command::ApplySettings { scope, edits } => {
+                        let saved = apply_settings_edits(
+                            config_path.as_deref(),
+                            &ctx.workspace_root,
+                            &ctx.trust,
+                            scope,
+                            &edits,
+                        );
+                        let outcome = saved.and_then(|()| {
+                            let config = load_core_config(
+                                &ctx.workspace_root,
+                                &ctx.trust,
+                                config_path.as_deref(),
+                            )?;
+                            apply_core_config(&mut ctx, config);
+                            build_settings_snapshot(
+                                &ctx.config,
+                                &ctx.workspace_root,
+                                &ctx.trust,
+                                config_path.as_deref(),
+                            )
+                        });
+                        match outcome {
+                            Ok(snapshot) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::SettingsLoaded {
+                                        snapshot: Box::new(snapshot),
+                                    })
+                                    .await;
+                            }
+                            Err(error) => {
+                                let _ = ctx
+                                    .event_tx
+                                    .send(Event::ConfigError {
+                                        error: error.to_string(),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                    Command::ReloadConfig => {
+                        if let Ok(config) = load_core_config(
+                            &ctx.workspace_root,
+                            &ctx.trust,
+                            config_path.as_deref(),
+                        ) {
+                            apply_core_config(&mut ctx, config);
+                        }
                     }
                     Command::NewSession => {
                         if stream_busy(&ctx.active_stream, &ctx.event_tx).await {
@@ -6509,6 +6587,109 @@ fn save_config_layer(path: &Path, edit: ConfigEdit<'_>) -> shuvarie_config::Resu
     let mut layer = Config::load_from(path)?;
     edit.apply(&mut layer);
     layer.save_to(path)
+}
+
+/// Reads the config chain the core is running under: the explicit `--config`
+/// file when one was given, else the trusted workspace chain over the global
+/// config.
+fn load_core_config(
+    workspace_root: &Path,
+    trust: &TrustGrants,
+    config_path: Option<&Path>,
+) -> shuvarie_config::Result<Config> {
+    match config_path {
+        Some(path) => Config::load_explicit(path),
+        None => Config::load_trusted(workspace_root, trust),
+    }
+}
+
+/// Installs a freshly loaded config and refreshes the values the core cached
+/// from it at startup.
+fn apply_core_config(ctx: &mut CoreCtx, config: Config) {
+    ctx.manager_turns = config.agent.effective_max_turns();
+    ctx.worker_turns = config.agent.effective_worker_max_turns();
+    ctx.max_output_chars = config.context.tool_output_max_chars;
+    ctx.max_output_bytes = config.context.tool_output_max_bytes;
+    ctx.config = config;
+}
+
+/// Builds the `/settings` overlay's view of the config: each layer read on its
+/// own, the merged config, the paths, and whether the local layer may be
+/// written.
+fn build_settings_snapshot(
+    effective: &Config,
+    workspace_root: &Path,
+    trust: &TrustGrants,
+    config_path: Option<&Path>,
+) -> shuvarie_config::Result<SettingsSnapshot> {
+    let explicit_config = config_path.is_some();
+    let global_path = Config::global_config_path(config_path)?;
+    let local_path = Config::local_config_path(workspace_root);
+    let global = Config::load_from(&global_path)?;
+    let local = if explicit_config {
+        Config::default()
+    } else {
+        Config::load_from(&local_path)?
+    };
+    let (local_writable, local_readonly_reason) = if explicit_config {
+        (
+            false,
+            Some("an explicit --config file is the only config layer".to_string()),
+        )
+    } else if !trust.allows(Category::Configs) {
+        (
+            false,
+            Some("this workspace's config files are not trusted".to_string()),
+        )
+    } else {
+        (true, None)
+    };
+    Ok(SettingsSnapshot {
+        global,
+        local,
+        effective: effective.clone(),
+        global_path,
+        local_path,
+        local_writable,
+        local_readonly_reason,
+        explicit_config,
+    })
+}
+
+/// Applies staged settings edits to one layer's own file. The layer is loaded
+/// by itself (never the merged chain), edited, and saved, so untouched fields
+/// keep exactly what the file already says.
+fn apply_settings_edits(
+    config_path: Option<&Path>,
+    workspace_root: &Path,
+    trust: &TrustGrants,
+    scope: SettingsScope,
+    edits: &[SettingEdit],
+) -> shuvarie_config::Result<()> {
+    let path = match scope {
+        SettingsScope::Global => Config::global_config_path(config_path)?,
+        SettingsScope::Local => {
+            if config_path.is_some() {
+                return Err(shuvarie_config::ConfigError::Setting(
+                    "an explicit --config file replaces the local config layer".to_string(),
+                ));
+            }
+            if !trust.allows(Category::Configs) {
+                return Err(shuvarie_config::ConfigError::Setting(
+                    "this workspace's config files are not trusted".to_string(),
+                ));
+            }
+            Config::local_config_path(workspace_root)
+        }
+    };
+    let mut layer = Config::load_from(&path)?;
+    for edit in edits {
+        match &edit.value {
+            Some(value) => edit.id.set(&mut layer, value)?,
+            None => edit.id.reset(&mut layer),
+        }
+    }
+    layer.save_to(&path)
 }
 
 async fn persist(

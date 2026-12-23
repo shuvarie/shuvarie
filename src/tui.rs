@@ -78,6 +78,9 @@ mod screensaver;
 mod search;
 mod session;
 mod session_picker;
+/// The `/settings` overlay: staged edits for the global and local config
+/// layers, saved with Ctrl+S.
+mod settings;
 mod sidebar;
 mod slash;
 mod spinner;

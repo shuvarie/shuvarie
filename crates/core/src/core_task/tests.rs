@@ -4647,3 +4647,131 @@ async fn stopping_a_side_question_dismisses_only_its_asks() {
     assert!(pending_passphrases.contains_key(&21));
     assert!(pending_passphrases.contains_key(&22));
 }
+
+/// `/settings` edits write the target layer's own file: the global tab edits
+/// the explicit/global file, the local tab the workspace candidate, and a
+/// default value removes the corresponding field (and its emptied section).
+#[test]
+fn settings_edits_target_one_layer_and_remove_defaults() {
+    use shuvarie_config::{CodemodeConfig, RetryConfig, SettingId, SettingValue};
+
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let global = workspace.join("global.kdl");
+    let grants = TrustGrants::all();
+
+    let edits = vec![
+        SettingEdit {
+            id: SettingId::UiFrameRate,
+            value: Some(SettingValue::Number(30)),
+        },
+        SettingEdit {
+            id: SettingId::CodemodeTimeoutMs,
+            value: Some(SettingValue::Number(5000)),
+        },
+    ];
+    apply_settings_edits(
+        Some(&global),
+        workspace,
+        &grants,
+        SettingsScope::Global,
+        &edits,
+    )
+    .unwrap();
+    let loaded = Config::load_from(&global).unwrap();
+    assert_eq!(loaded.ui.frame_rate, 30);
+    assert_eq!(loaded.codemode.timeout_ms, 5000);
+
+    // A local edit lands in the workspace's own layer and leaves the global
+    // file alone.
+    apply_settings_edits(
+        None,
+        workspace,
+        &grants,
+        SettingsScope::Local,
+        &[SettingEdit {
+            id: SettingId::RetryMaxRetries,
+            value: Some(SettingValue::Number(4)),
+        }],
+    )
+    .unwrap();
+    let local_path = Config::local_config_path(workspace);
+    let local = Config::load_from(&local_path).unwrap();
+    assert_eq!(local.retry.max_retries, 4);
+    assert_eq!(
+        Config::load_from(&global).unwrap().retry.max_retries,
+        RetryConfig::default().max_retries,
+        "the local edit left the global file untouched"
+    );
+
+    // Resetting to the default removes the field, and an emptied section goes
+    // with it.
+    apply_settings_edits(
+        Some(&global),
+        workspace,
+        &grants,
+        SettingsScope::Global,
+        &[SettingEdit {
+            id: SettingId::CodemodeTimeoutMs,
+            value: None,
+        }],
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&global).unwrap();
+    assert!(!text.contains("codemode"), "{text:?}");
+    assert_eq!(
+        Config::load_from(&global).unwrap().codemode.timeout_ms,
+        CodemodeConfig::default().timeout_ms
+    );
+}
+
+#[test]
+fn local_settings_refuse_explicit_and_untrusted_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let global = workspace.join("explicit.kdl");
+
+    let err = apply_settings_edits(
+        Some(&global),
+        workspace,
+        &TrustGrants::all(),
+        SettingsScope::Local,
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("explicit"), "{err}");
+
+    let denied = TrustGrants::from_categories([Category::Skills]);
+    let err =
+        apply_settings_edits(None, workspace, &denied, SettingsScope::Local, &[]).unwrap_err();
+    assert!(err.to_string().contains("not trusted"), "{err}");
+    assert!(
+        !Config::local_config_path(workspace).exists(),
+        "a refused local save writes no file"
+    );
+}
+
+#[test]
+fn settings_snapshot_reports_paths_and_read_only_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path();
+    let global = workspace.join("explicit.kdl");
+    std::fs::write(&global, "ui { frame-rate 30 }").unwrap();
+    let effective = Config::load_explicit(&global).unwrap();
+
+    let snapshot =
+        build_settings_snapshot(&effective, workspace, &TrustGrants::all(), Some(&global)).unwrap();
+    assert_eq!(snapshot.global_path, global);
+    assert_eq!(snapshot.global.ui.frame_rate, 30);
+    assert_eq!(snapshot.effective.ui.frame_rate, 30);
+    assert!(snapshot.explicit_config);
+    assert!(!snapshot.local_writable);
+    assert!(
+        snapshot
+            .local_readonly_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("explicit")),
+        "{:?}",
+        snapshot.local_readonly_reason
+    );
+}

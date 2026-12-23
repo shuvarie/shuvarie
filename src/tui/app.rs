@@ -53,6 +53,7 @@ use super::session::{
     BashMessage, ChatMessage, MouseKind, SessionEffect, SessionMessage, SessionScreen,
 };
 use super::session_picker::{SessionPicker, SessionPickerEffect, SessionPickerMessage};
+use super::settings::{SettingsEditor, SettingsEffect, SettingsMessage};
 use super::sidebar::SidebarMessage;
 use super::spinner::SpinnerKind;
 use super::sync_from::{SyncFromEffect, SyncFromMessage, SyncFromPicker};
@@ -102,6 +103,9 @@ pub enum Overlay {
     Variant,
     ThemePicker,
     Codemode,
+    /// The `/settings` overlay: staged edits for the global and local config
+    /// layers, saved with Ctrl+S.
+    Settings,
     AssistedBy,
     MediaViewer,
     /// The `/screensaver` scene: the welcome art fullscreen over a live
@@ -177,6 +181,12 @@ pub enum AppMessage {
     Variant(variant::VariantMessage),
     Theme(ThemePickerMessage),
     Codemode(CodemodeMessage),
+    Settings(SettingsMessage),
+    /// A `/settings` snapshot arrived from the core (the reply to opening the
+    /// overlay, or the fresh state after a save).
+    SettingsLoaded {
+        snapshot: Box<shuvarie_core::SettingsSnapshot>,
+    },
     AssistedBy(AssistedByMessage),
     /// The media viewer overlay: navigation and dismiss.
     MediaViewer(MediaViewerMessage),
@@ -378,6 +388,9 @@ pub struct App {
     ui: UiPrefs,
     /// The image protocol resolved at startup, for the same rebuild.
     image_protocol: shuvarie_core::ImageProtocol,
+    /// The protocol auto-detection picked at startup, kept so resetting
+    /// `ui.image.protocol` to auto can return to it after an explicit choice.
+    detected_image_protocol: shuvarie_core::ImageProtocol,
     /// The last known viewport width, so an incoming tab's sidebar starts sized
     /// instead of at whatever width it was parked with.
     viewport_cols: u16,
@@ -406,6 +419,11 @@ pub struct App {
     /// popup shows what the config file holds rather than what it held when
     /// the App started. The editor keeps its own copy while open.
     codemode_prefs: CodemodePrefs,
+    /// The `/settings` overlay: staged edits for the global and local config
+    /// layers.
+    pub settings_editor: SettingsEditor,
+    /// Whether a `/settings` save is in flight.
+    settings_saving: bool,
     pub todo_popup: TodoPopup,
     /// The `/peak-table` popup: the active model's peak/off-peak windows.
     pub peak_table: PeakTablePopup,
@@ -604,6 +622,7 @@ fn core_event_is_global(event: &CoreEvent) -> bool {
             | CoreEvent::ModelsError { .. }
             | CoreEvent::ConfigSaved
             | CoreEvent::ConfigError { .. }
+            | CoreEvent::SettingsLoaded { .. }
             | CoreEvent::RegistryLoaded { .. }
             | CoreEvent::RegistryError { .. }
             | CoreEvent::ShellWarning { .. }
@@ -770,6 +789,7 @@ impl App {
             staged_tab: None,
             ui,
             image_protocol,
+            detected_image_protocol: shuvarie_core::ImageProtocol::detect(),
             viewport_cols,
             command_menu: CommandMenu::new(),
             welcome,
@@ -790,6 +810,8 @@ impl App {
             theme_picker: ThemePicker::new(),
             codemode_editor: CodemodeEditor::new(),
             codemode_prefs,
+            settings_editor: SettingsEditor::new(),
+            settings_saving: false,
             todo_popup: TodoPopup::new(),
             peak_table: PeakTablePopup::new(),
             attach: AttachFinder::new(),
@@ -1382,6 +1404,12 @@ impl App {
                         .update(SyncFromMessage::Resize { viewport_height: h });
                 }
             }
+            Overlay::Settings => {
+                if let Some(h) = settings_list_height(area) {
+                    self.settings_editor
+                        .update(SettingsMessage::Resize { viewport_height: h });
+                }
+            }
             // The decision-provider dialog is a fixed-size form with no list,
             // so it needs no viewport recalculation; the rest paint no
             // `scroll_offset_for` list at all.
@@ -1617,6 +1645,12 @@ impl App {
                                 .map_event(&key)
                                 .map(AppMessage::Codemode);
                         }
+                        Overlay::Settings => {
+                            return self
+                                .settings_editor
+                                .map_event(&key)
+                                .map(AppMessage::Settings);
+                        }
                         Overlay::HistorySearch => {
                             return self
                                 .history_search
@@ -1828,6 +1862,7 @@ impl App {
             }),
             CoreEvent::ConfigSaved => Some(AppMessage::ConfigSaved),
             CoreEvent::ConfigError { error } => Some(AppMessage::ConfigError { error }),
+            CoreEvent::SettingsLoaded { snapshot } => Some(AppMessage::SettingsLoaded { snapshot }),
             CoreEvent::RegistryLoaded {
                 registry,
                 providers,
@@ -2239,6 +2274,7 @@ impl App {
             | Overlay::Variant
             | Overlay::ThemePicker
             | Overlay::Codemode
+            | Overlay::Settings
             | Overlay::AssistedBy
             | Overlay::MediaViewer
             | Overlay::Screensaver
@@ -2525,6 +2561,18 @@ impl App {
                             });
                         }
                         CodemodeEffect::Close => self.close_overlay(),
+                    }
+                }
+            }
+            AppMessage::Settings(m) => {
+                if let Some(effect) = self.settings_editor.update(m) {
+                    match effect {
+                        SettingsEffect::Save { scope, edits } => {
+                            self.settings_saving = true;
+                            self.ctx
+                                .send(shuvarie_core::Command::ApplySettings { scope, edits });
+                        }
+                        SettingsEffect::Close => self.close_overlay(),
                     }
                 }
             }
@@ -2890,8 +2938,24 @@ impl App {
                 self.reload_config();
             }
             AppMessage::ConfigError { error } => {
-                if let Some(form) = &mut self.add_provider_form {
+                if self.settings_editor.open {
+                    self.settings_saving = false;
+                    self.settings_editor.set_error(error);
+                } else if let Some(form) = &mut self.add_provider_form {
                     form.error = Some(error);
+                }
+            }
+            AppMessage::SettingsLoaded { snapshot } => {
+                let snapshot = *snapshot;
+                let saved = self.settings_saving;
+                self.settings_saving = false;
+                self.apply_ui_prefs(&snapshot.effective.ui);
+                self.codemode_prefs = CodemodePrefs::from_config(&snapshot.effective.codemode);
+                self.settings_editor.accept_snapshot(snapshot, saved);
+                if saved {
+                    // The other tabs' cores read per-turn settings from their
+                    // own config copy: tell them the file changed.
+                    self.send_all(shuvarie_core::Command::ReloadConfig);
                 }
             }
             AppMessage::RegistryLoaded {
@@ -3826,6 +3890,11 @@ impl App {
                 self.codemode_editor.open(self.codemode_prefs);
                 self.overlay = Overlay::Codemode;
             }
+            CommandAction::OpenSettings => {
+                self.settings_editor.open();
+                self.overlay = Overlay::Settings;
+                self.ctx.send(shuvarie_core::Command::LoadSettings);
+            }
             CommandAction::NewSession => {
                 self.save_scroll();
                 self.session.update(SessionMessage::Reset);
@@ -4273,6 +4342,8 @@ impl App {
         self.variant_picker.close();
         self.theme_picker.close();
         self.codemode_editor.close();
+        self.settings_editor.close();
+        self.settings_saving = false;
         self.todo_popup.close();
         self.peak_table.close();
         // Walking away from the theme picker repaints with the palette
@@ -4330,6 +4401,33 @@ impl App {
         let active = self.ctx.connections.active.as_ref()?;
         let model = active.model.as_deref()?;
         model_display_label(&self.ctx.connections, &self.models, &active.provider, model)
+    }
+
+    /// Applies the `[ui]` prefs from a fresh config snapshot live: the sidebar
+    /// preference, copy-on-select, image rendering, and notification prefs.
+    fn apply_ui_prefs(&mut self, ui: &UiPrefs) {
+        let protocol = ui.image.protocol.unwrap_or(self.detected_image_protocol);
+        // A config with no explicit cell size leaves rendering on the size
+        // resolved at startup (configured, derived, or probed); keep it.
+        let cell_size = ui.image.cell_size.or(self.ui.image.cell_size);
+        let mut prefs = ui.clone();
+        prefs.image.protocol = Some(protocol);
+        prefs.image.cell_size = cell_size;
+        self.ui = prefs.clone();
+        self.notify = prefs.notify.clone();
+        self.image_protocol = protocol;
+        self.session.sidebar.update(SidebarMessage::SetPref {
+            pref: prefs.sidebar,
+        });
+        self.session.update(SessionMessage::SetCopyOnSelect {
+            enabled: prefs.copy_on_select,
+        });
+        self.session
+            .update(SessionMessage::Chat(ChatMessage::ImageConfig {
+                cell_size,
+                protocol: Some(protocol),
+            }));
+        self.media_view.set_image_config(cell_size, protocol);
     }
 
     fn reload_config(&mut self) {
@@ -4459,6 +4557,7 @@ impl App {
         self.variant_picker.view(frame, area, stacked);
         self.theme_picker.view(frame, area, stacked);
         self.codemode_editor.view(frame, area, stacked);
+        self.settings_editor.view(frame, area, stacked);
         self.media_view.view(frame, area);
         self.history_search.view(frame, area, stacked);
         self.command_menu.view(frame, area, stacked);
@@ -4641,6 +4740,17 @@ fn manage_attachments_list_height(area: Rect) -> Option<u16> {
 fn history_search_list_height(area: Rect) -> Option<u16> {
     // Query input + status line + hint bar.
     overlay_inner_list_height(area, 64, 40, 3)
+}
+
+/// The `/settings` dialog's list height: the tab bar, path line, note area,
+/// and hint bar sit outside the list.
+fn settings_list_height(area: Rect) -> Option<u16> {
+    overlay_inner_list_height(
+        area,
+        super::settings::POPUP_PERCENT_X,
+        super::settings::POPUP_PERCENT_Y,
+        super::settings::FIXED_ROWS,
+    )
 }
 
 #[cfg(test)]
@@ -8558,5 +8668,51 @@ mod tests {
             .filter(|cmd| matches!(cmd, shuvarie_core::Command::Reload))
             .count();
         assert_eq!(reloads, 1, "the shared core gets one Reload, not two");
+    }
+
+    #[test]
+    fn settings_command_opens_the_overlay_and_asks_the_core_for_a_snapshot() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        app.run_command(CommandAction::OpenSettings, None);
+        assert!(matches!(app.overlay, Overlay::Settings));
+        assert!(app.settings_editor.open);
+        assert!(
+            take_commands(&mut rx)
+                .iter()
+                .any(|cmd| matches!(cmd, shuvarie_core::Command::LoadSettings)),
+            "opening settings asks the active core for the layers"
+        );
+    }
+
+    #[test]
+    fn settings_loaded_applies_the_ui_prefs_live() {
+        let (mut app, mut rx) = app_with_rx(connected());
+        active_session(&mut app);
+        app.run_command(CommandAction::OpenSettings, None);
+        let _ = take_commands(&mut rx);
+
+        let mut effective = shuvarie_core::Config::default();
+        effective.ui.sidebar = shuvarie_core::SidebarPref::Collapsed;
+        effective.ui.copy_on_select = true;
+        let snapshot = shuvarie_core::SettingsSnapshot {
+            global: shuvarie_core::Config::default(),
+            local: shuvarie_core::Config::default(),
+            effective,
+            global_path: PathBuf::from("/tmp/global.kdl"),
+            local_path: PathBuf::from("/tmp/local.kdl"),
+            local_writable: true,
+            local_readonly_reason: None,
+            explicit_config: false,
+        };
+        app.update(AppMessage::SettingsLoaded {
+            snapshot: Box::new(snapshot),
+        });
+        assert_eq!(app.ui.sidebar, shuvarie_core::SidebarPref::Collapsed);
+        assert!(app.ui.copy_on_select);
+        assert!(
+            take_commands(&mut rx).is_empty(),
+            "a snapshot from opening settings does not broadcast a reload"
+        );
     }
 }

@@ -25,6 +25,9 @@ pub enum CommandAction {
     OpenThemePicker,
     PeakTable,
     OpenCodemode,
+    /// Open the `/settings` overlay: browse and stage edits for the global and
+    /// local config layers.
+    OpenSettings,
     NewSession,
     /// Open another tab: a second agent, in its own workspace, driven by its own
     /// core task. `/newtab [path]` takes the directory to run it in.
@@ -54,7 +57,7 @@ pub enum CommandAction {
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 35] = [
+    pub const ALL: [CommandAction; 36] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -71,6 +74,7 @@ impl CommandAction {
         CommandAction::OpenThemePicker,
         CommandAction::PeakTable,
         CommandAction::OpenCodemode,
+        CommandAction::OpenSettings,
         CommandAction::NewSession,
         CommandAction::NewTab,
         CommandAction::CloseTab,
@@ -110,6 +114,7 @@ impl CommandAction {
             CommandAction::OpenThemePicker => "theme",
             CommandAction::PeakTable => "peak-table",
             CommandAction::OpenCodemode => "codemode",
+            CommandAction::OpenSettings => "settings",
             CommandAction::NewSession => "new",
             CommandAction::NewTab => "newtab",
             CommandAction::CloseTab => "closetab",
@@ -302,6 +307,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "Codemode",
             "Offer the Rhai scripting tool, and how it presents the roster",
             CommandAction::OpenCodemode,
+        ),
+        CommandEntry::builtin(
+            "Settings",
+            "Edit the global and local config layers; Ctrl+S saves",
+            CommandAction::OpenSettings,
         ),
         CommandEntry::builtin(
             "Edit title",
@@ -670,6 +680,14 @@ mod tests {
                 args: None
             })
         );
+        assert_eq!(
+            parse_command("/settings"),
+            Some(ParsedCommand {
+                action: CommandAction::OpenSettings,
+                args: None
+            })
+        );
+        assert_eq!(parse_command("/settings now"), None);
         // The hyphenated alias, and no arguments: the dialog works on the strip
         // rather than a named directory like `/attach`.
         assert_eq!(

@@ -72,6 +72,20 @@ impl MediaViewer {
         self.open
     }
 
+    /// Applies a changed `[ui.image]` setting live: the next image painted
+    /// uses the new cell metrics and protocol.
+    pub fn set_image_config(
+        &mut self,
+        cell_size: Option<(u16, u16)>,
+        protocol: shuvarie_core::ImageProtocol,
+    ) {
+        if let Some((width, height)) = cell_size {
+            self.store
+                .set_cell_size(ratatui_image::FontSize::new(width, height));
+        }
+        self.store.set_protocol(protocol);
+    }
+
     /// Between-frames media writes (kitty transmissions, placed sixel/
     /// iTerm2 payloads) queued by render entries — the render loop delivers
     /// them past the cell diff.

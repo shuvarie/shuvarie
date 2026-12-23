@@ -33,6 +33,12 @@ pub enum Event {
     ConfigError {
         error: String,
     },
+    /// A `/settings` snapshot (reply to `Command::LoadSettings`, or the fresh
+    /// state after `Command::ApplySettings`): both config layers, the merged
+    /// config, their paths, and whether the local layer is writable.
+    SettingsLoaded {
+        snapshot: Box<shuvarie_config::SettingsSnapshot>,
+    },
     SessionStarted,
     SessionCreated {
         id: uuid::Uuid,

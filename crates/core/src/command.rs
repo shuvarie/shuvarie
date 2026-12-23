@@ -1,4 +1,4 @@
-use shuvarie_config::{CodemodeEnabled, CodemodeMode, ProviderConfig};
+use shuvarie_config::{CodemodeEnabled, CodemodeMode, ProviderConfig, SettingEdit, SettingsScope};
 use shuvarie_db::StoredScroll;
 
 #[derive(Debug, Clone)]
@@ -73,6 +73,23 @@ pub enum Command {
         mode: CodemodeMode,
         store: bool,
     },
+    /// Read both config layers and the merged config for the `/settings`
+    /// overlay. The reply is [`crate::Event::SettingsLoaded`] with a snapshot
+    /// carrying each layer's own file, the effective config, the paths, and
+    /// whether the local layer may be written.
+    LoadSettings,
+    /// Apply a batch of staged `/settings` edits to one config layer and
+    /// persist it. `None` resets a setting to its default (which removes the
+    /// field from the file). The core reloads its own config on success and
+    /// replies with [`crate::Event::SettingsLoaded`]; failures report
+    /// [`crate::Event::ConfigError`].
+    ApplySettings {
+        scope: SettingsScope,
+        edits: Vec<SettingEdit>,
+    },
+    /// Re-read this core's config chain and refresh the values cached from it,
+    /// after another tab's core saved a `/settings` change.
+    ReloadConfig,
     SaveConfig,
     NewSession,
     /// Start a user turn. `model` optionally overrides the streaming target

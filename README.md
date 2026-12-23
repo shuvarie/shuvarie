@@ -125,6 +125,7 @@ The whole hall can be sworn at once: `/scan-providers` reads every variable the 
 
 - `!command` — speak to your local spirits; no word of it reaches the patron
 - `/scene [name]` — swear another oath; `Ctrl+Alt+←`/`Ctrl+Alt+→` walk the configured scenes without the list
+- `/settings` — edit the global and local config layers in one overlay; stage changes and press `Ctrl+S` to save (a field set back to its default is removed from the file)
 - `/scan-providers` — read the air for API keys (`$OPENAI_API_KEY` and its kin) and offer every provider whose key is already there
 - `/tree` — gaze upon the threads of fate; walk them, fork them, strike them from the tale
 - `/undo`, `/replay` — turn back the wheel and ride the road again

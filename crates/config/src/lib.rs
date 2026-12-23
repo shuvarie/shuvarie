@@ -8,6 +8,7 @@ mod decisions;
 mod error;
 mod kdl_util;
 mod ranking;
+mod settings;
 mod trusts;
 mod trusts_kdl;
 
@@ -18,6 +19,9 @@ pub use self::decisions::{
     DecisionConfig, DecisionLevel, DecisionOption, DecisionType, DecisionsConfig,
 };
 pub use self::ranking::RankingConfig;
+pub use self::settings::{
+    SettingEdit, SettingId, SettingKind, SettingValue, SettingsScope, SettingsSnapshot,
+};
 pub use self::trusts::{Category, ScanItem, TrustFile, TrustGrants, WorkspaceScan, WorkspaceTrust};
 pub use error::{ConfigError, ConfigParseError, Result};
 
@@ -114,6 +118,7 @@ fn merge_layer(config: &mut Config, layer: &ConfigLayer) {
             }
             "context" => config.context = layer.config.context.clone(),
             "shell" => config.shell = layer.config.shell.clone(),
+            "retry" => config.retry = layer.config.retry.clone(),
             "registries" => {
                 for (name, entry) in &layer.config.registries.entries {
                     config.registries.entries.insert(name.clone(), *entry);
@@ -3788,6 +3793,7 @@ impl Config {
     }
     fn load_chain(paths: &[(PathBuf, bool)]) -> Result<Self> {
         let mut config = Self::default();
+        let mut layers = Vec::new();
         let mut permissions = Vec::new();
         let mut decisions = Vec::new();
         let mut ranking = Vec::new();
@@ -3814,8 +3820,14 @@ impl Config {
                 if layer.sections.contains("ranking") {
                     ranking.push(layer.config.ranking.clone());
                 }
-                merge_layer(&mut config, &layer);
+                layers.push(layer);
             }
+        }
+        // `paths` runs highest priority first, while `merge_layer` overwrites a
+        // section wholesale: apply the lowest layer first so the highest one
+        // ends up owning the sections it defines.
+        for layer in layers.iter().rev() {
+            merge_layer(&mut config, layer);
         }
         config.permissions = stack_permissions(&permissions);
         config.decisions = stack_decisions(&decisions);
@@ -4033,7 +4045,7 @@ mod tests {
         std::fs::write(&global, "db { global-store #true }").unwrap();
         std::fs::write(&local, "db { global-store #false }").unwrap();
 
-        let config = Config::load_chain(&[(global, false), (local, true)]).unwrap();
+        let config = Config::load_chain(&[(local, true), (global, false)]).unwrap();
         assert!(
             !config.db.global_store,
             "the higher-priority layer wins the whole section"
@@ -4951,7 +4963,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load_chain(&[(global, false), (inner, true), (top, true)]).unwrap();
+        let config = Config::load_chain(&[(top, true), (inner, true), (global, false)]).unwrap();
         assert_eq!(config.ui.frame_rate, 90);
         assert_eq!(
             config.context.reserved, 111,
@@ -4967,6 +4979,26 @@ mod tests {
             "section only global defines survives"
         );
         assert_eq!(config.embedding, EmbeddingConfig::default());
+    }
+
+    #[test]
+    fn chain_local_section_overrides_global() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.kdl");
+        let local = dir.path().join("shuvarie.kdl");
+        std::fs::write(&global, "ui { frame-rate 30 }\nretry { max-retries 3 }").unwrap();
+        std::fs::write(&local, "ui { frame-rate 90 }").unwrap();
+
+        // The chain is highest priority first, as `Config::load` builds it.
+        let config = Config::load_chain(&[(local, true), (global, false)]).unwrap();
+        assert_eq!(
+            config.ui.frame_rate, 90,
+            "the local layer wins the ui section it defines"
+        );
+        assert_eq!(
+            config.retry.max_retries, 3,
+            "a section only the global layer defines survives"
+        );
     }
 
     #[test]
@@ -5010,7 +5042,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load_chain(&[(global, false), (top, true)]).unwrap();
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
         assert!(
             config.lsp.disabled,
             "whole-section flag comes from the top file"
@@ -5274,7 +5306,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load_chain(&[(global, false), (top, true)]).unwrap();
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
         assert!(
             config.registries.selune().remote_first,
             "selune only global defines survives"
@@ -5644,7 +5676,7 @@ mod tests {
         )
         .unwrap();
 
-        let config = Config::load_chain(&[(global, false), (top, true)]).unwrap();
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
         let names: Vec<&str> = config
             .registries
             .custom
@@ -5971,7 +6003,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let config = Config::load_chain(&[(global, false), (top, true)]).unwrap();
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
         let web = config.tools.web_search.expect("top layer wins");
         assert_eq!(web.url, "https://top.example");
         assert_eq!(web.kind, WebSearchKind::ToMarkdown);
@@ -5996,7 +6028,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&top, "tools { web-search { disabled #true } }").unwrap();
-        let config = Config::load_chain(&[(global, false), (top, true)]).unwrap();
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
         assert!(
             config
                 .tools
@@ -6375,7 +6407,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let config = Config::load_chain(&[(global, false), (top, true)]).unwrap();
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
         assert!(config.tools.tools.contains_key("top-tool"));
         assert!(!config.tools.tools.contains_key("global-tool"));
         assert!(config.tools.mcp.is_empty(), "top layer wins wholesale");

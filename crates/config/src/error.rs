@@ -11,6 +11,9 @@ pub enum ConfigError {
 
     #[error("config parse error: {0}")]
     Parse(ConfigParseError),
+
+    #[error("setting error: {0}")]
+    Setting(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
