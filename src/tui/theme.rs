@@ -377,13 +377,13 @@ pub fn active_marker(is_active: bool) -> &'static str {
     if is_active { "● " } else { "  " }
 }
 
-pub fn help_line(bindings: &[(&'static str, &'static str)]) -> Line<'static> {
+pub fn help_line(bindings: &[(&str, &str)]) -> Line<'static> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     for (i, (key, label)) in bindings.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("    ").fg(text_muted()));
         }
-        spans.push(Span::raw(hint_label(key)).fg(accent()));
+        spans.push(Span::raw(hint_label(key).into_owned()).fg(accent()));
         spans.push(Span::raw(format!(" {label}")).fg(text_muted()));
     }
     Line::from(spans)

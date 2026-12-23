@@ -10,7 +10,7 @@ use termina::event::{KeyCode, KeyEvent, KeyEventKind};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::paste_path::{self, Payload};
-use crate::tui::utils::{alt, alt_shift, ctrl, ctrl_shift};
+use crate::tui::utils::{KeyMap, alt, ctrl};
 
 use super::commands::{self, CommandAction, CommandRef};
 use super::components::{TextArea, TextAreaEffect, TextAreaMessage};
@@ -24,7 +24,7 @@ use super::slash::{SlashMenu, SlashMessage};
 use super::spinner::SpinnerKind;
 use super::theme;
 use super::unstaged::{PendingSend, UnstagedGuard, UnstagedMessage};
-use shuvarie_core::{SideQuestionEvent, Skill};
+use shuvarie_core::{KeyAction, SideQuestionEvent, Skill};
 
 pub mod bash;
 pub mod blocks;
@@ -310,6 +310,11 @@ pub enum SessionMessage {
     ThemeChanged,
     /// Sidebar control: collapse toggle (Ctrl+W) and pref/width updates.
     Sidebar(SidebarMessage),
+    /// The config's key bindings, resolved for this run. Every screen gets the
+    /// same map so a rebound key behaves identically across tabs.
+    SetKeyMap {
+        keys: KeyMap,
+    },
     /// `[ui] copy-on-select`: copy the chat selection on mouse-up.
     SetCopyOnSelect {
         enabled: bool,
@@ -474,6 +479,15 @@ fn workspace_footer_budget(footer_width: u16, hints_width: usize) -> Option<usiz
     (budget >= MIN_WORKSPACE_COLS).then_some(budget)
 }
 
+/// `theme::help_line` over the owned key labels a configured binding produces.
+fn key_hints(bindings: &[(String, &'static str)]) -> Line<'static> {
+    let pairs: Vec<(&str, &str)> = bindings
+        .iter()
+        .map(|(key, label)| (key.as_str(), *label))
+        .collect();
+    theme::help_line(&pairs)
+}
+
 /// The session screen: sidebar, title bar with the working-todos strip, chat
 /// history pane (a [`chat::Chat`] TEA model), input, question prompt, slash
 /// menu, status row, and footer.
@@ -525,6 +539,8 @@ pub struct SessionScreen {
     history_area: Cell<Rect>,
     /// Copy the chat selection on mouse-up (`[ui] copy-on-select`).
     copy_on_select: bool,
+    /// The resolved `keys { … }` bindings for this screen's chords and hints.
+    keys: KeyMap,
     /// Which item currently holds keyboard focus (input by default).
     focus: Focus,
     /// The session's deduped per-model usage (first-use ordered), rebuilt on
@@ -574,6 +590,7 @@ impl SessionScreen {
             input_area: Cell::new(Rect::default()),
             history_area: Cell::new(Rect::default()),
             copy_on_select: false,
+            keys: KeyMap::default(),
             focus: Focus::Input,
             models_used: Vec::new(),
             pending_token: 0,
@@ -854,24 +871,27 @@ impl SessionScreen {
             if key.kind != KeyEventKind::Press {
                 return None;
             }
-            let mv = match key.code {
-                KeyCode::Escape => DrawerMove::Close,
-                KeyCode::Char('o') if ctrl(key) => DrawerMove::Close,
-                KeyCode::Up => DrawerMove::Up,
-                KeyCode::Down => DrawerMove::Down,
-                KeyCode::PageUp => DrawerMove::PageUp,
-                KeyCode::PageDown => DrawerMove::PageDown,
-                KeyCode::Char('b') if ctrl(key) => DrawerMove::PageUp,
-                KeyCode::Char('f') if ctrl(key) => DrawerMove::PageDown,
-                KeyCode::Char('d') if ctrl(key) => DrawerMove::HalfDown,
-                KeyCode::Char('u') if ctrl(key) => DrawerMove::HalfUp,
-                KeyCode::Char('v') if ctrl(key) => DrawerMove::HalfDown,
-                KeyCode::Char('v') if alt(key) => DrawerMove::HalfUp,
-                KeyCode::Char('k') => DrawerMove::Up,
-                KeyCode::Char('j') => DrawerMove::Down,
-                KeyCode::Char('g') => DrawerMove::Top,
-                KeyCode::Char('G') => DrawerMove::Bottom,
-                _ => DrawerMove::Swallow,
+            let mv = if self.keys.matches(KeyAction::ToggleDrawer, key) {
+                DrawerMove::Close
+            } else {
+                match key.code {
+                    KeyCode::Escape => DrawerMove::Close,
+                    KeyCode::Up => DrawerMove::Up,
+                    KeyCode::Down => DrawerMove::Down,
+                    KeyCode::PageUp => DrawerMove::PageUp,
+                    KeyCode::PageDown => DrawerMove::PageDown,
+                    KeyCode::Char('b') if ctrl(key) => DrawerMove::PageUp,
+                    KeyCode::Char('f') if ctrl(key) => DrawerMove::PageDown,
+                    KeyCode::Char('d') if ctrl(key) => DrawerMove::HalfDown,
+                    KeyCode::Char('u') if ctrl(key) => DrawerMove::HalfUp,
+                    KeyCode::Char('v') if ctrl(key) => DrawerMove::HalfDown,
+                    KeyCode::Char('v') if alt(key) => DrawerMove::HalfUp,
+                    KeyCode::Char('k') => DrawerMove::Up,
+                    KeyCode::Char('j') => DrawerMove::Down,
+                    KeyCode::Char('g') => DrawerMove::Top,
+                    KeyCode::Char('G') => DrawerMove::Bottom,
+                    _ => DrawerMove::Swallow,
+                }
             };
             return Some(SessionMessage::Chat(ChatMessage::Drawer(mv)));
         }
@@ -913,14 +933,33 @@ impl SessionScreen {
             return Some(SessionMessage::Slash(m));
         }
         let chat_focused = matches!(self.focus, Focus::Chat(_));
-        if ctrl(key) {
-            if let Some(m) = self.sidebar.map_event(key) {
+        if key.kind == KeyEventKind::Press {
+            if self.keys.matches(KeyAction::AttachClipboard, key) {
+                return Some(SessionMessage::AttachClipboard);
+            }
+            if let Some(m) = self.sidebar.map_event(&self.keys, key) {
                 return Some(SessionMessage::Sidebar(m));
             }
+            if self.keys.matches(KeyAction::ToggleDrawer, key) {
+                return Some(SessionMessage::Chat(
+                    // A focused block is the target: a subagent opens its own
+                    // drawer, anything else falls back to the newest subagent
+                    // (or tool) in the chat.
+                    match self.focused_block() {
+                        Some(addr) => ChatMessage::OpenSubagent { addr },
+                        None => ChatMessage::ToggleLastTool,
+                    },
+                ));
+            }
+            if self.keys.matches(KeyAction::RecallSteered, key) {
+                return Some(SessionMessage::RecallSteered { stacked: false });
+            }
+            if self.keys.matches(KeyAction::RecallSteeredStack, key) {
+                return Some(SessionMessage::RecallSteered { stacked: true });
+            }
+        }
+        if ctrl(key) {
             return match key.code {
-                // Ctrl+Shift+V reads an image off the system clipboard; plain
-                // Ctrl+V stays the half-page scroll below.
-                KeyCode::Char('v') if ctrl_shift(key) => Some(SessionMessage::AttachClipboard),
                 KeyCode::Char('n') => {
                     if !chat_focused && self.input.wants_recall_down() {
                         Some(SessionMessage::Text(TextAreaMessage::CursorDown))
@@ -935,15 +974,6 @@ impl SessionScreen {
                         Some(SessionMessage::Chat(ChatMessage::ScrollUp))
                     }
                 }
-                KeyCode::Char('o') => Some(SessionMessage::Chat(
-                    // A focused block is the target: a subagent opens its own
-                    // drawer, anything else falls back to the newest subagent
-                    // (or tool) in the chat.
-                    match self.focused_block() {
-                        Some(addr) => ChatMessage::OpenSubagent { addr },
-                        None => ChatMessage::ToggleLastTool,
-                    },
-                )),
                 // Emacs `C-v`: half a screen toward the end of the history.
                 KeyCode::Char('v') => Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown)),
                 // Vim-style scrolling while the chat holds focus: `C-d`/`C-u`
@@ -966,12 +996,6 @@ impl SessionScreen {
         }
         if alt(key) {
             return match key.code {
-                KeyCode::Up => Some(SessionMessage::RecallSteered {
-                    stacked: alt_shift(key),
-                }),
-                // Alt+Shift+V mirrors Ctrl+Shift+V on terminals where the kitty
-                // keyboard protocol does not report Ctrl+Shift.
-                KeyCode::Char('v') if alt_shift(key) => Some(SessionMessage::AttachClipboard),
                 // Emacs `M-v`: half a screen back toward the start.
                 KeyCode::Char('v') => Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageUp)),
                 _ if chat_focused => None,
@@ -1465,6 +1489,10 @@ impl SessionScreen {
             }
             SessionMessage::SetCopyOnSelect { enabled } => {
                 self.copy_on_select = enabled;
+                None
+            }
+            SessionMessage::SetKeyMap { keys } => {
+                self.keys = keys;
                 None
             }
             SessionMessage::Slash(m) => match m {
@@ -2460,16 +2488,25 @@ impl SessionScreen {
             let recall = self
                 .chat
                 .has_steered()
-                .then_some(("Alt+↑", "recall steered"));
+                .then(|| self.keys.label(KeyAction::RecallSteered))
+                .flatten()
+                .map(|key| (key, "recall steered"));
             let input_selection = self.input.buffer.selection().is_some();
-            let ctrl_c = if input_selection || self.chat.has_selection() {
-                "copy"
+            let (ctrl_c_action, ctrl_c_label) = if input_selection || self.chat.has_selection() {
+                (KeyAction::Copy, "copy")
             } else if self.input.is_empty() {
-                "quit"
+                (KeyAction::Quit, "quit")
             } else {
-                "clear"
+                (KeyAction::ClearInput, "clear")
             };
-            let cut = input_selection.then_some(("Ctrl+X", "cut"));
+            let ctrl_c = self
+                .keys
+                .label(ctrl_c_action)
+                .map(|key| (key, ctrl_c_label));
+            let cut = input_selection
+                .then(|| self.keys.label(KeyAction::Cut))
+                .flatten()
+                .map(|key| (key, "cut"));
             let footer = if self.unstaged.active() {
                 theme::help_line(&[
                     ("s", "stage & send"),
@@ -2488,27 +2525,43 @@ impl SessionScreen {
             } else if !self.question.open && !self.passphrase.open && self.slash.active() {
                 theme::help_line(&[("Tab", "complete"), ("↑↓", "select"), ("Esc", "dismiss")])
             } else if self.chat.is_streaming() {
-                let mut bindings = vec![
-                    ("Esc×2", "interrupt"),
-                    ("Ctrl+M", "commands"),
-                    ("Ctrl+C", ctrl_c),
-                ];
+                let mut bindings = Vec::new();
                 if bash_mode {
-                    bindings.insert(0, ("Enter", "run"));
+                    bindings.push(("Enter".to_string(), "run"));
                 }
-                bindings.extend(cut);
-                bindings.extend(recall);
-                theme::help_line(&bindings)
+                bindings.push(("Esc×2".to_string(), "interrupt"));
+                if let Some(key) = self.keys.label(KeyAction::CommandMenu) {
+                    bindings.push((key, "commands"));
+                }
+                if let Some((key, label)) = &ctrl_c {
+                    bindings.push((key.clone(), *label));
+                }
+                if let Some((key, label)) = &cut {
+                    bindings.push((key.clone(), *label));
+                }
+                if let Some((key, label)) = &recall {
+                    bindings.push((key.clone(), *label));
+                }
+                key_hints(&bindings)
             } else {
                 let enter = if bash_mode { "run" } else { "send" };
-                let mut bindings =
-                    vec![("Enter", enter), ("Ctrl+M", "commands"), ("Ctrl+C", ctrl_c)];
-                bindings.extend(cut);
-                bindings.extend(recall);
-                if self.chat.has_images() {
-                    bindings.push(("/", "images"));
+                let mut bindings = vec![("Enter".to_string(), enter)];
+                if let Some(key) = self.keys.label(KeyAction::CommandMenu) {
+                    bindings.push((key, "commands"));
                 }
-                theme::help_line(&bindings)
+                if let Some((key, label)) = &ctrl_c {
+                    bindings.push((key.clone(), *label));
+                }
+                if let Some((key, label)) = &cut {
+                    bindings.push((key.clone(), *label));
+                }
+                if let Some((key, label)) = &recall {
+                    bindings.push((key.clone(), *label));
+                }
+                if self.chat.has_images() {
+                    bindings.push(("/".to_string(), "images"));
+                }
+                key_hints(&bindings)
             };
             let workspace = if collapsed {
                 workspace_footer_budget(footer_area.width, footer.width())
@@ -2594,7 +2647,12 @@ impl SessionScreen {
         } else {
             ("Esc", "close")
         };
-        let hints = theme::help_line(&[escape, ("Alt+←/→", "tabs"), ("↑↓", "scroll")]);
+        let mut bindings = vec![(escape.0.to_string(), escape.1)];
+        if let Some(tabs) = self.keys.pair_label(KeyAction::TabPrev, KeyAction::TabNext) {
+            bindings.push((tabs, "tabs"));
+        }
+        bindings.push(("↑↓".to_string(), "scroll"));
+        let hints = key_hints(&bindings);
         frame.render_widget(Paragraph::new(hints).fg(theme::text_muted()), footer_area);
     }
 }
@@ -3845,6 +3903,67 @@ mod tests {
             )),
             Some(SessionMessage::RecallSteered { stacked: true })
         ));
+    }
+
+    #[test]
+    fn configured_keys_rebind_session_chords_and_footer_hints() {
+        let mut keys = shuvarie_core::KeysConfig::default();
+        for (action, chord) in [
+            (KeyAction::AttachClipboard, "F5"),
+            (KeyAction::ToggleDrawer, "F6"),
+            (KeyAction::SidebarToggle, "F7"),
+            (KeyAction::RecallSteered, "F8"),
+            (KeyAction::CommandMenu, "Ctrl+K"),
+        ] {
+            keys.set(action, vec![shuvarie_core::KeyChord::parse(chord).unwrap()]);
+        }
+        let mut screen = SessionScreen::new();
+        screen.update(SessionMessage::SetKeyMap {
+            keys: KeyMap::new(keys),
+        });
+
+        // The old Ctrl+Shift+V no longer attaches the clipboard (it stays the
+        // composer's half-page scroll); F5 does.
+        let old_attach = KeyEvent::new(KeyCode::Char('v'), Modifiers::CONTROL | Modifiers::SHIFT);
+        assert!(!matches!(
+            screen.map_event(&old_attach),
+            Some(SessionMessage::AttachClipboard)
+        ));
+        assert!(matches!(
+            screen.map_event(&KeyEvent::new(KeyCode::Function(5), Modifiers::NONE)),
+            Some(SessionMessage::AttachClipboard)
+        ));
+        assert!(matches!(
+            screen.map_event(&KeyEvent::new(KeyCode::Function(6), Modifiers::NONE)),
+            Some(SessionMessage::Chat(ChatMessage::ToggleLastTool))
+        ));
+        assert!(matches!(
+            screen.map_event(&KeyEvent::new(KeyCode::Function(7), Modifiers::NONE)),
+            Some(SessionMessage::Sidebar(SidebarMessage::Toggle))
+        ));
+        assert!(matches!(
+            screen.map_event(&KeyEvent::new(KeyCode::Function(8), Modifiers::NONE)),
+            Some(SessionMessage::RecallSteered { stacked: false })
+        ));
+        assert!(!matches!(
+            screen.map_event(&KeyEvent::new(KeyCode::Char('w'), Modifiers::CONTROL)),
+            Some(SessionMessage::Sidebar(SidebarMessage::Toggle))
+        ));
+
+        // The footer hints follow the configured bindings.
+        screen.update(queued("steered"));
+        let buf = draw(&screen, 100, 24);
+        let (_, footer) = find_row(&buf, hint_label("Ctrl+K").as_ref());
+        assert!(footer.contains("commands"), "footer: {footer:?}");
+        assert!(
+            footer.contains(hint_label("F8").as_ref()),
+            "footer: {footer:?}"
+        );
+        assert!(footer.contains("recall steered"), "footer: {footer:?}");
+        assert!(
+            !footer.contains(hint_label("Ctrl+M").as_ref()),
+            "old chord is gone: {footer:?}"
+        );
     }
 
     #[test]

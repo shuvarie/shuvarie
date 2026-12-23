@@ -134,4 +134,38 @@ The whole hall can be sworn at once: `/scan-providers` reads every variable the 
 - `/skill:<name> [args]` — cast a learned spell
 - `/newtab [path]`, `/closetab` — summon another knight in another keep, or send one home; `Alt+←`/`Alt+→` and `Ctrl+1…9` ride between them
 
+### Key bindings
+
+> *Teach the knight your own signs:*
+
+Main-screen shortcuts live under a top-level `keys { … }` section in `shuvarie.kdl`
+or the global `config.kdl`. List one or more chord strings per action to replace
+its defaults, or name an action with no chords to unbind it:
+
+```kdl
+keys {
+    command-menu "Ctrl+K"
+    history-search "Ctrl+R" "F3"
+    cycle-variant          // unbound
+    scene-prev "Alt+,"     // scenes: also `scene-next`
+    tab-prev "Alt+H"       // tabs: also `tab-next`, `tab-1` … `tab-9`
+    attach-clipboard "Ctrl+V"
+}
+```
+
+Chords use `Ctrl`, `Alt`, `Shift`, and `Super` (also `Cmd`/`Command`) joined
+with `+`, plus `Esc`, `Enter`, `Tab`, `Backspace`, `Del`, `Ins`, `Home`, `End`,
+`PgUp`, `PgDn`, arrows (`Left` or `←`), `Space`, single characters, and `F1`–`F35`.
+Actions left out keep their defaults:
+
+`quit`, `copy`, `clear-input`, `cut`, `command-menu`, `history-search`,
+`cycle-variant`, `scene-prev`, `scene-next`, `tab-prev`, `tab-next`,
+`tab-1` … `tab-9`, `attach-clipboard`, `toggle-drawer`, `sidebar-toggle`,
+`recall-steered`, `recall-steered-stack`.
+
+`copy`, `clear-input`, and `quit` may share a chord because they act
+contextually (selection, draft, empty composer). Footer hints reflect the
+configured chords. Overlay-local keys and text-editing/navigation chords are
+not remapped by this section.
+
 > The wards are set, the pact is sworn, the dice are cast. Ride forth, True Soul — the dungeon awaits. ⚔️

@@ -2,15 +2,15 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Padding, Paragraph};
 use shuvarie_core::{
-    DiagnosticCounts, LspStatus, McpStatus, McpStatusState, ServerStatus, SidebarPref, Skill,
-    SkillWarning, peaks::PeakSchedule,
+    DiagnosticCounts, KeyAction, LspStatus, McpStatus, McpStatusState, ServerStatus, SidebarPref,
+    Skill, SkillWarning, peaks::PeakSchedule,
 };
 use shuvarie_llm::TokenUsage;
-use termina::event::{KeyCode, KeyEvent};
+use termina::event::KeyEvent;
 
 use crate::tui::components::VersionBar;
 use crate::tui::sidebar::context::ContextDisplay;
-use crate::tui::utils::{ctrl, text::truncate_spans};
+use crate::tui::utils::{KeyMap, text::truncate_spans};
 use crate::tui::workspace::WorkspaceInfo;
 
 use super::theme;
@@ -249,9 +249,8 @@ impl Sidebar {
         self.context.has_peak_schedule()
     }
 
-    pub fn map_event(&self, key: &KeyEvent) -> Option<SidebarMessage> {
-        if ctrl(key)
-            && key.code == KeyCode::Char('w')
+    pub fn map_event(&self, keys: &KeyMap, key: &KeyEvent) -> Option<SidebarMessage> {
+        if keys.matches(KeyAction::SidebarToggle, key)
             && key.kind == termina::event::KeyEventKind::Press
         {
             return Some(SidebarMessage::Toggle);
@@ -511,6 +510,7 @@ fn mcp_marker_span(state: McpStatusState) -> Span<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use termina::event::KeyCode;
 
     fn text(lines: &[Line<'static>]) -> String {
         lines
@@ -1401,18 +1401,19 @@ mod tests {
     #[test]
     fn map_event_toggles_on_ctrl_w() {
         let sidebar = Sidebar::new();
+        let keys = KeyMap::default();
         let key = KeyEvent::new(KeyCode::Char('w'), termina::event::Modifiers::CONTROL);
         assert!(matches!(
-            sidebar.map_event(&key),
+            sidebar.map_event(&keys, &key),
             Some(SidebarMessage::Toggle)
         ));
         let release = KeyEvent {
             kind: termina::event::KeyEventKind::Release,
             ..KeyEvent::new(KeyCode::Char('w'), termina::event::Modifiers::CONTROL)
         };
-        assert!(sidebar.map_event(&release).is_none());
+        assert!(sidebar.map_event(&keys, &release).is_none());
         let plain = KeyEvent::new(KeyCode::Char('w'), termina::event::Modifiers::empty());
-        assert!(sidebar.map_event(&plain).is_none());
+        assert!(sidebar.map_event(&keys, &plain).is_none());
     }
 
     #[test]

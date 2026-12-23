@@ -316,6 +316,7 @@ pub async fn run_tui(
     let workspace = workspace::WorkspaceInfo::detect_at(core.root());
     let app = App::new(
         ui,
+        config.keys.clone(),
         codemode::CodemodePrefs::from_config(&config.codemode),
         theme,
         theme_set,

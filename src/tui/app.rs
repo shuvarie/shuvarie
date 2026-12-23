@@ -7,16 +7,17 @@ use ratatui::prelude::*;
 use shuvarie_core::catalog::RegistrySource;
 use shuvarie_core::{
     Connections, DEFAULT_NOTIFY_ERROR_SOUNDS, DEFAULT_NOTIFY_SOUNDS, DetectedProvider,
-    Event as CoreEvent, Model, NotifyPrefs, RegistriesConfig, ThemeSet, ThemeVariant, UiPrefs,
+    Event as CoreEvent, KeyAction, KeysConfig, Model, NotifyPrefs, RegistriesConfig, ThemeSet,
+    ThemeVariant, UiPrefs,
 };
 use termina::escape::csi::{Csi, Mode, ThemeMode};
 use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
-use termina::event::{KeyCode, KeyEventKind, MouseButton, MouseEventKind};
+use termina::event::{KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use termina::{Event as TermEvent, PlatformTerminal};
 use tokio::sync::mpsc::Sender;
 
 use crate::tui::event::Event;
-use crate::tui::utils::{alt, ctrl, ctrl_alt};
+use crate::tui::utils::KeyMap;
 
 use super::add_decision_provider::{
     AddDecisionProviderForm, AddDecisionProviderMessage, AddDecisionProviderOutcome,
@@ -387,6 +388,9 @@ pub struct App {
     /// The `[ui]` prefs a newly opened tab's screen is built from, so a second
     /// tab looks exactly like the first.
     ui: UiPrefs,
+    /// The config's `keys { … }` bindings, resolved once and shared by the app
+    /// and every tab's screen.
+    keys: KeyMap,
     /// The image protocol resolved at startup, for the same rebuild.
     image_protocol: shuvarie_core::ImageProtocol,
     /// The protocol auto-detection picked at startup, kept so resetting
@@ -659,12 +663,14 @@ struct ScreenConfig {
 /// the app started with.
 fn build_screen(
     ui: &UiPrefs,
+    keys: &KeyMap,
     image_protocol: shuvarie_core::ImageProtocol,
     viewport_cols: u16,
     workspace: WorkspaceInfo,
     config: ScreenConfig,
 ) -> SessionScreen {
     let mut screen = SessionScreen::new();
+    screen.update(SessionMessage::SetKeyMap { keys: keys.clone() });
     screen.update(SessionMessage::UpdateConfig {
         provider: config.provider,
         model: config.model,
@@ -696,6 +702,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ui: UiPrefs,
+        keys: KeysConfig,
         codemode_prefs: CodemodePrefs,
         theme: shuvarie_core::ResolvedTheme,
         theme_set: ThemeSet,
@@ -748,12 +755,14 @@ impl App {
             .map(|(width, height)| ratatui_image::FontSize::new(width, height))
             .unwrap_or_else(|| ratatui_image::FontSize::new(8, 16));
         let notify = ui.notify.clone();
+        let keys = KeyMap::new(keys);
         // The first tab: the workspace the process was started in, driven by the
         // core `main` already spawned.
         let first_tab = TabId::new(0);
         let root = workspace.path.clone();
         let screen = build_screen(
             &ui,
+            &keys,
             image_protocol,
             viewport_cols,
             workspace,
@@ -789,6 +798,7 @@ impl App {
             next_side_id: 0,
             staged_tab: None,
             ui,
+            keys,
             image_protocol,
             detected_image_protocol: shuvarie_core::ImageProtocol::detect(),
             viewport_cols,
@@ -1045,6 +1055,7 @@ impl App {
         self.next_tab_id += 1;
         let screen = build_screen(
             &self.ui,
+            &self.keys,
             self.image_protocol,
             self.viewport_cols,
             WorkspaceInfo::detect_at(&root),
@@ -1082,7 +1093,10 @@ impl App {
             })
             .unwrap_or(self.active);
         let label = side_question_label(question);
-        let screen = SessionScreen::new_side_question(question.to_string(), label.clone());
+        let mut screen = SessionScreen::new_side_question(question.to_string(), label.clone());
+        screen.update(SessionMessage::SetKeyMap {
+            keys: self.keys.clone(),
+        });
         let id = TabId::new(self.next_tab_id);
         self.next_tab_id += 1;
         let root = self.active_root();
@@ -1567,17 +1581,17 @@ impl App {
                         return self.warning.map_event(&key).map(AppMessage::Warning);
                     }
 
-                    // Onboarding spreads across three overlays, but Ctrl+C
-                    // asks to quit from every one of its pages; the form and
-                    // the picker do not map it themselves. A deeper overlay
-                    // (the quit prompt) keeps its own Ctrl+C handling.
+                    // Onboarding spreads across three overlays, but the
+                    // configured `quit` chord asks to quit from every one of
+                    // its pages; the form and the picker do not map it
+                    // themselves. A deeper overlay (the quit prompt) keeps its
+                    // own confirmation handling.
                     if self.welcome.open
                         && matches!(
                             self.overlay,
                             Overlay::Welcome | Overlay::AddProvider | Overlay::ModelPicker
                         )
-                        && ctrl(&key)
-                        && key.code == KeyCode::Char('c')
+                        && self.keys.matches(KeyAction::Quit, &key)
                     {
                         return Some(AppMessage::Welcome(WelcomeMessage::RequestQuit));
                     }
@@ -1709,92 +1723,22 @@ impl App {
                     // from a fork's tab.
                     if self.active_is_side_question() {
                         if key.kind == KeyEventKind::Press {
-                            if ctrl(&key) && key.code == KeyCode::Char('c') {
+                            if self.keys.matches(KeyAction::Quit, &key) {
                                 return Some(AppMessage::RequestQuit);
                             }
-                            // Tabs: `Ctrl+<digit>` jumps by position, `Alt+←/→`
-                            // cycles, exactly as on a session tab.
-                            if ctrl(&key)
-                                && self.tabs.len() > 1
-                                && let KeyCode::Char(digit @ '1'..='9') = key.code
-                            {
-                                return Some(AppMessage::GotoTab {
-                                    position: usize::from(digit as u8 - b'1'),
-                                });
-                            }
-                            if alt(&key) && self.tabs.len() > 1 {
-                                match key.code {
-                                    KeyCode::Left => {
-                                        return Some(AppMessage::CycleTab { forward: false });
-                                    }
-                                    KeyCode::Right => {
-                                        return Some(AppMessage::CycleTab { forward: true });
-                                    }
-                                    _ => {}
-                                }
+                            // Tabs: the configured `tab-<digit>` and
+                            // `tab-prev`/`tab-next` chords work exactly as on
+                            // a session tab.
+                            if let Some(msg) = self.map_tab_key(&key) {
+                                return Some(msg);
                             }
                         }
                         return self.session.map_event(&key).map(AppMessage::Session);
                     }
-                    #[allow(clippy::single_match)]
-                    match key.kind {
-                        KeyEventKind::Press => match key.code {
-                            KeyCode::Char('c') if ctrl(&key) => {
-                                if self.session.input.buffer.selection().is_some()
-                                    || self.session.chat.has_selection()
-                                {
-                                    return Some(AppMessage::Session(
-                                        SessionMessage::CopySelection,
-                                    ));
-                                }
-                                if !self.session.input.is_empty() {
-                                    return Some(AppMessage::Session(SessionMessage::Text(
-                                        TextAreaMessage::Clear,
-                                    )));
-                                }
-                                return Some(AppMessage::RequestQuit);
-                            }
-                            KeyCode::Char('x') if ctrl(&key) => {
-                                return Some(AppMessage::Session(SessionMessage::CutSelection));
-                            }
-                            KeyCode::Char('m') if ctrl(&key) => {
-                                return Some(AppMessage::OpenCommandMenu);
-                            }
-                            KeyCode::Char('r') if ctrl(&key) => {
-                                return Some(AppMessage::HistorySearch(HistorySearchMessage::Open));
-                            }
-                            KeyCode::Char('t') | KeyCode::Char('T') if ctrl(&key) => {
-                                return Some(AppMessage::CycleModelVariant);
-                            }
-                            // Scenes take the other half of the tab chords:
-                            // `Ctrl+Alt+←/→` walk the configured scene set,
-                            // always reachable (the composer keeps plain
-                            // `Ctrl+←/→` for words either way).
-                            KeyCode::Left if ctrl_alt(&key) => {
-                                return Some(AppMessage::CycleScene { forward: false });
-                            }
-                            KeyCode::Right if ctrl_alt(&key) => {
-                                return Some(AppMessage::CycleScene { forward: true });
-                            }
-                            // Tabs: never reached with a single tab, so the
-                            // composer keeps every chord it had before tabs
-                            // existed.
-                            KeyCode::Left if alt(&key) && self.tabs.len() > 1 => {
-                                return Some(AppMessage::CycleTab { forward: false });
-                            }
-                            KeyCode::Right if alt(&key) && self.tabs.len() > 1 => {
-                                return Some(AppMessage::CycleTab { forward: true });
-                            }
-                            KeyCode::Char(digit @ '1'..='9')
-                                if ctrl(&key) && self.tabs.len() > 1 =>
-                            {
-                                return Some(AppMessage::GotoTab {
-                                    position: usize::from(digit as u8 - b'1'),
-                                });
-                            }
-                            _ => {}
-                        },
-                        _ => {}
+                    if key.kind == KeyEventKind::Press
+                        && let Some(msg) = self.map_app_action(&key)
+                    {
+                        return Some(msg);
                     }
 
                     self.session.map_event(&key).map(AppMessage::Session)
@@ -1821,6 +1765,66 @@ impl App {
             },
             Event::Core { tab, event } => self.map_core_event(tab, event),
         }
+    }
+
+    /// The app-level actions a key press triggers, in priority order.
+    ///
+    /// Contextual actions come first: `copy` wins over `clear-input`, which
+    /// wins over `quit`, so the three may share a default chord (Ctrl+C)
+    /// without one hiding the others.
+    fn map_app_action(&self, key: &KeyEvent) -> Option<AppMessage> {
+        let keys = &self.keys;
+        if keys.matches(KeyAction::Copy, key)
+            && (self.session.input.buffer.selection().is_some()
+                || self.session.chat.has_selection())
+        {
+            return Some(AppMessage::Session(SessionMessage::CopySelection));
+        }
+        if keys.matches(KeyAction::ClearInput, key) && !self.session.input.is_empty() {
+            return Some(AppMessage::Session(SessionMessage::Text(
+                TextAreaMessage::Clear,
+            )));
+        }
+        if keys.matches(KeyAction::Quit, key) {
+            return Some(AppMessage::RequestQuit);
+        }
+        if keys.matches(KeyAction::Cut, key) {
+            return Some(AppMessage::Session(SessionMessage::CutSelection));
+        }
+        if keys.matches(KeyAction::CommandMenu, key) {
+            return Some(AppMessage::OpenCommandMenu);
+        }
+        if keys.matches(KeyAction::HistorySearch, key) {
+            return Some(AppMessage::HistorySearch(HistorySearchMessage::Open));
+        }
+        if keys.matches(KeyAction::CycleVariant, key) {
+            return Some(AppMessage::CycleModelVariant);
+        }
+        if keys.matches(KeyAction::ScenePrev, key) {
+            return Some(AppMessage::CycleScene { forward: false });
+        }
+        if keys.matches(KeyAction::SceneNext, key) {
+            return Some(AppMessage::CycleScene { forward: true });
+        }
+        self.map_tab_key(key)
+    }
+
+    /// The tab chords (`tab-prev`, `tab-next`, `tab-1`…`tab-9`) while more
+    /// than one tab is open; with a single tab every chord stays the
+    /// composer's.
+    fn map_tab_key(&self, key: &KeyEvent) -> Option<AppMessage> {
+        if self.tabs.len() <= 1 {
+            return None;
+        }
+        if self.keys.matches(KeyAction::TabPrev, key) {
+            return Some(AppMessage::CycleTab { forward: false });
+        }
+        if self.keys.matches(KeyAction::TabNext, key) {
+            return Some(AppMessage::CycleTab { forward: true });
+        }
+        self.keys
+            .tab_position(key)
+            .map(|position| AppMessage::GotoTab { position })
     }
 
     /// A core event, tagged with the tab whose core sent it.
@@ -2992,6 +2996,7 @@ impl App {
                 let saved = self.settings_saving;
                 self.settings_saving = false;
                 self.apply_ui_prefs(&snapshot.effective.ui);
+                self.apply_keys(&snapshot.effective.keys);
                 self.codemode_prefs = CodemodePrefs::from_config(&snapshot.effective.codemode);
                 self.settings_editor.accept_snapshot(snapshot, saved);
                 if saved {
@@ -4484,6 +4489,20 @@ impl App {
         self.media_view.set_image_config(cell_size, protocol);
     }
 
+    /// Applies the config's `keys { … }` bindings live to the app and every
+    /// screen (the active tab's and each parked background tab's).
+    fn apply_keys(&mut self, keys: &KeysConfig) {
+        self.keys = KeyMap::new(keys.clone());
+        let map = self.keys.clone();
+        self.session
+            .update(SessionMessage::SetKeyMap { keys: map.clone() });
+        for tab in &mut self.tabs {
+            if let Some(screen) = &mut tab.screen {
+                screen.update(SessionMessage::SetKeyMap { keys: map.clone() });
+            }
+        }
+    }
+
     fn reload_config(&mut self) {
         if let Ok(fresh) = Connections::load() {
             self.ctx.connections = fresh;
@@ -4812,12 +4831,13 @@ mod tests {
     use super::*;
     use crate::tui::utils::hint_label;
     use std::path::Path;
-    use termina::event::Modifiers;
+    use termina::event::{KeyCode, Modifiers};
 
     fn app_with(connections: Connections) -> App {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         App::new(
             UiPrefs::default(),
+            KeysConfig::default(),
             CodemodePrefs::default(),
             shuvarie_core::ResolvedTheme::faerun(),
             ThemeSet::default(),
@@ -4836,6 +4856,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let app = App::new(
             UiPrefs::default(),
+            KeysConfig::default(),
             CodemodePrefs::default(),
             shuvarie_core::ResolvedTheme::faerun(),
             ThemeSet::default(),
@@ -4862,6 +4883,7 @@ mod tests {
         let theme = theme_set.resolve(ui.theme.as_deref(), detected);
         App::new(
             ui,
+            KeysConfig::default(),
             CodemodePrefs::default(),
             theme,
             theme_set,
@@ -8344,6 +8366,90 @@ mod tests {
                 termina::event::KeyEvent::new(KeyCode::Char('2'), Modifiers::NONE)
             ))),
             Some(AppMessage::Session(SessionMessage::Text(_)))
+        ));
+    }
+
+    #[test]
+    fn configured_keys_rebind_app_actions() {
+        let (mut app, _receivers) = app_with_rx(connected());
+        active_session(&mut app);
+        let mut keys = KeysConfig::default();
+        keys.set(
+            KeyAction::CommandMenu,
+            vec![shuvarie_core::KeyChord::parse("Ctrl+K").unwrap()],
+        );
+        keys.set(
+            KeyAction::Quit,
+            vec![shuvarie_core::KeyChord::parse("Ctrl+Q").unwrap()],
+        );
+        app.apply_keys(&keys);
+
+        let ctrl = |c| {
+            Event::Terminal(TermEvent::Key(termina::event::KeyEvent::new(
+                KeyCode::Char(c),
+                Modifiers::CONTROL,
+            )))
+        };
+        assert!(matches!(
+            app.map_event(ctrl('k')),
+            Some(AppMessage::OpenCommandMenu)
+        ));
+        assert!(!matches!(
+            app.map_event(ctrl('m')),
+            Some(AppMessage::OpenCommandMenu)
+        ));
+        assert!(matches!(
+            app.map_event(ctrl('q')),
+            Some(AppMessage::RequestQuit)
+        ));
+        // With the quit action moved, Ctrl+C no longer quits on an empty
+        // composer, but it still clears a draft through `clear-input`.
+        assert!(!matches!(
+            app.map_event(ctrl('c')),
+            Some(AppMessage::RequestQuit)
+        ));
+        app.session.input.buffer.set("draft");
+        assert!(matches!(
+            app.map_event(ctrl('c')),
+            Some(AppMessage::Session(SessionMessage::Text(
+                TextAreaMessage::Clear
+            )))
+        ));
+    }
+
+    #[test]
+    fn configured_keys_rebind_tab_chords() {
+        let (mut app, _receivers) = app_with_tabs(3);
+        let mut keys = KeysConfig::default();
+        keys.set(
+            KeyAction::TabNext,
+            vec![shuvarie_core::KeyChord::parse("Alt+L").unwrap()],
+        );
+        keys.set(
+            KeyAction::Tab2,
+            vec![shuvarie_core::KeyChord::parse("F2").unwrap()],
+        );
+        app.apply_keys(&keys);
+
+        let alt = |code| {
+            Event::Terminal(TermEvent::Key(termina::event::KeyEvent::new(
+                code,
+                Modifiers::ALT,
+            )))
+        };
+        assert!(matches!(
+            app.map_event(alt(KeyCode::Char('l'))),
+            Some(AppMessage::CycleTab { forward: true })
+        ));
+        assert!(!matches!(
+            app.map_event(alt(KeyCode::Right)),
+            Some(AppMessage::CycleTab { .. })
+        ));
+        assert!(matches!(
+            app.map_event(Event::Terminal(TermEvent::Key(
+                termina::event::KeyEvent::new(KeyCode::Function(2), Modifiers::NONE)
+            ))),
+            Some(AppMessage::GotoTab { position: 1 })
         ));
     }
 

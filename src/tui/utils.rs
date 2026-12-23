@@ -1,4 +1,4 @@
-pub use keys::{alt, alt_shift, ctrl, ctrl_alt, ctrl_shift, hint_label};
+pub use keys::{KeyMap, alt, ctrl, hint_label};
 
 mod keys;
 pub mod num;

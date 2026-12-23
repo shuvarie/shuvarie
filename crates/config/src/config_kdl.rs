@@ -41,6 +41,7 @@ pub(crate) fn from_kdl_with_sections(contents: &str) -> Result<(Config, Vec<Stri
             "scenes" => config.scenes = parse_scenes(node, contents)?,
             "themes" => config.themes = parse_themes(node, contents)?,
             "retry" => config.retry = parse_retry(node, contents)?,
+            "keys" => config.keys = parse_keys(node, contents)?,
             _ => {}
         }
     }
@@ -1018,6 +1019,93 @@ fn parse_retry(node: &KdlNode, input: &str) -> Result<RetryConfig> {
     let mut config = RetryConfig::default();
     if let Some(value) = max_retries {
         config.max_retries = value;
+    }
+    Ok(config)
+}
+
+/// `keys { … }` — per-action key binding overrides. Each child is an action
+/// name with zero or more chord strings; no chords unbinds the action, and
+/// an action absent from the section keeps its built-in default.
+fn parse_keys(node: &KdlNode, input: &str) -> Result<KeysConfig> {
+    if node.entries().iter().any(|entry| entry.name().is_some()) {
+        return Err(node_error(input, node, "`keys` takes no properties", None));
+    }
+    if node.entries().iter().any(|entry| entry.name().is_none()) {
+        return Err(node_error(
+            input,
+            node,
+            "`keys` takes no positional arguments",
+            None,
+        ));
+    }
+    let mut config = KeysConfig::default();
+    for child in child_nodes(node) {
+        let name = child.name().value();
+        let Some(action) = KeyAction::from_name(name) else {
+            return Err(node_error(
+                input,
+                child,
+                format!("unknown key action `{name}`"),
+                Some(format!(
+                    "expected one of: {}",
+                    KeyAction::ALL
+                        .iter()
+                        .map(|action| format!("`{}`", action.name()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            ));
+        };
+        if child.entries().iter().any(|entry| entry.name().is_some()) {
+            return Err(node_error(
+                input,
+                child,
+                format!("`{name}` takes no properties"),
+                None,
+            ));
+        }
+        if child.children().is_some() {
+            return Err(node_error(
+                input,
+                child,
+                format!("`{name}` takes no children"),
+                None,
+            ));
+        }
+        let mut chords = Vec::new();
+        for entry in child
+            .entries()
+            .iter()
+            .filter(|entry| entry.name().is_none())
+        {
+            let KdlValue::String(text) = entry.value() else {
+                return Err(node_error(
+                    input,
+                    child,
+                    format!("`{name}` takes key chord strings"),
+                    None,
+                ));
+            };
+            let chord = KeyChord::parse(text).map_err(|err| {
+                node_error(
+                    input,
+                    child,
+                    format!("invalid key chord for `{name}`: {err}"),
+                    None,
+                )
+            })?;
+            if chords.contains(&chord) {
+                return Err(duplicate(
+                    input,
+                    child,
+                    &format!("key chord `{chord}` for `{name}`"),
+                ));
+            }
+            chords.push(chord);
+        }
+        if config.bindings.insert(action, chords).is_some() {
+            return Err(duplicate(input, child, &format!("key action `{name}`")));
+        }
     }
     Ok(config)
 }
@@ -3705,6 +3793,7 @@ pub(crate) fn to_kdl(config: &Config) -> Result<String> {
         scenes_node(&config.scenes),
         themes_node(&config.themes),
         retry_node(&config.retry),
+        keys_node(&config.keys),
     ];
     for node in sections.into_iter().flatten() {
         doc.nodes_mut().push(node);
@@ -4031,6 +4120,27 @@ fn retry_node(cfg: &RetryConfig) -> Option<KdlNode> {
         children.push(int_node("max-retries", cfg.max_retries as i128));
     }
     section_node("retry", children)
+}
+
+/// Builds `keys { … }`; omitted entirely when no action is overridden. A
+/// no-chord action node serializes without arguments, which parses back as
+/// unbound.
+fn keys_node(cfg: &KeysConfig) -> Option<KdlNode> {
+    if cfg.bindings.is_empty() {
+        return None;
+    }
+    let mut children = Vec::new();
+    for action in KeyAction::ALL {
+        let Some(chords) = cfg.bindings.get(action) else {
+            continue;
+        };
+        let mut node = KdlNode::new(action.name());
+        for chord in chords {
+            node.push(KdlEntry::new(chord.to_string()));
+        }
+        children.push(node);
+    }
+    section_node("keys", children)
 }
 
 fn permissions_node(cfg: &PermissionsConfig) -> Option<KdlNode> {

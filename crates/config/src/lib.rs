@@ -7,6 +7,7 @@ mod connections_kdl;
 mod decisions;
 mod error;
 mod kdl_util;
+mod keys;
 mod ranking;
 mod settings;
 mod trusts;
@@ -18,6 +19,7 @@ pub use self::connections::{
 pub use self::decisions::{
     DecisionConfig, DecisionLevel, DecisionOption, DecisionType, DecisionsConfig,
 };
+pub use self::keys::{Key, KeyAction, KeyChord, KeyModifiers, KeyParseError, KeysConfig};
 pub use self::ranking::RankingConfig;
 pub use self::settings::{
     SettingEdit, SettingId, SettingKind, SettingValue, SettingsScope, SettingsSnapshot,
@@ -119,6 +121,13 @@ fn merge_layer(config: &mut Config, layer: &ConfigLayer) {
             "context" => config.context = layer.config.context.clone(),
             "shell" => config.shell = layer.config.shell.clone(),
             "retry" => config.retry = layer.config.retry.clone(),
+            // `keys` merges per action so a local layer can rebind one chord
+            // without dropping the global layer's other overrides.
+            "keys" => {
+                for (action, chords) in &layer.config.keys.bindings {
+                    config.keys.bindings.insert(*action, chords.clone());
+                }
+            }
             "registries" => {
                 for (name, entry) in &layer.config.registries.entries {
                     config.registries.entries.insert(name.clone(), *entry);
@@ -430,7 +439,12 @@ pub struct Config {
 
     pub shell: ShellConfig,
 
+    /// `retry { … }` — auto-retry for provider connection failures.
     pub retry: RetryConfig,
+
+    /// `keys { … }` — per-action overrides for the TUI's key bindings. Absent
+    /// actions keep their built-in defaults; see [`KeysConfig`].
+    pub keys: KeysConfig,
 
     pub registries: RegistriesConfig,
 
@@ -8852,6 +8866,129 @@ Now we're in Plan mode: plan first, no edits.
             colors.accent,
             ThemeColors::faerun().accent,
             "unspecified roles keep the Faerun values"
+        );
+    }
+
+    #[test]
+    fn keys_section_parses_overrides_and_unbinds() {
+        let text = r#"
+            keys {
+                command-menu "Ctrl+K"
+                history-search "Ctrl+R" "Ctrl+Shift+R"
+                cycle-variant
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        let keys = &parsed.keys;
+        assert_eq!(
+            keys.chords(KeyAction::CommandMenu),
+            &[KeyChord::parse("Ctrl+K").unwrap()]
+        );
+        assert_eq!(
+            keys.chords(KeyAction::HistorySearch),
+            &[
+                KeyChord::parse("Ctrl+R").unwrap(),
+                KeyChord::parse("Ctrl+Shift+R").unwrap()
+            ]
+        );
+        assert!(keys.chords(KeyAction::CycleVariant).is_empty());
+        // An action the section does not mention keeps its default.
+        assert_eq!(
+            keys.chords(KeyAction::ToggleDrawer),
+            KeyAction::ToggleDrawer.default_chords()
+        );
+    }
+
+    #[test]
+    fn keys_section_round_trips() {
+        let text = r#"
+            keys {
+                command-menu "Ctrl+K"
+                cycle-variant
+                tab-1 "Alt+F1"
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        let rendered = config_kdl::to_kdl(&parsed).unwrap();
+        assert!(rendered.contains("keys {"), "{rendered}");
+        assert!(
+            rendered.contains("command-menu \"Ctrl+K\"")
+                || rendered.contains("command-menu Ctrl+K"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("cycle-variant"), "{rendered}");
+        assert!(
+            rendered.contains("tab-1 \"Alt+F1\"") || rendered.contains("tab-1 Alt+F1"),
+            "{rendered}"
+        );
+        let reparsed = config_kdl::from_kdl(&rendered).unwrap();
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn keys_section_is_omitted_at_defaults() {
+        let rendered = config_kdl::to_kdl(&Config::default()).unwrap();
+        assert!(!rendered.contains("keys"), "{rendered}");
+    }
+
+    #[test]
+    fn keys_section_parse_errors() {
+        for (text, needle) in [
+            ("keys { bogus \"Ctrl+K\" }", "unknown key action"),
+            ("keys \"Ctrl+K\"", "no positional arguments"),
+            ("keys { command-menu \"NotAKey\" }", "unknown key"),
+            ("keys { command-menu 42 }", "key chord strings"),
+            ("keys { command-menu \"Ctrl+K\" \"Ctrl+K\" }", "duplicate"),
+            (
+                "keys {\n    command-menu \"Ctrl+K\"\n    command-menu \"Ctrl+J\"\n}",
+                "duplicate",
+            ),
+            ("keys { command-menu \"Ctrl+K\" { } }", "takes no children"),
+            (
+                "keys { command-menu \"Ctrl+K\" x=1 }",
+                "takes no properties",
+            ),
+        ] {
+            let err = config_kdl::from_kdl(text).unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "`{text}` -> `{err}` should mention `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_chain_merges_per_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.kdl");
+        let top = dir.path().join("shuvarie.kdl");
+        std::fs::write(
+            &global,
+            r#"
+            keys {
+                command-menu "Ctrl+K"
+                history-search "F3"
+            }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(&top, r#"keys { command-menu "Ctrl+J" }"#).unwrap();
+
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
+        assert_eq!(
+            config.keys.chords(KeyAction::CommandMenu),
+            &[KeyChord::parse("Ctrl+J").unwrap()],
+            "the local layer overrides its action"
+        );
+        assert_eq!(
+            config.keys.chords(KeyAction::HistorySearch),
+            &[KeyChord::parse("F3").unwrap()],
+            "the global layer's other overrides survive"
+        );
+        assert_eq!(
+            config.keys.chords(KeyAction::ToggleDrawer),
+            KeyAction::ToggleDrawer.default_chords(),
+            "unmentioned actions keep their defaults"
         );
     }
 }
