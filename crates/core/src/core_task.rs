@@ -1427,12 +1427,11 @@ pub async fn run(
                             current,
                             prompt,
                         ) {
-                            // The manual trigger surfaces resolve/connection
-                            // failures as errors instead of the automatic
-                            // draft's silent no-op.
+                            // The manual trigger reports resolve/connection
+                            // failures too; the status bar shows them.
                             let _ = ctx
                                 .event_tx
-                                .send(Event::SessionError { error })
+                                .send(Event::TitleError { error })
                                 .await;
                         }
                     }
@@ -2635,8 +2634,9 @@ async fn restart_promoted_clock(
 /// rename that lands meanwhile wins and two racing drafts cannot clobber
 /// each other. The in-memory session and a `SessionTitleChanged` event are
 /// updated only when the swap took effect. `Err(reason)` when no model
-/// resolves or the provider client cannot be built — the automatic draft
-/// ignores it, the manual `gen-title` command reports it.
+/// resolves or the provider client cannot be built — both callers report it as
+/// an [`Event::TitleError`], and a failure inside the spawned call reports the
+/// same event.
 #[allow(clippy::too_many_arguments)]
 fn spawn_title_draft(
     clients: &mut HashMap<String, ProviderClient>,
@@ -2661,11 +2661,16 @@ fn spawn_title_draft(
     let event_tx = event_tx.clone();
     let preamble = cfg.system_prompt.clone();
     tokio::spawn(async move {
-        let Some(generated) =
-            crate::title::generate(&client, &model, preamble.as_deref(), &prompt).await
-        else {
-            return;
-        };
+        let generated =
+            match crate::title::generate(&client, &model, preamble.as_deref(), &prompt).await {
+                Ok(Some(generated)) => generated,
+                // Nothing usable came back: the provisional title stands.
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = event_tx.send(Event::TitleError { error }).await;
+                    return;
+                }
+            };
         if let Ok(true) = store.set_title_if(id, &expected, &generated).await {
             // Only when the in-memory title is still the expected one: a
             // manual rename that landed after the swap wins instead.
@@ -3586,8 +3591,9 @@ impl CoreCtx {
                         // upgrades it only while no manual rename has
                         // landed meanwhile. Fire-and-forget — a failed or
                         // empty generation keeps the built-in title.
-                        if title_cfg.auto_gen && !self.headless {
-                            let _ = spawn_title_draft(
+                        if title_cfg.auto_gen
+                            && !self.headless
+                            && let Err(error) = spawn_title_draft(
                                 &mut self.clients,
                                 &mut self.connections,
                                 &self.event_tx,
@@ -3597,7 +3603,11 @@ impl CoreCtx {
                                 &title_cfg,
                                 title,
                                 content.clone(),
-                            );
+                            )
+                        {
+                            // Surface the failure in the status bar; the turn
+                            // itself runs on.
+                            let _ = self.event_tx.send(Event::TitleError { error }).await;
                         }
                     }
                     Err(e) => {

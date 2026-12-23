@@ -1193,10 +1193,9 @@ async fn run_worker_agent(
             }
             Ok(_) => {}
             Err(e) => {
-                let message = format!(
-                    "subagent '{}' failed: {e}",
-                    parent.as_deref().unwrap_or_default()
-                );
+                // `parent` is the run's label: a subagent's spawning call id, or
+                // a helper completion's tag (`title`, `compaction`, …).
+                let message = format!("{} failed: {e}", parent.as_deref().unwrap_or_default());
                 let _ = activity_tx
                     .send(StreamItem::Error {
                         message: message.clone(),

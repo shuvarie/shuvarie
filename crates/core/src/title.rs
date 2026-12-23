@@ -279,18 +279,18 @@ pub fn resolve_model(
 }
 
 /// Ask `model` to title the session from the user's first prompt. `preamble`
-/// overrides the built-in title system prompt. Returns the sanitized reply,
-/// or `None` when the call failed or the reply is empty — the provisional
-/// title stands in both cases.
+/// overrides the built-in title system prompt. Returns the sanitized reply, or
+/// `Ok(None)` when the reply holds nothing usable (or the prompt is blank) — the
+/// provisional title stands — and `Err(reason)` when the call itself failed.
 pub async fn generate(
     client: &ProviderClient,
     model: &str,
     preamble: Option<&str>,
     prompt: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let prompt: String = prompt.trim().chars().take(PROMPT_MAX_CHARS).collect();
     if prompt.is_empty() {
-        return None;
+        return Ok(None);
     }
     let task = format!(
         "Write the session title for the following first message of a new \
@@ -310,13 +310,16 @@ pub async fn generate(
         context_budget: None,
         max_tokens: None,
     };
-    let reply = client.run_worker(&req).await.ok()?;
-    // Drain activity to avoid backpressure. The receiver is closed first so
-    // the drain is bounded by the buffered items: a leaked sender (e.g. one
-    // kept alive inside an agent hook) must not hang the title call forever.
+    // The title call's activity has no consumer: close the receiver up front so
+    // a streaming reply (more than the channel's 16 buffered items) never
+    // blocks the worker on a full channel while the call is in flight. Sends
+    // then fail immediately, and the drain below only reads whatever was
+    // buffered before the close — a leaked sender (e.g. one kept alive inside
+    // an agent hook) cannot hang the title call either.
     activity_rx.close();
+    let reply = client.run_worker(&req).await?;
     while activity_rx.recv().await.is_some() {}
-    clean(&reply)
+    Ok(clean(&reply))
 }
 
 /// Sanitize a model reply into a single-line title: the first non-empty

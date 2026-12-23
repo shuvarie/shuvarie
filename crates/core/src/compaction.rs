@@ -1004,6 +1004,10 @@ pub async fn summarize(
             .await;
     }
     let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<shuvarie_llm::StreamItem>(16);
+    // Nothing consumes a compaction helper's activity stream: close the
+    // receiver up front so a streaming reply larger than the channel cannot
+    // block the worker on a full channel while the call is in flight.
+    activity_rx.close();
     let usage = std::sync::Arc::new(std::sync::Mutex::new(shuvarie_llm::TokenUsage::default()));
     let result = {
         let req = shuvarie_llm::WorkerRequest {
@@ -1020,11 +1024,9 @@ pub async fn summarize(
             max_tokens: Some(max_tokens),
         };
         client.run_worker(&req).await
-        // `req` still holds an `activity_tx` clone: dropping it here (before
-        // the drain below) lets the activity channel close once the agent's
-        // internal clones do, instead of blocking `recv` forever.
     };
-    // Drain activity to avoid backpressure.
+    // The receiver is already closed: the drain is bounded by whatever was
+    // buffered, and a sender kept alive inside a hook cannot hang it.
     while activity_rx.recv().await.is_some() {}
     result
 }

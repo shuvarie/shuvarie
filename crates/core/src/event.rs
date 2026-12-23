@@ -330,6 +330,12 @@ pub enum Event {
         id: uuid::Uuid,
         title: String,
     },
+    /// An LLM title draft failed (no model resolved, the provider client could
+    /// not be built, or the call itself errored). The session keeps its current
+    /// title; the TUI shows `error` in the status bar.
+    TitleError {
+        error: String,
+    },
     SessionError {
         error: String,
     },

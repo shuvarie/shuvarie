@@ -544,6 +544,10 @@ impl Decisions {
             ));
         };
         let (activity_tx, mut activity_rx) = tokio::sync::mpsc::channel::<StreamItem>(16);
+        // Nothing consumes a check's activity stream: close the receiver up
+        // front so a streaming reply larger than the channel cannot block the
+        // worker on a full channel while the call is in flight.
+        activity_rx.close();
         let request = WorkerRequest {
             client: client.clone(),
             // Not a subagent spawn: this run is a check the user does not watch,
@@ -560,10 +564,8 @@ impl Decisions {
             max_tokens: None,
         };
         let reply = client.run_worker(&request).await?;
-        // The answer is already in hand: close first so the drain is bounded by
-        // what is buffered, and a sender kept alive inside a hook cannot hang
-        // the check forever.
-        activity_rx.close();
+        // The receiver is already closed: the drain is bounded by whatever was
+        // buffered, and a sender kept alive inside a hook cannot hang the check.
         while activity_rx.recv().await.is_some() {}
         parse_worker_verdict(&reply)
     }

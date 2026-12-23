@@ -133,6 +133,7 @@ pub async fn run_cli(args: RunArgs, mut core: CoreHandle) -> color_eyre::Result<
             }
             Event::CompactionStarted => eprintln!("compacting context…"),
             Event::CompactionNotice { text } => eprintln!("{text}"),
+            Event::TitleError { error } => eprintln!("title error: {error}"),
             Event::ShellWarning { message } => eprintln!("warning: {message}"),
             Event::ConfigError { error } => eprintln!("config error: {error}"),
             Event::McpError { error } => eprintln!("MCP error: {error}"),

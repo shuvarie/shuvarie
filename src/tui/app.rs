@@ -1871,6 +1871,11 @@ impl App {
             CoreEvent::SessionTitleChanged { id, title } => {
                 Some(AppMessage::SessionTitleChanged { id, title })
             }
+            CoreEvent::TitleError { error } => {
+                Some(AppMessage::Session(SessionMessage::ShowStatus {
+                    status: format!("error: {error}"),
+                }))
+            }
             CoreEvent::SideQuestion { event, .. } => {
                 Some(AppMessage::Session(SessionMessage::SideQuestion(event)))
             }
@@ -7134,6 +7139,27 @@ mod tests {
             title: "After".into(),
         });
         assert_eq!(app.session.session_title.as_deref(), Some("After"));
+    }
+
+    /// A failed background title draft lands in the status bar (not the error
+    /// banner): the session keeps its title and the row carries the message.
+    #[test]
+    fn title_error_event_shows_in_the_status_bar() {
+        let mut app = app_with(connected());
+        active_session(&mut app);
+        let tab = app.tabs[app.active_index()].id;
+        let msg = app
+            .map_core_event(
+                tab,
+                CoreEvent::TitleError {
+                    error: "title failed: HTTP 401".into(),
+                },
+            )
+            .expect("title error maps to a message");
+        app.update(msg);
+        let status = app.session.status.as_deref().unwrap_or_default();
+        assert!(status.contains("HTTP 401"), "status bar: {status:?}");
+        assert!(app.session.error.is_none(), "not the error banner");
     }
 
     #[test]

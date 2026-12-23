@@ -468,6 +468,16 @@ fn spawn_mock_openai_recording(
     reply: &'static str,
     bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 ) -> std::net::SocketAddr {
+    spawn_mock_openai_chunks(vec![reply.to_string()], bodies)
+}
+
+/// A streaming mock that splits the reply across one SSE delta per element of
+/// `chunks`, so a test can produce more stream items than a helper's activity
+/// channel buffers.
+fn spawn_mock_openai_chunks(
+    chunks: Vec<String>,
+    bodies: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) -> std::net::SocketAddr {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
@@ -512,10 +522,16 @@ fn spawn_mock_openai_recording(
                     .expect("request sink poisoned")
                     .push(String::from_utf8_lossy(&buf[end..]).into_owned());
             }
-            let sse = format!(
-                "data: {{\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{reply}\"}}}}]}}\n\n\
-                 data: {{\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
-                 data: [DONE]\n\n"
+            let mut sse = String::new();
+            for chunk in &chunks {
+                let content = serde_json::to_string(chunk).expect("json string");
+                sse.push_str(&format!(
+                    "data: {{\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{content}}}}}]}}\n\n"
+                ));
+            }
+            sse.push_str(
+                "data: {\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                 data: [DONE]\n\n",
             );
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -748,6 +764,154 @@ async fn gen_title_command_drafts_the_title_from_the_first_prompt() {
     let _ = handle.await;
 }
 
+/// A streamed title reply with more deltas than the helper's activity channel
+/// buffers still lands the generated title: the title call consumes none of
+/// that activity, so it must not block the worker on a full channel.
+#[tokio::test]
+async fn auto_gen_title_survives_a_multi_chunk_streamed_reply() {
+    let mut chunks = vec!["Mocked title\n".to_string()];
+    chunks.extend(vec!["x".to_string(); 64]);
+    let addr = spawn_mock_openai_chunks(chunks, Default::default());
+    let mut connections = empty_connections();
+    connections.providers.insert(
+        "mock".into(),
+        ProviderConfig::new(
+            "mock",
+            "openai-compat",
+            Some("sk-test".into()),
+            Some(format!("http://{addr}/v1")),
+        ),
+    );
+    connections.active = Some(Active {
+        provider: "mock".into(),
+        model: Some("test-model".into()),
+        variant: None,
+    });
+    let mut config = empty_config();
+    config.ui.title = TitleConfig {
+        auto_gen: true,
+        model: Some("test-model".into()),
+        ..TitleConfig::default()
+    };
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let handle = tokio::spawn(run(
+        config,
+        connections,
+        Store::open_in_memory().await.unwrap(),
+        StartupSession::None,
+        None,
+        None,
+        permissions_for_tests(),
+        TrustGrants::all(),
+        shuvarie_core::SceneSet {
+            scenes: Default::default(),
+            warnings: Vec::new(),
+        },
+        cmd_rx,
+        event_tx,
+    ));
+    recv_skills_loaded(&mut event_rx).await;
+
+    cmd_tx
+        .send(Command::SendMessage {
+            content: "hello world".into(),
+            attachments: Vec::new(),
+            model: None,
+        })
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let generated = loop {
+        let ev = tokio::time::timeout(deadline - tokio::time::Instant::now(), event_rx.recv())
+            .await
+            .expect("timed out waiting for the generated title")
+            .expect("core task ended");
+        if let Event::SessionTitleChanged { title, .. } = ev {
+            break title;
+        }
+    };
+    assert_eq!(generated, "Mocked title");
+
+    drop(cmd_tx);
+    let _ = handle.await;
+}
+
+/// A provider failure inside the title call surfaces as a `TitleError` (the
+/// TUI's status-bar notice) instead of vanishing into the built-in title.
+#[tokio::test]
+async fn gen_title_reports_a_provider_failure() {
+    let mut connections = empty_connections();
+    connections.providers.insert(
+        "dead".into(),
+        ProviderConfig::new(
+            "dead",
+            "openai-compat",
+            Some("sk-test".into()),
+            Some("http://127.0.0.1:9/v1".into()),
+        ),
+    );
+    connections.active = Some(Active {
+        provider: "dead".into(),
+        model: Some("test-model".into()),
+        variant: None,
+    });
+    let mut config = empty_config();
+    config.ui.title.model = Some("test-model".into());
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let handle = tokio::spawn(run(
+        config,
+        connections,
+        Store::open_in_memory().await.unwrap(),
+        StartupSession::None,
+        None,
+        None,
+        permissions_for_tests(),
+        TrustGrants::all(),
+        shuvarie_core::SceneSet {
+            scenes: Default::default(),
+            warnings: Vec::new(),
+        },
+        cmd_rx,
+        event_tx,
+    ));
+    recv_skills_loaded(&mut event_rx).await;
+
+    cmd_tx
+        .send(Command::SendMessage {
+            content: "hello world".into(),
+            attachments: Vec::new(),
+            model: None,
+        })
+        .await
+        .unwrap();
+    let mut saw_created = false;
+    while !saw_created {
+        let ev = event_rx.recv().await.expect("core task ended");
+        saw_created = matches!(ev, Event::SessionCreated { .. });
+    }
+    cmd_tx.send(Command::GenTitle).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let error = loop {
+        let ev = tokio::time::timeout(deadline - tokio::time::Instant::now(), event_rx.recv())
+            .await
+            .expect("timed out waiting for the title error")
+            .expect("core task ended");
+        if let Event::TitleError { error } = ev {
+            break error;
+        }
+    };
+    assert!(error.contains("title"), "unexpected title error: {error}");
+
+    drop(cmd_tx);
+    let _ = handle.await;
+}
+
 /// The `gen-title` command's guards: without a session it reports
 /// `no active session`, with a session but no user prompt yet it reports
 /// `no user prompt yet`, and with a title provider that resolves no model
@@ -819,10 +983,26 @@ async fn gen_title_command_reports_guards_and_resolve_failures() {
         saw_created = matches!(ev, Event::SessionCreated { .. });
     }
     cmd_tx.send(Command::GenTitle).await.unwrap();
-    next_session_error(&mut event_rx, "no model available for title generation").await;
+    next_title_error(&mut event_rx, "no model available for title generation").await;
 
     drop(cmd_tx);
     let _ = handle.await;
+}
+
+/// Drain events until the next `TitleError` (the status-bar notice), which must
+/// carry `expected`.
+async fn next_title_error(event_rx: &mut tokio::sync::mpsc::Receiver<Event>, expected: &str) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let ev = tokio::time::timeout(deadline - tokio::time::Instant::now(), event_rx.recv())
+            .await
+            .expect("timed out waiting for the gen-title error")
+            .expect("core task ended");
+        if let Event::TitleError { error } = ev {
+            assert_eq!(error, expected, "unexpected title error");
+            return;
+        }
+    }
 }
 
 /// Drain events until the next `SessionError`, which must carry `expected`.
