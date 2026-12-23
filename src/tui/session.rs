@@ -5282,8 +5282,12 @@ mod tests {
                 name: "rust-analyzer".into(),
                 language: "rust".into(),
                 status: shuvarie_core::ServerStatus::Running,
-                pid: None,
-                diagnostics: 3,
+                diagnostics: shuvarie_core::DiagnosticCounts {
+                    errors: 1,
+                    warnings: 2,
+                    infos: 0,
+                    hints: 0,
+                },
                 error: None,
             }],
         });
@@ -5300,7 +5304,7 @@ mod tests {
         assert!(info.contains("↑10.1k ↓12.3k"), "row {y}: {info:?}");
         assert!(info.contains("84k/200k (42%)"), "row {y}: {info:?}");
         assert!(info.contains("$0.12"), "row {y}: {info:?}");
-        assert!(info.contains("⚑3"), "row {y}: {info:?}");
+        assert!(info.contains("✗1 ⚠2"), "row {y}: {info:?}");
         let (footer_y, _) = find_row(&buf, hint_label("Ctrl+M").as_ref());
         assert_eq!(footer_y + 1, buf.area().height, "footer is the last row");
         assert_eq!(y, footer_y - 1, "info line sits between status and footer");

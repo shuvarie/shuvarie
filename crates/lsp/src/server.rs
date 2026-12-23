@@ -18,10 +18,13 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tower::ServiceBuilder;
 
-use crate::types::DiagnosticInfo;
+use crate::types::{DiagnosticEvent, DiagnosticInfo};
 
 struct ClientState {
-    on_diagnostics: tokio::sync::mpsc::UnboundedSender<(Url, Vec<DiagnosticInfo>)>,
+    /// The server this router belongs to: stamped onto every published batch so
+    /// the manager can attribute diagnostics to the server that sent them.
+    server: String,
+    on_diagnostics: tokio::sync::mpsc::UnboundedSender<DiagnosticEvent>,
 }
 
 struct Stop;
@@ -53,7 +56,7 @@ impl Server {
         language: String,
         command: &[String],
         _root_uri: Url,
-        on_diagnostics: tokio::sync::mpsc::UnboundedSender<(Url, Vec<DiagnosticInfo>)>,
+        on_diagnostics: tokio::sync::mpsc::UnboundedSender<DiagnosticEvent>,
     ) -> Result<Self, String> {
         let bin = command
             .first()
@@ -86,7 +89,7 @@ impl Server {
                 .layer(TracingLayer::default())
                 .layer(CatchUnwindLayer::default())
                 .layer(ConcurrencyLayer::default())
-                .service(client_router(on_diagnostics.clone()))
+                .service(client_router(name.clone(), on_diagnostics.clone()))
         });
 
         let compat_in = stdout.compat();
@@ -207,10 +210,6 @@ impl Server {
         }
     }
 
-    pub async fn pid(&self) -> Option<u32> {
-        self.child.lock().await.id()
-    }
-
     pub async fn kill(&self) {
         let mut child = self.child.lock().await;
         let _ = child.kill().await;
@@ -229,9 +228,13 @@ impl Server {
 /// the resulting error could surface was the TUI's terminal — the stray text
 /// this router exists to prevent.
 fn client_router(
-    on_diagnostics: tokio::sync::mpsc::UnboundedSender<(Url, Vec<DiagnosticInfo>)>,
+    server: String,
+    on_diagnostics: tokio::sync::mpsc::UnboundedSender<DiagnosticEvent>,
 ) -> Router<ClientState> {
-    let mut router = Router::new(ClientState { on_diagnostics });
+    let mut router = Router::new(ClientState {
+        server,
+        on_diagnostics,
+    });
     router
         .notification::<PublishDiagnostics>(|this, params| {
             let diagnostics: Vec<DiagnosticInfo> = params
@@ -239,7 +242,9 @@ fn client_router(
                 .iter()
                 .map(DiagnosticInfo::from_lsp_types)
                 .collect();
-            let _ = this.on_diagnostics.send((params.uri.clone(), diagnostics));
+            let _ =
+                this.on_diagnostics
+                    .send((this.server.clone(), params.uri.clone(), diagnostics));
             std::ops::ControlFlow::Continue(())
         })
         .notification::<Progress>(|_this, _params| std::ops::ControlFlow::Continue(()))
@@ -300,7 +305,7 @@ mod tests {
     #[test]
     fn unhandled_notifications_do_not_stop_the_main_loop() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut service = client_router(tx);
+        let mut service = client_router("rust".to_string(), tx);
         for method in [
             "window/logMessage",
             "window/showMessage",

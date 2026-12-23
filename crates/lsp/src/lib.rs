@@ -27,4 +27,4 @@ mod util;
 
 pub use config::{LspConfig, LspServerSpec};
 pub use manager::{LspManager, ServerListEntry, ServerListStatus};
-pub use types::{DiagnosticInfo, DiagnosticSeverity, LspStatus, ServerStatus};
+pub use types::{DiagnosticCounts, DiagnosticInfo, DiagnosticSeverity, LspStatus, ServerStatus};

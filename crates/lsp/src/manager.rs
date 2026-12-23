@@ -8,7 +8,10 @@ use tokio::task::JoinHandle;
 use crate::config::LspServerSpec;
 use crate::registry;
 use crate::server::Server;
-use crate::types::{DiagnosticInfo, DiagnosticMap, DiagnosticUpdate, LspStatus, ServerStatus};
+use crate::types::{
+    DiagnosticCounts, DiagnosticEvent, DiagnosticInfo, DiagnosticMap, DiagnosticUpdate, LspStatus,
+    ServerStatus,
+};
 use crate::util::{language_for_extension, matches_filter, to_file_url};
 
 pub struct LspManager {
@@ -16,11 +19,12 @@ pub struct LspManager {
     enabled: bool,
     specs: BTreeMap<String, LspServerSpec>,
     servers: BTreeMap<String, Server>,
-    diagnostics: DiagnosticMap,
-    diagnostics_rx:
-        tokio::sync::mpsc::UnboundedReceiver<(async_lsp::lsp_types::Url, Vec<DiagnosticInfo>)>,
-    diagnostics_tx:
-        tokio::sync::mpsc::UnboundedSender<(async_lsp::lsp_types::Url, Vec<DiagnosticInfo>)>,
+    /// Published diagnostics per server, then per workspace-relative path: what
+    /// each server currently reports, so one server's counts never bleed into
+    /// another's row in the sidebar.
+    diagnostics: BTreeMap<String, DiagnosticMap>,
+    diagnostics_rx: tokio::sync::mpsc::UnboundedReceiver<DiagnosticEvent>,
+    diagnostics_tx: tokio::sync::mpsc::UnboundedSender<DiagnosticEvent>,
     supervisor: Option<JoinHandle<()>>,
     on_status: tokio::sync::mpsc::UnboundedSender<()>,
 }
@@ -38,7 +42,7 @@ impl LspManager {
             enabled,
             specs,
             servers: BTreeMap::new(),
-            diagnostics: DiagnosticMap::new(),
+            diagnostics: BTreeMap::new(),
             diagnostics_rx: diag_rx,
             diagnostics_tx: diag_tx,
             supervisor: None,
@@ -58,10 +62,6 @@ impl LspManager {
         &self.specs
     }
 
-    pub fn diagnostics(&self) -> &DiagnosticMap {
-        &self.diagnostics
-    }
-
     pub fn has_active_servers(&self) -> bool {
         !self.servers.is_empty()
     }
@@ -78,8 +78,9 @@ impl LspManager {
         // supervisor relay diagnostics to a channel the core task polls. For simplicity
         // here, we drain in-band on each public call via `pump_diagnostics`.
         self.supervisor = Some(tokio::spawn(async move {
-            while let Some((uri, diags)) = rx.recv().await {
+            while let Some((server, uri, diags)) = rx.recv().await {
                 // Forwarded to a no-op here; core task calls pump_diagnostics instead.
+                let _ = server;
                 let _ = uri;
                 let _ = diags;
             }
@@ -98,7 +99,7 @@ impl LspManager {
 
     pub async fn pump_diagnostics(&mut self) -> Vec<DiagnosticUpdate> {
         let mut updates = Vec::new();
-        while let Ok((uri, diags)) = self.diagnostics_rx.try_recv() {
+        while let Ok((server, uri, diags)) = self.diagnostics_rx.try_recv() {
             let path = uri
                 .to_file_path()
                 .ok()
@@ -113,10 +114,11 @@ impl LspManager {
                 path: path.clone(),
                 diagnostics: diags.clone(),
             });
+            let published = self.diagnostics.entry(server).or_default();
             if diags.is_empty() {
-                self.diagnostics.remove(&path);
+                published.remove(&path);
             } else {
-                self.diagnostics.insert(path, diags);
+                published.insert(path, diags);
             }
         }
         updates
@@ -126,7 +128,6 @@ impl LspManager {
         self.servers
             .iter()
             .map(|(name, srv)| {
-                let pid = srv.child.try_lock().ok().and_then(|c| c.id());
                 let error = srv.exit_error();
                 LspStatus {
                     name: name.clone(),
@@ -136,12 +137,20 @@ impl LspManager {
                     } else {
                         ServerStatus::Running
                     },
-                    pid,
-                    diagnostics: self.diagnostics.values().map(|v| v.len()).sum(),
+                    diagnostics: self.counts_for(name),
                     error,
                 }
             })
             .collect()
+    }
+
+    /// The severity tally of the diagnostics `name` has published, across every
+    /// file it reports on.
+    fn counts_for(&self, name: &str) -> DiagnosticCounts {
+        self.diagnostics
+            .get(name)
+            .map(|published| DiagnosticCounts::count(published.values().flatten()))
+            .unwrap_or_default()
     }
 
     /// Servers whose main loop stopped with an error since the last call,
@@ -211,6 +220,9 @@ impl LspManager {
         let _ = server.shutdown().await;
         server.kill().await;
         server.main_loop.abort();
+        // A stopped server can publish nothing more: its diagnostics would
+        // otherwise linger and keep counting toward `diagnostics_for`.
+        self.diagnostics.remove(name);
         let _ = self.on_status.send(());
         Ok(())
     }
@@ -311,7 +323,12 @@ impl LspManager {
     }
 
     pub fn diagnostics_for(&self, path: &str) -> Vec<DiagnosticInfo> {
-        self.diagnostics.get(path).cloned().unwrap_or_default()
+        self.diagnostics
+            .values()
+            .filter_map(|published| published.get(path))
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     /// Open the given files with their matching LSP servers (starting the
@@ -398,3 +415,86 @@ impl ServerListStatus {
 }
 
 pub type SharedManager = Arc<Mutex<LspManager>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DiagnosticSeverity;
+
+    fn diagnostic(severity: DiagnosticSeverity) -> DiagnosticInfo {
+        DiagnosticInfo {
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 2,
+            severity,
+            source: None,
+            code: None,
+            message: severity.as_str().to_string(),
+        }
+    }
+
+    fn url(path: &str) -> async_lsp::lsp_types::Url {
+        async_lsp::lsp_types::Url::from_file_path(format!("/ws/{path}")).expect("file url")
+    }
+
+    /// Each server's published diagnostics are tallied on their own, split by
+    /// severity, and a republish with no diagnostics clears that file's tally.
+    #[tokio::test]
+    async fn diagnostics_are_counted_per_server_and_per_severity() {
+        let mut manager = LspManager::new(PathBuf::from("/ws"), true, BTreeMap::new());
+        manager
+            .diagnostics_tx
+            .send((
+                "rust".to_string(),
+                url("a.rs"),
+                vec![
+                    diagnostic(DiagnosticSeverity::Error),
+                    diagnostic(DiagnosticSeverity::Warning),
+                    diagnostic(DiagnosticSeverity::Information),
+                    diagnostic(DiagnosticSeverity::Hint),
+                ],
+            ))
+            .expect("send rust diagnostics");
+        manager
+            .diagnostics_tx
+            .send((
+                "go".to_string(),
+                url("a.go"),
+                vec![diagnostic(DiagnosticSeverity::Warning)],
+            ))
+            .expect("send go diagnostics");
+        let updates = manager.pump_diagnostics().await;
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            manager.counts_for("rust"),
+            DiagnosticCounts {
+                errors: 1,
+                warnings: 1,
+                infos: 1,
+                hints: 1,
+            }
+        );
+        assert_eq!(
+            manager.counts_for("go"),
+            DiagnosticCounts {
+                errors: 0,
+                warnings: 1,
+                infos: 0,
+                hints: 0,
+            }
+        );
+        assert_eq!(manager.diagnostics_for("a.rs").len(), 4);
+        assert_eq!(manager.diagnostics_for("a.go").len(), 1);
+
+        // A clean republish drops the file from the server's tally.
+        manager
+            .diagnostics_tx
+            .send(("rust".to_string(), url("a.rs"), Vec::new()))
+            .expect("send cleared diagnostics");
+        manager.pump_diagnostics().await;
+        assert!(manager.counts_for("rust").is_empty());
+        assert!(manager.diagnostics_for("a.rs").is_empty());
+        assert_eq!(manager.counts_for("go").warnings, 1);
+    }
+}

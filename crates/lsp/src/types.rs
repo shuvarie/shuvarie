@@ -30,9 +30,43 @@ pub struct LspStatus {
     pub name: String,
     pub language: String,
     pub status: ServerStatus,
-    pub pid: Option<u32>,
-    pub diagnostics: usize,
+    pub diagnostics: DiagnosticCounts,
     pub error: Option<String>,
+}
+
+/// How many diagnostics a server has published, split by severity so the
+/// sidebar can show errors, warnings and infos apart rather than as one total.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiagnosticCounts {
+    pub errors: usize,
+    pub warnings: usize,
+    pub infos: usize,
+    pub hints: usize,
+}
+
+impl DiagnosticCounts {
+    /// Tally `diagnostics` by severity.
+    pub fn count<'a>(diagnostics: impl IntoIterator<Item = &'a DiagnosticInfo>) -> Self {
+        let mut counts = Self::default();
+        for diagnostic in diagnostics {
+            match diagnostic.severity {
+                DiagnosticSeverity::Error => counts.errors += 1,
+                DiagnosticSeverity::Warning => counts.warnings += 1,
+                DiagnosticSeverity::Information => counts.infos += 1,
+                DiagnosticSeverity::Hint => counts.hints += 1,
+            }
+        }
+        counts
+    }
+
+    /// No diagnostic of any severity.
+    pub fn is_empty(self) -> bool {
+        self.total() == 0
+    }
+
+    pub fn total(self) -> usize {
+        self.errors + self.warnings + self.infos + self.hints
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,3 +137,8 @@ pub struct DiagnosticUpdate {
 }
 
 pub type DiagnosticMap = BTreeMap<String, Vec<DiagnosticInfo>>;
+
+/// A `textDocument/publishDiagnostics` batch on its way from a server's client
+/// router to the manager: which server sent it, for which document, and the
+/// diagnostics themselves.
+pub type DiagnosticEvent = (String, async_lsp::lsp_types::Url, Vec<DiagnosticInfo>);

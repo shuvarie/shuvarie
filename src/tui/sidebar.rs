@@ -2,8 +2,8 @@ use ratatui::layout::{Alignment, Rect};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Padding, Paragraph};
 use shuvarie_core::{
-    LspStatus, McpStatus, McpStatusState, ServerStatus, SidebarPref, Skill, SkillWarning,
-    peaks::PeakSchedule,
+    DiagnosticCounts, LspStatus, McpStatus, McpStatusState, ServerStatus, SidebarPref, Skill,
+    SkillWarning, peaks::PeakSchedule,
 };
 use shuvarie_llm::TokenUsage;
 use termina::event::{KeyCode, KeyEvent};
@@ -301,9 +301,7 @@ impl Sidebar {
                 }
                 spans.push(Span::raw(" ").fg(theme::text_muted()));
                 spans.push(Span::raw(s.name.clone()).fg(theme::text()));
-                if s.diagnostics > 0 {
-                    spans.push(Span::raw(format!(" ⚑{}", s.diagnostics)).fg(theme::warning()));
-                }
+                spans.extend(diagnostic_count_spans(s.diagnostics));
             }
         }
         if !self.mcp_servers.is_empty() {
@@ -383,12 +381,7 @@ impl Sidebar {
                     Span::raw(" ").fg(theme::text_muted()),
                     Span::raw(s.name.clone()).fg(theme::text()),
                 ];
-                if let Some(pid) = s.pid {
-                    row.push(Span::raw(format!(" #{pid}")).fg(theme::text_muted()));
-                }
-                if s.diagnostics > 0 {
-                    row.push(Span::raw(format!("  ⚑{}", s.diagnostics)).fg(theme::warning()));
-                }
+                row.extend(diagnostic_count_spans(s.diagnostics));
                 lines.push(Line::from(row));
                 if let Some(err) = &s.error {
                     lines.push(
@@ -488,6 +481,22 @@ fn server_marker(status: ServerStatus) -> Option<(&'static str, Color)> {
     }
 }
 
+/// The severity tally of an LSP server's diagnostics, one span per non-empty
+/// severity — `✗2 ⚠5 ℹ1` — each in its own colour, so an error never reads as
+/// just another warning. Hints trail in muted ink; a clean server adds nothing.
+fn diagnostic_count_spans(counts: DiagnosticCounts) -> Vec<Span<'static>> {
+    [
+        (counts.errors, "✗", theme::error()),
+        (counts.warnings, "⚠", theme::warning()),
+        (counts.infos, "ℹ", theme::accent()),
+        (counts.hints, "✎", theme::text_dim()),
+    ]
+    .into_iter()
+    .filter(|(n, _, _)| *n > 0)
+    .map(|(n, glyph, color)| Span::raw(format!(" {glyph}{n}")).fg(color))
+    .collect()
+}
+
 /// Marker for an MCP server state. Unlike LSP the snapshot has no
 /// transitional state, so every state has a fixed marker.
 fn mcp_marker_span(state: McpStatusState) -> Span<'static> {
@@ -565,6 +574,56 @@ mod tests {
         sidebar.update(SidebarMessage::SetWidth { cols: 100 });
         let rendered = text(sidebar.rendered_lines());
         assert!(!rendered.contains("MCP"), "body: {rendered}");
+    }
+
+    #[test]
+    fn lsp_row_splits_diagnostics_by_severity_and_has_no_pid() {
+        let mut sidebar = Sidebar::new();
+        sidebar.update(SidebarMessage::UpdateLsp {
+            servers: vec![lsp_status(
+                "rust-analyzer",
+                ServerStatus::Running,
+                counts(2, 1, 3, 0),
+            )],
+        });
+        let lines = sidebar.rendered_lines();
+        let row = lines
+            .iter()
+            .find(|l| text(std::slice::from_ref(*l)).contains("rust-analyzer"))
+            .expect("an LSP row");
+        assert_eq!(
+            text(std::slice::from_ref(row)),
+            "  ✓ rust-analyzer ✗2 ⚠1 ℹ3"
+        );
+        let color_of = |glyph: &str| {
+            row.spans
+                .iter()
+                .find(|s| s.content.contains(glyph))
+                .expect("a severity mark")
+                .style
+                .fg
+        };
+        assert_eq!(color_of("✗"), Some(theme::error()));
+        assert_eq!(color_of("⚠"), Some(theme::warning()));
+        assert_eq!(color_of("ℹ"), Some(theme::accent()));
+    }
+
+    #[test]
+    fn lsp_row_of_a_clean_server_carries_no_severity_marks() {
+        let mut sidebar = Sidebar::new();
+        sidebar.update(SidebarMessage::UpdateLsp {
+            servers: vec![lsp_status(
+                "rust-analyzer",
+                ServerStatus::Running,
+                counts(0, 0, 0, 0),
+            )],
+        });
+        let rendered = text(sidebar.rendered_lines());
+        let row = rendered
+            .lines()
+            .find(|l| l.contains("rust-analyzer"))
+            .expect("an LSP row");
+        assert_eq!(row, "  ✓ rust-analyzer");
     }
 
     fn skill(name: &str, builtin: Option<&'static str>, global: bool) -> Skill {
@@ -1104,12 +1163,20 @@ mod tests {
         assert!(!rendered.contains("R900k"), "no read metrics: {rendered}");
     }
 
-    fn lsp_status(name: &str, status: ServerStatus, diagnostics: usize) -> LspStatus {
+    fn counts(errors: usize, warnings: usize, infos: usize, hints: usize) -> DiagnosticCounts {
+        DiagnosticCounts {
+            errors,
+            warnings,
+            infos,
+            hints,
+        }
+    }
+
+    fn lsp_status(name: &str, status: ServerStatus, diagnostics: DiagnosticCounts) -> LspStatus {
         LspStatus {
             name: name.to_string(),
             language: name.to_string(),
             status,
-            pid: None,
             diagnostics,
             error: None,
         }
@@ -1378,8 +1445,8 @@ mod tests {
         });
         sidebar.update(SidebarMessage::UpdateLsp {
             servers: vec![
-                lsp_status("rust-analyzer", ServerStatus::Running, 3),
-                lsp_status("gopls", ServerStatus::Stopped, 0),
+                lsp_status("rust-analyzer", ServerStatus::Running, counts(1, 2, 3, 0)),
+                lsp_status("gopls", ServerStatus::Stopped, counts(0, 0, 0, 0)),
             ],
         });
         let line = sidebar.collapsed_line(200);
@@ -1389,7 +1456,10 @@ mod tests {
         assert!(rendered.contains("R10.1k"), "body: {rendered}");
         assert!(!rendered.contains("CH"), "body: {rendered}");
         assert!(rendered.contains("$0.12"), "body: {rendered}");
-        assert!(rendered.contains("✓ rust-analyzer ⚑3"), "body: {rendered}");
+        assert!(
+            rendered.contains("✓ rust-analyzer ✗1 ⚠2 ℹ3"),
+            "body: {rendered}"
+        );
         assert!(rendered.contains("○ gopls"), "body: {rendered}");
         assert!(!rendered.contains("Skills"), "body: {rendered}");
         assert!(!rendered.contains("Todos"), "body: {rendered}");
@@ -1423,7 +1493,11 @@ mod tests {
     fn collapsed_line_omits_lsp_when_disabled_or_empty() {
         let mut sidebar = Sidebar::new();
         sidebar.lsp_enabled = false;
-        sidebar.lsp_servers = vec![lsp_status("rust-analyzer", ServerStatus::Running, 0)];
+        sidebar.lsp_servers = vec![lsp_status(
+            "rust-analyzer",
+            ServerStatus::Running,
+            counts(0, 0, 0, 0),
+        )];
         let line = sidebar.collapsed_line(200);
         let rendered: String = line.spans.iter().map(|s| s.content.to_string()).collect();
         assert!(!rendered.contains("rust-analyzer"), "body: {rendered}");
@@ -1439,11 +1513,15 @@ mod tests {
         let mut sidebar = Sidebar::new();
         sidebar.update(SidebarMessage::UpdateLsp {
             servers: vec![
-                lsp_status("rust-analyzer-with-a-long-name", ServerStatus::Running, 0),
+                lsp_status(
+                    "rust-analyzer-with-a-long-name",
+                    ServerStatus::Running,
+                    counts(0, 0, 0, 0),
+                ),
                 lsp_status(
                     "gopls-and-another-long-server-name",
                     ServerStatus::Running,
-                    0,
+                    counts(0, 0, 0, 0),
                 ),
             ],
         });
