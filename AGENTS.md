@@ -16,6 +16,8 @@
 
 `./vendor/` holds crates pulled in as path dependencies.
 
+Editing vendor Riglite is allowed when it's necessary to change its behavior to fit Shuvarie's needs.
+
 ## Architecture
 
 ### The Elm Architecture (TEA)
