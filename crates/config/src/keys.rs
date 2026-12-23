@@ -560,6 +560,8 @@ impl KeysConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Config;
+    use crate::config_kdl;
 
     fn chord(text: &str) -> KeyChord {
         KeyChord::parse(text).unwrap_or_else(|e| panic!("`{text}` should parse: {e}"))
@@ -662,5 +664,128 @@ mod tests {
         assert_eq!(config.label(KeyAction::CommandMenu), None);
         // Untouched actions keep their defaults.
         assert_eq!(config.chords(KeyAction::HistorySearch), &[chord("Ctrl+R")]);
+    }
+
+    #[test]
+    fn keys_section_parses_overrides_and_unbinds() {
+        let text = r#"
+            keys {
+                command-menu "Ctrl+K"
+                history-search "Ctrl+R" "Ctrl+Shift+R"
+                cycle-variant
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        let keys = &parsed.keys;
+        assert_eq!(
+            keys.chords(KeyAction::CommandMenu),
+            &[KeyChord::parse("Ctrl+K").unwrap()]
+        );
+        assert_eq!(
+            keys.chords(KeyAction::HistorySearch),
+            &[
+                KeyChord::parse("Ctrl+R").unwrap(),
+                KeyChord::parse("Ctrl+Shift+R").unwrap()
+            ]
+        );
+        assert!(keys.chords(KeyAction::CycleVariant).is_empty());
+        // An action the section does not mention keeps its default.
+        assert_eq!(
+            keys.chords(KeyAction::ToggleDrawer),
+            KeyAction::ToggleDrawer.default_chords()
+        );
+    }
+
+    #[test]
+    fn keys_section_round_trips() {
+        let text = r#"
+            keys {
+                command-menu "Ctrl+K"
+                cycle-variant
+                tab-1 "Alt+F1"
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        let rendered = config_kdl::to_kdl(&parsed).unwrap();
+        assert!(rendered.contains("keys {"), "{rendered}");
+        assert!(
+            rendered.contains("command-menu \"Ctrl+K\"")
+                || rendered.contains("command-menu Ctrl+K"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("cycle-variant"), "{rendered}");
+        assert!(
+            rendered.contains("tab-1 \"Alt+F1\"") || rendered.contains("tab-1 Alt+F1"),
+            "{rendered}"
+        );
+        let reparsed = config_kdl::from_kdl(&rendered).unwrap();
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn keys_section_is_omitted_at_defaults() {
+        let rendered = config_kdl::to_kdl(&Config::default()).unwrap();
+        assert!(!rendered.contains("keys"), "{rendered}");
+    }
+
+    #[test]
+    fn keys_section_parse_errors() {
+        for (text, needle) in [
+            ("keys { bogus \"Ctrl+K\" }", "unknown key action"),
+            ("keys \"Ctrl+K\"", "no positional arguments"),
+            ("keys { command-menu \"NotAKey\" }", "unknown key"),
+            ("keys { command-menu 42 }", "key chord strings"),
+            ("keys { command-menu \"Ctrl+K\" \"Ctrl+K\" }", "duplicate"),
+            (
+                "keys {\n    command-menu \"Ctrl+K\"\n    command-menu \"Ctrl+J\"\n}",
+                "duplicate",
+            ),
+            ("keys { command-menu \"Ctrl+K\" { } }", "takes no children"),
+            (
+                "keys { command-menu \"Ctrl+K\" x=1 }",
+                "takes no properties",
+            ),
+        ] {
+            let err = config_kdl::from_kdl(text).unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "`{text}` -> `{err}` should mention `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_chain_merges_per_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.kdl");
+        let top = dir.path().join("shuvarie.kdl");
+        std::fs::write(
+            &global,
+            r#"
+            keys {
+                command-menu "Ctrl+K"
+                history-search "F3"
+            }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(&top, r#"keys { command-menu "Ctrl+J" }"#).unwrap();
+
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
+        assert_eq!(
+            config.keys.chords(KeyAction::CommandMenu),
+            &[KeyChord::parse("Ctrl+J").unwrap()],
+            "the local layer overrides its action"
+        );
+        assert_eq!(
+            config.keys.chords(KeyAction::HistorySearch),
+            &[KeyChord::parse("F3").unwrap()],
+            "the global layer's other overrides survive"
+        );
+        assert_eq!(
+            config.keys.chords(KeyAction::ToggleDrawer),
+            KeyAction::ToggleDrawer.default_chords(),
+            "unmentioned actions keep their defaults"
+        );
     }
 }

@@ -153,53 +153,734 @@ impl SettingValue {
     }
 }
 
-/// One editable config field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SettingId {
-    UiFrameRate,
-    UiSidebar,
-    UiCopyOnSelect,
-    UiNotifyToast,
-    UiNotifySound,
-    UiNotifySoundFile,
-    UiNotifyErrorSoundFile,
-    UiTitleMaxChars,
-    UiTitleAutoGen,
-    UiTitleProvider,
-    UiTitleModel,
-    UiTitleSystemPrompt,
-    UiImageProtocol,
-    UiImageCellSize,
-    DbGlobalStore,
-    EmbeddingDisabled,
-    EmbeddingProvider,
-    EmbeddingModel,
-    EmbeddingDimensions,
-    AgentMaxTurns,
-    AgentWorkerMaxTurns,
-    AttachmentsMaxImages,
-    AttachmentsImageBudget,
-    AttachmentsImageEdge,
-    AttachmentsOfficeConverter,
-    AttachmentsClipboardCommand,
-    ContextDisabled,
-    ContextReserved,
-    ContextKeepRecentTokens,
-    ContextToolOutputMaxChars,
-    ContextToolOutputMaxBytes,
-    ContextPruneToolResults,
-    ContextTranscriptDir,
-    ContextFallbackContextLength,
-    ShellPath,
-    RetryMaxRetries,
-    SkillsDisabled,
-    CodemodeEnabled,
-    CodemodeMode,
-    CodemodeInlineBudget,
-    CodemodeTimeoutMs,
-    CodemodeMaxOperations,
-    CodemodeMaxToolCalls,
-    CodemodeStore,
+/// Declares the settings catalogue: the [`SettingId`] enum with its display
+/// order, plus every field's metadata, kind, reader and writer in one table.
+/// An entry's `get` closure reads the field from a `&Config` and returns a
+/// [`SettingValue`]; its `set` closure validates nothing itself (the macro
+/// runs [`SettingId::validate`] first) and applies a `&SettingValue` to a
+/// `&mut Config`.
+macro_rules! settings_catalogue {
+    (
+        $(
+            $variant:ident => {
+                section: $section:literal,
+                label: $label:literal,
+                description: $description:literal,
+                $( restart: $restart:literal, )?
+                kind: $kind:expr,
+                get: $get:expr,
+                set: $set:expr,
+            }
+        ),* $(,)?
+    ) => {
+        /// One editable config field.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum SettingId {
+            $( $variant, )*
+        }
+
+        impl SettingId {
+            /// Every editable field, in display order (grouped by section).
+            pub const ALL: [SettingId; settings_catalogue!(@count $($variant),*)] =
+                [$( Self::$variant, )*];
+
+            /// The group header shown above this setting's section.
+            pub fn section(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $section, )*
+                }
+            }
+
+            /// The short row label.
+            pub fn label(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $label, )*
+                }
+            }
+
+            /// The sentence the overlay shows for the highlighted row.
+            pub fn description(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $description, )*
+                }
+            }
+
+            /// A note for fields that do not apply live, shown beside the description.
+            pub fn restart_note(self) -> Option<&'static str> {
+                match self {
+                    $( Self::$variant => settings_catalogue!(@restart $($restart)?), )*
+                }
+            }
+
+            /// How the overlay edits this field.
+            pub fn kind(self) -> SettingKind {
+                match self {
+                    $( Self::$variant => $kind, )*
+                }
+            }
+
+            /// Reads the field from `config`.
+            pub fn get(self, config: &Config) -> SettingValue {
+                match self {
+                    $( Self::$variant => ($get)(config), )*
+                }
+            }
+
+            /// Validates and writes `value` into `config`.
+            pub fn set(self, config: &mut Config, value: &SettingValue) -> Result<()> {
+                self.validate(value)?;
+                match self {
+                    $( Self::$variant => ($set)(config, value), )*
+                }
+            }
+        }
+    };
+    (@restart) => { None };
+    (@restart $restart:literal) => { Some($restart) };
+    (@count $($variant:ident),*) => {
+        <[()]>::len(&[$( settings_catalogue!(@unit $variant)),*])
+    };
+    (@unit $variant:ident) => { () };
+}
+
+settings_catalogue! {
+    UiFrameRate => {
+        section: "Interface",
+        label: "Frame rate",
+        description: "Target frames per second for the TUI; 0 removes the cap.",
+        restart: "takes effect on restart",
+        kind: SettingKind::Number {
+            min: 0,
+            max: u64::from(u32::MAX),
+        },
+        get: |config: &Config| SettingValue::Number(u64::from(config.ui.frame_rate)),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.frame_rate = to_u32(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    UiSidebar => {
+        section: "Interface",
+        label: "Sidebar",
+        description: "Default sidebar expansion: auto, expanded, or collapsed.",
+        kind: SettingKind::Choice {
+            choices: SIDEBAR_CHOICES,
+            allow_unset: false,
+        },
+        get: |config: &Config| SettingValue::Choice(Some(
+                match config.ui.sidebar {
+                    SidebarPref::Auto => "auto",
+                    SidebarPref::Expanded => "expanded",
+                    SidebarPref::Collapsed => "collapsed",
+                }
+                .to_string(),
+        )),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            let choice = value
+            .clone()
+            .choice()
+            .flatten()
+            .unwrap_or_else(|| "auto".to_string());
+            config.ui.sidebar = match choice.as_str() {
+                "auto" => SidebarPref::Auto,
+                "expanded" => SidebarPref::Expanded,
+                "collapsed" => SidebarPref::Collapsed,
+                other => return Err(setting_error(format!("unknown sidebar `{other}`"))),
+            };
+            Ok(())
+        },
+    },
+    UiCopyOnSelect => {
+        section: "Interface",
+        label: "Copy on select",
+        description: "Copy a chat selection to the clipboard when the drag ends.",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.ui.copy_on_select),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.copy_on_select = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    UiNotifyToast => {
+        section: "Notifications",
+        label: "Desktop toast",
+        description: "Show a desktop notification when a turn finishes or waits.",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.ui.notify.toast),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.notify.toast = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    UiNotifySound => {
+        section: "Notifications",
+        label: "Notification sound",
+        description: "Play a sound when a turn finishes, fails, or waits.",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.ui.notify.sound),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.notify.sound = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    UiNotifySoundFile => {
+        section: "Notifications",
+        label: "Sound file",
+        description: "Pin one audio file for finished and waiting turns.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(
+            config
+            .ui
+            .notify
+            .sound_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        ),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.notify.sound_file = optional_path(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    UiNotifyErrorSoundFile => {
+        section: "Notifications",
+        label: "Error sound file",
+        description: "Pin one audio file for failed turns.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(
+            config
+            .ui
+            .notify
+            .error_sound_file
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        ),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.notify.error_sound_file =
+            optional_path(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    UiTitleMaxChars => {
+        section: "Title",
+        label: "Title max chars",
+        description: "Cap on the characters of a generated session title.",
+        kind: SettingKind::Number {
+            min: 1,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.ui.title.max_chars as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.title.max_chars = to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    UiTitleAutoGen => {
+        section: "Title",
+        label: "Auto-generate title",
+        description: "Draft a new session's title with an LLM on the first prompt.",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.ui.title.auto_gen),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.title.auto_gen = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    UiTitleProvider => {
+        section: "Title",
+        label: "Title provider",
+        description: "Provider connection the title call runs on.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.ui.title.provider.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.title.provider = optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    UiTitleModel => {
+        section: "Title",
+        label: "Title model",
+        description: "Model id the title call runs on.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.ui.title.model.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.title.model = optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    UiTitleSystemPrompt => {
+        section: "Title",
+        label: "Title prompt",
+        description: "System prompt for the title call.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.ui.title.system_prompt.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.title.system_prompt =
+            optional_prompt(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    UiImageProtocol => {
+        section: "Interface",
+        label: "Image protocol",
+        description: "Graphics protocol for images; auto detects it from the terminal.",
+        kind: SettingKind::Choice {
+            choices: IMAGE_PROTOCOL_CHOICES,
+            allow_unset: true,
+        },
+        get: |config: &Config| SettingValue::Choice(
+            config
+            .ui
+            .image
+            .protocol
+            .map(|protocol| protocol.as_str().to_string()),
+        ),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            let choice = value.clone().choice().unwrap_or(None);
+            config.ui.image.protocol = match choice {
+                None => None,
+                Some(name) => Some(ImageProtocol::parse(&name).ok_or_else(|| {
+                            setting_error(format!("unknown image protocol `{name}`"))
+                    })?),
+    };
+Ok(())
+},
+    },
+    UiImageCellSize => {
+        section: "Interface",
+        label: "Image cell size",
+        description: "Terminal font cell size in pixels, width x height; auto derives it.",
+        kind: SettingKind::CellSize,
+        get: |config: &Config| SettingValue::CellSize(config.ui.image.cell_size),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.ui.image.cell_size = value.clone().cell_size().unwrap_or(None);
+            Ok(())
+        },
+    },
+    DbGlobalStore => {
+        section: "Database",
+        label: "Global store",
+        description: "Share one session store across every workspace.",
+        restart: "the store path is chosen at startup",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.db.global_store),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.db.global_store = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    EmbeddingDisabled => {
+        section: "Embeddings",
+        label: "Embeddings off",
+        description: "Turn semantic search embeddings off.",
+        restart: "embeddings are wired at startup",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.embedding.disabled),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.embedding.disabled = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    EmbeddingProvider => {
+        section: "Embeddings",
+        label: "Embedding provider",
+        description: "Provider connection used for embeddings.",
+        restart: "embeddings are wired at startup",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.embedding.provider.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.embedding.provider = optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    EmbeddingModel => {
+        section: "Embeddings",
+        label: "Embedding model",
+        description: "Embedding model id.",
+        restart: "embeddings are wired at startup",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.embedding.model.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.embedding.model = optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    EmbeddingDimensions => {
+        section: "Embeddings",
+        label: "Embedding dimensions",
+        description: "Embedding vector dimensions.",
+        restart: "embeddings are wired at startup",
+        kind: SettingKind::OptionalNumber {
+            min: 1,
+            max: u64::from(u32::MAX),
+        },
+        get: |config: &Config| SettingValue::OptionalNumber(config.embedding.dimensions.map(u64::from)),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.embedding.dimensions = match value.clone().optional_number().unwrap_or(None)
+            {
+                None => None,
+                Some(n) => Some(to_u32(n)?),
+            };
+            Ok(())
+        },
+    },
+    AgentMaxTurns => {
+        section: "Agent",
+        label: "Max turns",
+        description: "Maximum turns per request; 0 is unlimited.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.agent.max_turns as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.agent.max_turns = to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    AgentWorkerMaxTurns => {
+        section: "Agent",
+        label: "Worker max turns",
+        description: "Maximum turns for a subagent worker; 0 is unlimited.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.agent.worker_max_turns as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.agent.worker_max_turns =
+            to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    AttachmentsMaxImages => {
+        section: "Attachments",
+        label: "Max images",
+        description: "How many images one user message may carry.",
+        kind: SettingKind::Number { min: 1, max: 128 },
+        get: |config: &Config| SettingValue::Number(config.attachments.max_images as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.attachments.max_images =
+            to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    AttachmentsImageBudget => {
+        section: "Attachments",
+        label: "Image budget (MiB)",
+        description: "MiB of image payload one streaming request may carry.",
+        kind: SettingKind::Number { min: 1, max: 4096 },
+        get: |config: &Config| SettingValue::Number(config.attachments.image_budget as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.attachments.image_budget =
+            to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    AttachmentsImageEdge => {
+        section: "Attachments",
+        label: "Image edge (px)",
+        description: "Longest edge in pixels that images are downscaled to.",
+        kind: SettingKind::Number { min: 32, max: 8000 },
+        get: |config: &Config| SettingValue::Number(u64::from(config.attachments.image_edge)),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.attachments.image_edge = to_u32(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    AttachmentsOfficeConverter => {
+        section: "Attachments",
+        label: "Office converter",
+        description: "Program that converts legacy .doc/.ppt files (e.g. soffice).",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.attachments.office_converter.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.attachments.office_converter =
+            optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    AttachmentsClipboardCommand => {
+        section: "Attachments",
+        label: "Clipboard command",
+        description: "Program that prints the clipboard image to standard output.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.attachments.clipboard_command.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.attachments.clipboard_command =
+            optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    ContextDisabled => {
+        section: "Context",
+        label: "Context management off",
+        description: "Turn context trimming and compaction off.",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.context.disabled),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.disabled = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    ContextReserved => {
+        section: "Context",
+        label: "Reserved tokens",
+        description: "Tokens reserved for the reply and safety buffer; 0 derives it.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.context.reserved),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.reserved = value.clone().number().unwrap_or_default();
+            Ok(())
+        },
+    },
+    ContextKeepRecentTokens => {
+        section: "Context",
+        label: "Keep recent tokens",
+        description: "Tokens kept verbatim as the recent tail; 0 derives it.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.context.keep_recent_tokens),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.keep_recent_tokens = value.clone().number().unwrap_or_default();
+            Ok(())
+        },
+    },
+    ContextToolOutputMaxChars => {
+        section: "Context",
+        label: "Tool output max chars",
+        description: "Maximum characters of a tool result sent to the model; 0 disables.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.context.tool_output_max_chars as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.tool_output_max_chars =
+            to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    ContextToolOutputMaxBytes => {
+        section: "Context",
+        label: "Tool output max bytes",
+        description: "Maximum bytes of a tool result sent to the model; 0 disables.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.context.tool_output_max_bytes as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.tool_output_max_bytes =
+            to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    ContextPruneToolResults => {
+        section: "Context",
+        label: "Prune tool results",
+        description: "Replace stale tool results with a one-line skeleton in requests.",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.context.prune_tool_results),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.prune_tool_results = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    ContextTranscriptDir => {
+        section: "Context",
+        label: "Transcript dir",
+        description: "Directory compaction spills old transcript regions to.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.context.transcript_dir.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.transcript_dir =
+            optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    ContextFallbackContextLength => {
+        section: "Context",
+        label: "Fallback context length",
+        description: "Context length assumed when the catalog knows no window for the model.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.context.fallback_context_length),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.context.fallback_context_length = value.clone().number().unwrap_or_default();
+            Ok(())
+        },
+    },
+    ShellPath => {
+        section: "Shell",
+        label: "Shell path",
+        description: "Shell executable `run_shell` runs commands through.",
+        restart: "the shell is resolved at startup",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.shell.path.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.shell.path = optional_string(value.clone().text().unwrap_or(None))?;
+            Ok(())
+        },
+    },
+    RetryMaxRetries => {
+        section: "Retry",
+        label: "Max retries",
+        description: "Auto-retry attempts per connection failure; 0 disables.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.retry.max_retries as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.retry.max_retries = to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    SkillsDisabled => {
+        section: "Skills",
+        label: "Skills off",
+        description: "Do not load or offer skills.",
+        restart: "run /reload or restart to re-discover skills",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.skills.disabled),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.skills.disabled = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
+    CodemodeEnabled => {
+        section: "Codemode",
+        label: "Codemode offered",
+        description: "Whether the scripting tool is offered: on, auto, or off.",
+        kind: SettingKind::Choice {
+            choices: CODEMODE_ENABLED_CHOICES,
+            allow_unset: false,
+        },
+        get: |config: &Config| SettingValue::Choice(Some(
+                match config.codemode.enabled {
+                    CodemodeEnabled::On => "on",
+                    CodemodeEnabled::Auto => "auto",
+                    CodemodeEnabled::Off => "off",
+                }
+                .to_string(),
+        )),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            let choice = value
+            .clone()
+            .choice()
+            .flatten()
+            .unwrap_or_else(|| "on".to_string());
+            config.codemode.enabled = match choice.as_str() {
+                "on" => CodemodeEnabled::On,
+                "auto" => CodemodeEnabled::Auto,
+                "off" => CodemodeEnabled::Off,
+                other => {
+                    return Err(setting_error(format!("unknown codemode state `{other}`")));
+                }
+            };
+            Ok(())
+        },
+    },
+    CodemodeMode => {
+        section: "Codemode",
+        label: "Codemode mode",
+        description: "How tools stay in the model's roster: declared, builtins, only.",
+        kind: SettingKind::Choice {
+            choices: CODEMODE_MODE_CHOICES,
+            allow_unset: false,
+        },
+        get: |config: &Config| SettingValue::Choice(Some(config.codemode.mode.as_str().to_string())),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            let choice = value
+            .clone()
+            .choice()
+            .flatten()
+            .unwrap_or_else(|| "declare-builtin".to_string());
+            config.codemode.mode = match choice.as_str() {
+                "declared" => CodemodeMode::Declared,
+                "declare-builtin" => CodemodeMode::DeclareBuiltin,
+                "only" => CodemodeMode::Only,
+                other => return Err(setting_error(format!("unknown codemode mode `{other}`"))),
+            };
+            Ok(())
+        },
+    },
+    CodemodeInlineBudget => {
+        section: "Codemode",
+        label: "Inline budget",
+        description: "Estimated tokens of inlined tool declarations.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.codemode.inline_budget as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.codemode.inline_budget =
+            to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    CodemodeTimeoutMs => {
+        section: "Codemode",
+        label: "Timeout (ms)",
+        description: "Wall-clock budget for one script in ms; 0 is none.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.codemode.timeout_ms),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.codemode.timeout_ms = value.clone().number().unwrap_or_default();
+            Ok(())
+        },
+    },
+    CodemodeMaxOperations => {
+        section: "Codemode",
+        label: "Operation limit",
+        description: "Rhai operations per script; 0 is unlimited.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.codemode.max_operations),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.codemode.max_operations = value.clone().number().unwrap_or_default();
+            Ok(())
+        },
+    },
+    CodemodeMaxToolCalls => {
+        section: "Codemode",
+        label: "Tool calls per script",
+        description: "Nested tool calls per script; 0 is unlimited.",
+        kind: SettingKind::Number {
+            min: 0,
+            max: UNBOUNDED,
+        },
+        get: |config: &Config| SettingValue::Number(config.codemode.max_tool_calls as u64),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.codemode.max_tool_calls =
+            to_usize(value.clone().number().unwrap_or_default())?;
+            Ok(())
+        },
+    },
+    CodemodeStore => {
+        section: "Codemode",
+        label: "Keep script state",
+        description: "Expose `store`/`load` so script state survives between scripts.",
+        kind: SettingKind::Bool,
+        get: |config: &Config| SettingValue::Bool(config.codemode.store),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            config.codemode.store = value.clone().bool().unwrap_or_default();
+            Ok(())
+        },
+    },
 }
 
 const UNBOUNDED: u64 = u64::MAX;
@@ -210,418 +891,6 @@ const CODEMODE_ENABLED_CHOICES: &[&str] = &["on", "auto", "off"];
 const CODEMODE_MODE_CHOICES: &[&str] = &["declared", "declare-builtin", "only"];
 
 impl SettingId {
-    /// Every editable field, in display order (grouped by section).
-    pub const ALL: [SettingId; 44] = [
-        Self::UiFrameRate,
-        Self::UiSidebar,
-        Self::UiCopyOnSelect,
-        Self::UiNotifyToast,
-        Self::UiNotifySound,
-        Self::UiNotifySoundFile,
-        Self::UiNotifyErrorSoundFile,
-        Self::UiTitleMaxChars,
-        Self::UiTitleAutoGen,
-        Self::UiTitleProvider,
-        Self::UiTitleModel,
-        Self::UiTitleSystemPrompt,
-        Self::UiImageProtocol,
-        Self::UiImageCellSize,
-        Self::DbGlobalStore,
-        Self::EmbeddingDisabled,
-        Self::EmbeddingProvider,
-        Self::EmbeddingModel,
-        Self::EmbeddingDimensions,
-        Self::AgentMaxTurns,
-        Self::AgentWorkerMaxTurns,
-        Self::AttachmentsMaxImages,
-        Self::AttachmentsImageBudget,
-        Self::AttachmentsImageEdge,
-        Self::AttachmentsOfficeConverter,
-        Self::AttachmentsClipboardCommand,
-        Self::ContextDisabled,
-        Self::ContextReserved,
-        Self::ContextKeepRecentTokens,
-        Self::ContextToolOutputMaxChars,
-        Self::ContextToolOutputMaxBytes,
-        Self::ContextPruneToolResults,
-        Self::ContextTranscriptDir,
-        Self::ContextFallbackContextLength,
-        Self::ShellPath,
-        Self::RetryMaxRetries,
-        Self::SkillsDisabled,
-        Self::CodemodeEnabled,
-        Self::CodemodeMode,
-        Self::CodemodeInlineBudget,
-        Self::CodemodeTimeoutMs,
-        Self::CodemodeMaxOperations,
-        Self::CodemodeMaxToolCalls,
-        Self::CodemodeStore,
-    ];
-
-    /// The group header shown above this setting's section.
-    pub fn section(self) -> &'static str {
-        match self {
-            Self::UiFrameRate
-            | Self::UiSidebar
-            | Self::UiCopyOnSelect
-            | Self::UiImageProtocol
-            | Self::UiImageCellSize => "Interface",
-            Self::UiNotifyToast
-            | Self::UiNotifySound
-            | Self::UiNotifySoundFile
-            | Self::UiNotifyErrorSoundFile => "Notifications",
-            Self::UiTitleMaxChars
-            | Self::UiTitleAutoGen
-            | Self::UiTitleProvider
-            | Self::UiTitleModel
-            | Self::UiTitleSystemPrompt => "Title",
-            Self::DbGlobalStore => "Database",
-            Self::EmbeddingDisabled
-            | Self::EmbeddingProvider
-            | Self::EmbeddingModel
-            | Self::EmbeddingDimensions => "Embeddings",
-            Self::AgentMaxTurns | Self::AgentWorkerMaxTurns => "Agent",
-            Self::AttachmentsMaxImages
-            | Self::AttachmentsImageBudget
-            | Self::AttachmentsImageEdge
-            | Self::AttachmentsOfficeConverter
-            | Self::AttachmentsClipboardCommand => "Attachments",
-            Self::ContextDisabled
-            | Self::ContextReserved
-            | Self::ContextKeepRecentTokens
-            | Self::ContextToolOutputMaxChars
-            | Self::ContextToolOutputMaxBytes
-            | Self::ContextPruneToolResults
-            | Self::ContextTranscriptDir
-            | Self::ContextFallbackContextLength => "Context",
-            Self::ShellPath => "Shell",
-            Self::RetryMaxRetries => "Retry",
-            Self::SkillsDisabled => "Skills",
-            Self::CodemodeEnabled
-            | Self::CodemodeMode
-            | Self::CodemodeInlineBudget
-            | Self::CodemodeTimeoutMs
-            | Self::CodemodeMaxOperations
-            | Self::CodemodeMaxToolCalls
-            | Self::CodemodeStore => "Codemode",
-        }
-    }
-
-    /// The short row label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::UiFrameRate => "Frame rate",
-            Self::UiSidebar => "Sidebar",
-            Self::UiCopyOnSelect => "Copy on select",
-            Self::UiNotifyToast => "Desktop toast",
-            Self::UiNotifySound => "Notification sound",
-            Self::UiNotifySoundFile => "Sound file",
-            Self::UiNotifyErrorSoundFile => "Error sound file",
-            Self::UiTitleMaxChars => "Title max chars",
-            Self::UiTitleAutoGen => "Auto-generate title",
-            Self::UiTitleProvider => "Title provider",
-            Self::UiTitleModel => "Title model",
-            Self::UiTitleSystemPrompt => "Title prompt",
-            Self::UiImageProtocol => "Image protocol",
-            Self::UiImageCellSize => "Image cell size",
-            Self::DbGlobalStore => "Global store",
-            Self::EmbeddingDisabled => "Embeddings off",
-            Self::EmbeddingProvider => "Embedding provider",
-            Self::EmbeddingModel => "Embedding model",
-            Self::EmbeddingDimensions => "Embedding dimensions",
-            Self::AgentMaxTurns => "Max turns",
-            Self::AgentWorkerMaxTurns => "Worker max turns",
-            Self::AttachmentsMaxImages => "Max images",
-            Self::AttachmentsImageBudget => "Image budget (MiB)",
-            Self::AttachmentsImageEdge => "Image edge (px)",
-            Self::AttachmentsOfficeConverter => "Office converter",
-            Self::AttachmentsClipboardCommand => "Clipboard command",
-            Self::ContextDisabled => "Context management off",
-            Self::ContextReserved => "Reserved tokens",
-            Self::ContextKeepRecentTokens => "Keep recent tokens",
-            Self::ContextToolOutputMaxChars => "Tool output max chars",
-            Self::ContextToolOutputMaxBytes => "Tool output max bytes",
-            Self::ContextPruneToolResults => "Prune tool results",
-            Self::ContextTranscriptDir => "Transcript dir",
-            Self::ContextFallbackContextLength => "Fallback context length",
-            Self::ShellPath => "Shell path",
-            Self::RetryMaxRetries => "Max retries",
-            Self::SkillsDisabled => "Skills off",
-            Self::CodemodeEnabled => "Codemode offered",
-            Self::CodemodeMode => "Codemode mode",
-            Self::CodemodeInlineBudget => "Inline budget",
-            Self::CodemodeTimeoutMs => "Timeout (ms)",
-            Self::CodemodeMaxOperations => "Operation limit",
-            Self::CodemodeMaxToolCalls => "Tool calls per script",
-            Self::CodemodeStore => "Keep script state",
-        }
-    }
-
-    /// The sentence the overlay shows for the highlighted row.
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::UiFrameRate => "Target frames per second for the TUI; 0 removes the cap.",
-            Self::UiSidebar => "Default sidebar expansion: auto, expanded, or collapsed.",
-            Self::UiCopyOnSelect => "Copy a chat selection to the clipboard when the drag ends.",
-            Self::UiNotifyToast => "Show a desktop notification when a turn finishes or waits.",
-            Self::UiNotifySound => "Play a sound when a turn finishes, fails, or waits.",
-            Self::UiNotifySoundFile => "Pin one audio file for finished and waiting turns.",
-            Self::UiNotifyErrorSoundFile => "Pin one audio file for failed turns.",
-            Self::UiTitleMaxChars => "Cap on the characters of a generated session title.",
-            Self::UiTitleAutoGen => "Draft a new session's title with an LLM on the first prompt.",
-            Self::UiTitleProvider => "Provider connection the title call runs on.",
-            Self::UiTitleModel => "Model id the title call runs on.",
-            Self::UiTitleSystemPrompt => "System prompt for the title call.",
-            Self::UiImageProtocol => {
-                "Graphics protocol for images; auto detects it from the terminal."
-            }
-            Self::UiImageCellSize => {
-                "Terminal font cell size in pixels, width x height; auto derives it."
-            }
-            Self::DbGlobalStore => "Share one session store across every workspace.",
-            Self::EmbeddingDisabled => "Turn semantic search embeddings off.",
-            Self::EmbeddingProvider => "Provider connection used for embeddings.",
-            Self::EmbeddingModel => "Embedding model id.",
-            Self::EmbeddingDimensions => "Embedding vector dimensions.",
-            Self::AgentMaxTurns => "Maximum turns per request; 0 is unlimited.",
-            Self::AgentWorkerMaxTurns => "Maximum turns for a subagent worker; 0 is unlimited.",
-            Self::AttachmentsMaxImages => "How many images one user message may carry.",
-            Self::AttachmentsImageBudget => "MiB of image payload one streaming request may carry.",
-            Self::AttachmentsImageEdge => "Longest edge in pixels that images are downscaled to.",
-            Self::AttachmentsOfficeConverter => {
-                "Program that converts legacy .doc/.ppt files (e.g. soffice)."
-            }
-            Self::AttachmentsClipboardCommand => {
-                "Program that prints the clipboard image to standard output."
-            }
-            Self::ContextDisabled => "Turn context trimming and compaction off.",
-            Self::ContextReserved => {
-                "Tokens reserved for the reply and safety buffer; 0 derives it."
-            }
-            Self::ContextKeepRecentTokens => {
-                "Tokens kept verbatim as the recent tail; 0 derives it."
-            }
-            Self::ContextToolOutputMaxChars => {
-                "Maximum characters of a tool result sent to the model; 0 disables."
-            }
-            Self::ContextToolOutputMaxBytes => {
-                "Maximum bytes of a tool result sent to the model; 0 disables."
-            }
-            Self::ContextPruneToolResults => {
-                "Replace stale tool results with a one-line skeleton in requests."
-            }
-            Self::ContextTranscriptDir => "Directory compaction spills old transcript regions to.",
-            Self::ContextFallbackContextLength => {
-                "Context length assumed when the catalog knows no window for the model."
-            }
-            Self::ShellPath => "Shell executable `run_shell` runs commands through.",
-            Self::RetryMaxRetries => "Auto-retry attempts per connection failure; 0 disables.",
-            Self::SkillsDisabled => "Do not load or offer skills.",
-            Self::CodemodeEnabled => "Whether the scripting tool is offered: on, auto, or off.",
-            Self::CodemodeMode => "How tools stay in the model's roster: declared, builtins, only.",
-            Self::CodemodeInlineBudget => "Estimated tokens of inlined tool declarations.",
-            Self::CodemodeTimeoutMs => "Wall-clock budget for one script in ms; 0 is none.",
-            Self::CodemodeMaxOperations => "Rhai operations per script; 0 is unlimited.",
-            Self::CodemodeMaxToolCalls => "Nested tool calls per script; 0 is unlimited.",
-            Self::CodemodeStore => {
-                "Expose `store`/`load` so script state survives between scripts."
-            }
-        }
-    }
-
-    /// A note for fields that do not apply live, shown beside the description.
-    pub fn restart_note(self) -> Option<&'static str> {
-        match self {
-            Self::UiFrameRate => Some("takes effect on restart"),
-            Self::DbGlobalStore => Some("the store path is chosen at startup"),
-            Self::EmbeddingDisabled
-            | Self::EmbeddingProvider
-            | Self::EmbeddingModel
-            | Self::EmbeddingDimensions => Some("embeddings are wired at startup"),
-            Self::ShellPath => Some("the shell is resolved at startup"),
-            Self::SkillsDisabled => Some("run /reload or restart to re-discover skills"),
-            _ => None,
-        }
-    }
-
-    pub fn kind(self) -> SettingKind {
-        match self {
-            Self::UiFrameRate => SettingKind::Number {
-                min: 0,
-                max: u64::from(u32::MAX),
-            },
-            Self::UiSidebar => SettingKind::Choice {
-                choices: SIDEBAR_CHOICES,
-                allow_unset: false,
-            },
-            Self::UiImageProtocol => SettingKind::Choice {
-                choices: IMAGE_PROTOCOL_CHOICES,
-                allow_unset: true,
-            },
-            Self::CodemodeEnabled => SettingKind::Choice {
-                choices: CODEMODE_ENABLED_CHOICES,
-                allow_unset: false,
-            },
-            Self::CodemodeMode => SettingKind::Choice {
-                choices: CODEMODE_MODE_CHOICES,
-                allow_unset: false,
-            },
-            Self::UiTitleMaxChars => SettingKind::Number {
-                min: 1,
-                max: UNBOUNDED,
-            },
-            Self::EmbeddingDimensions => SettingKind::OptionalNumber {
-                min: 1,
-                max: u64::from(u32::MAX),
-            },
-            Self::AttachmentsMaxImages => SettingKind::Number { min: 1, max: 128 },
-            Self::AttachmentsImageBudget => SettingKind::Number { min: 1, max: 4096 },
-            Self::AttachmentsImageEdge => SettingKind::Number { min: 32, max: 8000 },
-            Self::UiImageCellSize => SettingKind::CellSize,
-            Self::UiNotifySoundFile
-            | Self::UiNotifyErrorSoundFile
-            | Self::UiTitleProvider
-            | Self::UiTitleModel
-            | Self::UiTitleSystemPrompt
-            | Self::EmbeddingProvider
-            | Self::EmbeddingModel
-            | Self::AttachmentsOfficeConverter
-            | Self::AttachmentsClipboardCommand
-            | Self::ContextTranscriptDir
-            | Self::ShellPath => SettingKind::OptionalText,
-            Self::UiNotifyToast
-            | Self::UiNotifySound
-            | Self::UiCopyOnSelect
-            | Self::UiTitleAutoGen
-            | Self::DbGlobalStore
-            | Self::EmbeddingDisabled
-            | Self::ContextDisabled
-            | Self::ContextPruneToolResults
-            | Self::SkillsDisabled
-            | Self::CodemodeStore => SettingKind::Bool,
-            _ => SettingKind::Number {
-                min: 0,
-                max: UNBOUNDED,
-            },
-        }
-    }
-
-    /// Reads the field from `config`.
-    pub fn get(self, config: &Config) -> SettingValue {
-        match self {
-            Self::UiFrameRate => SettingValue::Number(u64::from(config.ui.frame_rate)),
-            Self::UiSidebar => SettingValue::Choice(Some(
-                match config.ui.sidebar {
-                    SidebarPref::Auto => "auto",
-                    SidebarPref::Expanded => "expanded",
-                    SidebarPref::Collapsed => "collapsed",
-                }
-                .to_string(),
-            )),
-            Self::UiCopyOnSelect => SettingValue::Bool(config.ui.copy_on_select),
-            Self::UiNotifyToast => SettingValue::Bool(config.ui.notify.toast),
-            Self::UiNotifySound => SettingValue::Bool(config.ui.notify.sound),
-            Self::UiNotifySoundFile => SettingValue::OptionalText(
-                config
-                    .ui
-                    .notify
-                    .sound_file
-                    .as_ref()
-                    .map(|path| path.display().to_string()),
-            ),
-            Self::UiNotifyErrorSoundFile => SettingValue::OptionalText(
-                config
-                    .ui
-                    .notify
-                    .error_sound_file
-                    .as_ref()
-                    .map(|path| path.display().to_string()),
-            ),
-            Self::UiTitleMaxChars => SettingValue::Number(config.ui.title.max_chars as u64),
-            Self::UiTitleAutoGen => SettingValue::Bool(config.ui.title.auto_gen),
-            Self::UiTitleProvider => SettingValue::OptionalText(config.ui.title.provider.clone()),
-            Self::UiTitleModel => SettingValue::OptionalText(config.ui.title.model.clone()),
-            Self::UiTitleSystemPrompt => {
-                SettingValue::OptionalText(config.ui.title.system_prompt.clone())
-            }
-            Self::UiImageProtocol => SettingValue::Choice(
-                config
-                    .ui
-                    .image
-                    .protocol
-                    .map(|protocol| protocol.as_str().to_string()),
-            ),
-            Self::UiImageCellSize => SettingValue::CellSize(config.ui.image.cell_size),
-            Self::DbGlobalStore => SettingValue::Bool(config.db.global_store),
-            Self::EmbeddingDisabled => SettingValue::Bool(config.embedding.disabled),
-            Self::EmbeddingProvider => {
-                SettingValue::OptionalText(config.embedding.provider.clone())
-            }
-            Self::EmbeddingModel => SettingValue::OptionalText(config.embedding.model.clone()),
-            Self::EmbeddingDimensions => {
-                SettingValue::OptionalNumber(config.embedding.dimensions.map(u64::from))
-            }
-            Self::AgentMaxTurns => SettingValue::Number(config.agent.max_turns as u64),
-            Self::AgentWorkerMaxTurns => SettingValue::Number(config.agent.worker_max_turns as u64),
-            Self::AttachmentsMaxImages => {
-                SettingValue::Number(config.attachments.max_images as u64)
-            }
-            Self::AttachmentsImageBudget => {
-                SettingValue::Number(config.attachments.image_budget as u64)
-            }
-            Self::AttachmentsImageEdge => {
-                SettingValue::Number(u64::from(config.attachments.image_edge))
-            }
-            Self::AttachmentsOfficeConverter => {
-                SettingValue::OptionalText(config.attachments.office_converter.clone())
-            }
-            Self::AttachmentsClipboardCommand => {
-                SettingValue::OptionalText(config.attachments.clipboard_command.clone())
-            }
-            Self::ContextDisabled => SettingValue::Bool(config.context.disabled),
-            Self::ContextReserved => SettingValue::Number(config.context.reserved),
-            Self::ContextKeepRecentTokens => {
-                SettingValue::Number(config.context.keep_recent_tokens)
-            }
-            Self::ContextToolOutputMaxChars => {
-                SettingValue::Number(config.context.tool_output_max_chars as u64)
-            }
-            Self::ContextToolOutputMaxBytes => {
-                SettingValue::Number(config.context.tool_output_max_bytes as u64)
-            }
-            Self::ContextPruneToolResults => SettingValue::Bool(config.context.prune_tool_results),
-            Self::ContextTranscriptDir => {
-                SettingValue::OptionalText(config.context.transcript_dir.clone())
-            }
-            Self::ContextFallbackContextLength => {
-                SettingValue::Number(config.context.fallback_context_length)
-            }
-            Self::ShellPath => SettingValue::OptionalText(config.shell.path.clone()),
-            Self::RetryMaxRetries => SettingValue::Number(config.retry.max_retries as u64),
-            Self::SkillsDisabled => SettingValue::Bool(config.skills.disabled),
-            Self::CodemodeEnabled => SettingValue::Choice(Some(
-                match config.codemode.enabled {
-                    CodemodeEnabled::On => "on",
-                    CodemodeEnabled::Auto => "auto",
-                    CodemodeEnabled::Off => "off",
-                }
-                .to_string(),
-            )),
-            Self::CodemodeMode => {
-                SettingValue::Choice(Some(config.codemode.mode.as_str().to_string()))
-            }
-            Self::CodemodeInlineBudget => {
-                SettingValue::Number(config.codemode.inline_budget as u64)
-            }
-            Self::CodemodeTimeoutMs => SettingValue::Number(config.codemode.timeout_ms),
-            Self::CodemodeMaxOperations => SettingValue::Number(config.codemode.max_operations),
-            Self::CodemodeMaxToolCalls => {
-                SettingValue::Number(config.codemode.max_tool_calls as u64)
-            }
-            Self::CodemodeStore => SettingValue::Bool(config.codemode.store),
-        }
-    }
-
     /// The value a freshly created [`Config`] gives the field.
     pub fn default_value(self) -> SettingValue {
         self.get(&Config::default())
@@ -630,200 +899,6 @@ impl SettingId {
     /// Whether `config` holds the field's default value (and so writes no node).
     pub fn is_default(self, config: &Config) -> bool {
         self.get(config) == self.default_value()
-    }
-
-    /// Validates and writes `value` into `config`.
-    pub fn set(self, config: &mut Config, value: &SettingValue) -> Result<()> {
-        self.validate(value)?;
-        match self {
-            Self::UiFrameRate => {
-                config.ui.frame_rate = to_u32(value.clone().number().unwrap_or_default())?;
-            }
-            Self::UiSidebar => {
-                let choice = value
-                    .clone()
-                    .choice()
-                    .flatten()
-                    .unwrap_or_else(|| "auto".to_string());
-                config.ui.sidebar = match choice.as_str() {
-                    "auto" => SidebarPref::Auto,
-                    "expanded" => SidebarPref::Expanded,
-                    "collapsed" => SidebarPref::Collapsed,
-                    other => return Err(setting_error(format!("unknown sidebar `{other}`"))),
-                };
-            }
-            Self::UiCopyOnSelect => {
-                config.ui.copy_on_select = value.clone().bool().unwrap_or_default();
-            }
-            Self::UiNotifyToast => {
-                config.ui.notify.toast = value.clone().bool().unwrap_or_default();
-            }
-            Self::UiNotifySound => {
-                config.ui.notify.sound = value.clone().bool().unwrap_or_default();
-            }
-            Self::UiNotifySoundFile => {
-                config.ui.notify.sound_file = optional_path(value.clone().text().unwrap_or(None))?;
-            }
-            Self::UiNotifyErrorSoundFile => {
-                config.ui.notify.error_sound_file =
-                    optional_path(value.clone().text().unwrap_or(None))?;
-            }
-            Self::UiTitleMaxChars => {
-                config.ui.title.max_chars = to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::UiTitleAutoGen => {
-                config.ui.title.auto_gen = value.clone().bool().unwrap_or_default();
-            }
-            Self::UiTitleProvider => {
-                config.ui.title.provider = optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::UiTitleModel => {
-                config.ui.title.model = optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::UiTitleSystemPrompt => {
-                config.ui.title.system_prompt =
-                    optional_prompt(value.clone().text().unwrap_or(None))?;
-            }
-            Self::UiImageProtocol => {
-                let choice = value.clone().choice().unwrap_or(None);
-                config.ui.image.protocol = match choice {
-                    None => None,
-                    Some(name) => Some(ImageProtocol::parse(&name).ok_or_else(|| {
-                        setting_error(format!("unknown image protocol `{name}`"))
-                    })?),
-                };
-            }
-            Self::UiImageCellSize => {
-                config.ui.image.cell_size = value.clone().cell_size().unwrap_or(None);
-            }
-            Self::DbGlobalStore => {
-                config.db.global_store = value.clone().bool().unwrap_or_default();
-            }
-            Self::EmbeddingDisabled => {
-                config.embedding.disabled = value.clone().bool().unwrap_or_default();
-            }
-            Self::EmbeddingProvider => {
-                config.embedding.provider = optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::EmbeddingModel => {
-                config.embedding.model = optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::EmbeddingDimensions => {
-                config.embedding.dimensions = match value.clone().optional_number().unwrap_or(None)
-                {
-                    None => None,
-                    Some(n) => Some(to_u32(n)?),
-                };
-            }
-            Self::AgentMaxTurns => {
-                config.agent.max_turns = to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::AgentWorkerMaxTurns => {
-                config.agent.worker_max_turns =
-                    to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::AttachmentsMaxImages => {
-                config.attachments.max_images =
-                    to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::AttachmentsImageBudget => {
-                config.attachments.image_budget =
-                    to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::AttachmentsImageEdge => {
-                config.attachments.image_edge = to_u32(value.clone().number().unwrap_or_default())?;
-            }
-            Self::AttachmentsOfficeConverter => {
-                config.attachments.office_converter =
-                    optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::AttachmentsClipboardCommand => {
-                config.attachments.clipboard_command =
-                    optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::ContextDisabled => {
-                config.context.disabled = value.clone().bool().unwrap_or_default();
-            }
-            Self::ContextReserved => {
-                config.context.reserved = value.clone().number().unwrap_or_default();
-            }
-            Self::ContextKeepRecentTokens => {
-                config.context.keep_recent_tokens = value.clone().number().unwrap_or_default();
-            }
-            Self::ContextToolOutputMaxChars => {
-                config.context.tool_output_max_chars =
-                    to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::ContextToolOutputMaxBytes => {
-                config.context.tool_output_max_bytes =
-                    to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::ContextPruneToolResults => {
-                config.context.prune_tool_results = value.clone().bool().unwrap_or_default();
-            }
-            Self::ContextTranscriptDir => {
-                config.context.transcript_dir =
-                    optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::ContextFallbackContextLength => {
-                config.context.fallback_context_length = value.clone().number().unwrap_or_default();
-            }
-            Self::ShellPath => {
-                config.shell.path = optional_string(value.clone().text().unwrap_or(None))?;
-            }
-            Self::RetryMaxRetries => {
-                config.retry.max_retries = to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::SkillsDisabled => {
-                config.skills.disabled = value.clone().bool().unwrap_or_default();
-            }
-            Self::CodemodeEnabled => {
-                let choice = value
-                    .clone()
-                    .choice()
-                    .flatten()
-                    .unwrap_or_else(|| "on".to_string());
-                config.codemode.enabled = match choice.as_str() {
-                    "on" => CodemodeEnabled::On,
-                    "auto" => CodemodeEnabled::Auto,
-                    "off" => CodemodeEnabled::Off,
-                    other => {
-                        return Err(setting_error(format!("unknown codemode state `{other}`")));
-                    }
-                };
-            }
-            Self::CodemodeMode => {
-                let choice = value
-                    .clone()
-                    .choice()
-                    .flatten()
-                    .unwrap_or_else(|| "declare-builtin".to_string());
-                config.codemode.mode = match choice.as_str() {
-                    "declared" => CodemodeMode::Declared,
-                    "declare-builtin" => CodemodeMode::DeclareBuiltin,
-                    "only" => CodemodeMode::Only,
-                    other => return Err(setting_error(format!("unknown codemode mode `{other}`"))),
-                };
-            }
-            Self::CodemodeInlineBudget => {
-                config.codemode.inline_budget =
-                    to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::CodemodeTimeoutMs => {
-                config.codemode.timeout_ms = value.clone().number().unwrap_or_default();
-            }
-            Self::CodemodeMaxOperations => {
-                config.codemode.max_operations = value.clone().number().unwrap_or_default();
-            }
-            Self::CodemodeMaxToolCalls => {
-                config.codemode.max_tool_calls =
-                    to_usize(value.clone().number().unwrap_or_default())?;
-            }
-            Self::CodemodeStore => {
-                config.codemode.store = value.clone().bool().unwrap_or_default();
-            }
-        }
-        Ok(())
     }
 
     /// Restores the setting to its default (which removes it from a saved
@@ -888,17 +963,6 @@ impl SettingId {
                 }
                 None => return Err(setting_error(format!("`{name}` expects a pixel size"))),
             },
-        }
-        // Range checks for fields that do not fit the final catch-all arm.
-        if let SettingValue::Number(number) = value {
-            match self {
-                Self::UiFrameRate => check_range(name, *number, 0, u64::from(u32::MAX))?,
-                Self::UiTitleMaxChars => check_range(name, *number, 1, UNBOUNDED)?,
-                Self::AttachmentsMaxImages => check_range(name, *number, 1, 128)?,
-                Self::AttachmentsImageBudget => check_range(name, *number, 1, 4096)?,
-                Self::AttachmentsImageEdge => check_range(name, *number, 32, 8000)?,
-                _ => {}
-            }
         }
         Ok(())
     }
