@@ -7903,7 +7903,7 @@ pub(crate) mod tests {
         chat.update(ChatMessage::Drawer(DrawerMove::Close));
         assert!(!chat.is_drawer_open(), "Esc closes the drawer");
 
-        // A click (HitKind::Body on the subagent block) flips it too.
+        // The same toggle closes it again.
         chat.toggle_focused(addr);
         assert!(chat.is_drawer_open());
         chat.toggle_focused(addr);
@@ -7980,6 +7980,41 @@ pub(crate) mod tests {
             .expect("a subagent block");
         assert_eq!(subagent.status(), SubagentStatus::Ok);
         assert_eq!(subagent.inner_len(), 2);
+    }
+
+    /// Clicking a subagent block's header row opens the drawer holding the
+    /// subagent's own chat — the same target Enter on a focused block and
+    /// Ctrl+O hit — and leaves the block focused.
+    #[test]
+    fn click_on_a_subagent_block_opens_the_drawer() {
+        let _guard = crate::tui::theme::lock_for_tests();
+        let mut chat = Chat::new();
+        chat.update(ChatMessage::BeginUserTurn {
+            content: "go".into(),
+            attachments: Vec::new(),
+        });
+        chat.update(ChatMessage::SubagentStarted {
+            instruction: "look around".into(),
+            call_id: Some("call-1".into()),
+            waiting: false,
+        });
+        chat.update(ChatMessage::SubagentText {
+            parent: "call-1".into(),
+            text: "found it".into(),
+        });
+        let addr = BlockAddr { turn: 1, block: 0 };
+        assert!(!chat.is_drawer_open());
+
+        let buf = draw(&chat, 80, 20);
+        let rect = chat.history_rect.get();
+        let (col, row) = row_with(&buf, "subagent").expect("subagent header painted");
+        click(&mut chat, rect.x + col, row);
+        assert!(chat.is_drawer_open(), "the click opens the drawer");
+        assert_eq!(
+            chat.take_pending_focus(),
+            Some(addr),
+            "the block takes focus"
+        );
     }
 }
 

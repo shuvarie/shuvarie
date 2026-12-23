@@ -699,6 +699,9 @@ pub fn render_turn_cache(
             match block {
                 Block::Tool(_) => segment.hit = Some(addr),
                 Block::Reasoning(_) if i == 0 => segment.hit = Some(addr),
+                // The subagent's single header row is its own control: a click
+                // opens (or closes) the drawer holding the subagent's chat.
+                Block::Subagent(_) if i == 0 => segment.hit = Some(addr),
                 _ => {}
             }
             let height = segment.measure(width);
