@@ -68,54 +68,9 @@ use super::warning::{WarningMessage, WarningPopup};
 use super::welcome::{Welcome, WelcomeEffect, WelcomeMessage, WelcomeStage};
 use super::workspace::WorkspaceInfo;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Overlay {
-    None,
-    Welcome,
-    AddProvider,
-    /// Register or edit a decision-model connection. A decision model is not a
-    /// generative LLM, so it has no Selune catalog entry, no transport list,
-    /// and no OAuth — just one System One endpoint and a free-text model name.
-    AddDecisionProvider,
-    /// The `/attach` picker: a centred fuzzy finder over one directory, whose
-    /// pick lands in the composer's pending attachment strip.
-    Attach,
-    /// The `/attach` picker's directory prompt (Ctrl+D): one line naming the
-    /// directory to search next.
-    AttachDir,
-    /// The `/manage-attachments` dialog: the composer's pending attachments,
-    /// added to, reordered, and removed from in one place.
-    ManageAttachments,
-    ModelPicker,
-    CommandMenu,
-    ConfirmQuit,
-    /// The `/scan-providers` confirmation dialog: the providers whose key
-    /// variables the environment holds, offered as one batch to register.
-    ProviderScan,
-    /// The "sync from…" picker (Ctrl+O): which copy of a registry to sync,
-    /// opened over the provider or model selector.
-    SyncFrom,
-    SessionPicker,
-    HistorySearch,
-    TitleEdit,
-    Tree,
-    Scene,
-    Variant,
-    ThemePicker,
-    Codemode,
-    /// The `/settings` overlay: staged edits for the global and local config
-    /// layers, saved with Ctrl+S.
-    Settings,
-    AssistedBy,
-    MediaViewer,
-    /// The `/screensaver` scene: the welcome art fullscreen over a live
-    /// session, dismissed by a key press.
-    Screensaver,
-    Todos,
-    /// The `/peak-table` popup: the active model's peak/off-peak windows (only
-    /// reachable while the catalog declares a schedule).
-    PeakTable,
-}
+mod overlay;
+
+pub use self::overlay::Overlay;
 
 pub enum AppMessage {
     OpenCommandMenu,
@@ -1600,122 +1555,11 @@ impl App {
                         return Some(AppMessage::Welcome(WelcomeMessage::RequestQuit));
                     }
 
-                    // Overlay events
-                    match self.overlay {
-                        Overlay::CommandMenu => {
-                            return self
-                                .command_menu
-                                .map_event(&key)
-                                .map(AppMessage::CommandMenu);
-                        }
-                        Overlay::AddProvider => {
-                            return self
-                                .add_provider_form
-                                .as_ref()
-                                .and_then(|f| f.map_event(&key))
-                                .map(AppMessage::AddProvider);
-                        }
-                        Overlay::AddDecisionProvider => {
-                            return self
-                                .add_decision_provider_form
-                                .as_ref()
-                                .and_then(|f| f.map_event(&key))
-                                .map(AppMessage::AddDecisionProvider);
-                        }
-                        Overlay::ModelPicker => {
-                            return self
-                                .model_picker
-                                .map_event(&key)
-                                .map(AppMessage::ModelPicker);
-                        }
-                        Overlay::Welcome => {
-                            return self.welcome.map_event(&key).map(AppMessage::Welcome);
-                        }
-                        Overlay::ConfirmQuit => {
-                            return self.confirm_quit.map_event(&key).map(|m| match m {
-                                ConfirmQuitMessage::Confirm => AppMessage::ConfirmQuit,
-                                ConfirmQuitMessage::Cancel => AppMessage::CancelQuit,
-                            });
-                        }
-                        Overlay::ProviderScan => {
-                            return self
-                                .provider_scan
-                                .map_event(&key)
-                                .map(AppMessage::ProviderScan);
-                        }
-                        Overlay::SyncFrom => {
-                            return self.sync_from.map_event(&key).map(AppMessage::SyncFrom);
-                        }
-                        Overlay::SessionPicker => {
-                            return self
-                                .session_picker
-                                .map_event(&key)
-                                .map(AppMessage::SessionPicker);
-                        }
-                        Overlay::Tree => {
-                            return self.tree_popup.map_event(&key).map(AppMessage::Tree);
-                        }
-                        Overlay::Scene => {
-                            return self.scene_picker.map_event(&key).map(AppMessage::Scene);
-                        }
-                        Overlay::Variant => {
-                            return self.variant_picker.map_event(&key).map(AppMessage::Variant);
-                        }
-                        Overlay::ThemePicker => {
-                            return self.theme_picker.map_event(&key).map(AppMessage::Theme);
-                        }
-                        Overlay::Codemode => {
-                            return self
-                                .codemode_editor
-                                .map_event(&key)
-                                .map(AppMessage::Codemode);
-                        }
-                        Overlay::Settings => {
-                            return self
-                                .settings_editor
-                                .map_event(&key)
-                                .map(AppMessage::Settings);
-                        }
-                        Overlay::HistorySearch => {
-                            return self
-                                .history_search
-                                .map_event(&key)
-                                .map(AppMessage::HistorySearch);
-                        }
-                        Overlay::TitleEdit => {
-                            return self.title_popup.map_event(&key).map(AppMessage::TitlePopup);
-                        }
-                        Overlay::AssistedBy => {
-                            return self.assisted_by.map_event(&key).map(AppMessage::AssistedBy);
-                        }
-                        Overlay::MediaViewer => {
-                            return self.media_view.map_event(&key).map(AppMessage::MediaViewer);
-                        }
-                        Overlay::Screensaver => {
-                            return self
-                                .screensaver
-                                .map_event(&key)
-                                .map(AppMessage::Screensaver);
-                        }
-                        Overlay::Todos => {
-                            return self.todo_popup.map_event(&key).map(AppMessage::Todos);
-                        }
-                        Overlay::PeakTable => {
-                            return self.peak_table.map_event(&key).map(AppMessage::PeakTable);
-                        }
-                        Overlay::Attach => {
-                            return self.attach.map_event(&key).map(AppMessage::Attach);
-                        }
-                        Overlay::AttachDir => {
-                            return self.attach_dir.map_event(&key).map(AppMessage::AttachDir);
-                        }
-                        Overlay::ManageAttachments => {
-                            return self
-                                .manage_attachments
-                                .map_event(&key)
-                                .map(AppMessage::ManageAttachments);
-                        }
-                        Overlay::None => {}
+                    // Overlay events: the dialog that owns the keyboard
+                    // consumes the key (an unhandled key is swallowed, never
+                    // falling through to the app chords).
+                    if self.overlay != Overlay::None {
+                        return self.route_overlay_key(&key);
                     }
 
                     // App key event
@@ -2297,54 +2141,7 @@ impl App {
         if self.auth.open || self.warning.open {
             return None;
         }
-        match self.overlay {
-            Overlay::None => self.session.map_paste(text).map(AppMessage::Session),
-            Overlay::HistorySearch => Some(AppMessage::HistorySearch(HistorySearchMessage::Paste(
-                text.to_string(),
-            ))),
-            // The finder's query is text: a paste edits it.
-            Overlay::Attach => Some(AppMessage::Attach(AttachMessage::Paste(text.to_string()))),
-            Overlay::AttachDir => Some(AppMessage::AttachDir(DirPromptMessage::Paste(
-                text.to_string(),
-            ))),
-            Overlay::AddProvider => self
-                .add_provider_form
-                .as_ref()
-                .map(|_| AppMessage::AddProvider(AddProviderMessage::Paste(text.to_string()))),
-            Overlay::AddDecisionProvider => self.add_decision_provider_form.as_ref().map(|_| {
-                AppMessage::AddDecisionProvider(AddDecisionProviderMessage::Paste(text.to_string()))
-            }),
-            // Every search row is a text-entry surface: a paste edits its
-            // query as one edit instead of being dropped.
-            Overlay::CommandMenu => Some(AppMessage::CommandMenu(CommandMenuMessage::Search(
-                SearchMessage::Paste(text.to_string()),
-            ))),
-            Overlay::SessionPicker => Some(AppMessage::SessionPicker(
-                SessionPickerMessage::Search(SearchMessage::Paste(text.to_string())),
-            )),
-            Overlay::ModelPicker => Some(AppMessage::ModelPicker(ModelPickerMessage::Search(
-                SearchMessage::Paste(text.to_string()),
-            ))),
-            Overlay::Welcome
-            | Overlay::ConfirmQuit
-            | Overlay::ProviderScan
-            | Overlay::SyncFrom
-            | Overlay::Tree
-            | Overlay::Scene
-            | Overlay::Variant
-            | Overlay::ThemePicker
-            | Overlay::Codemode
-            | Overlay::Settings
-            | Overlay::AssistedBy
-            | Overlay::MediaViewer
-            | Overlay::Screensaver
-            | Overlay::Todos
-            | Overlay::PeakTable
-            | Overlay::ManageAttachments => None,
-            Overlay::TitleEdit => Some(AppMessage::TitlePopup(TitleMessage::Paste(
-                text.to_string(),
-            ))),
-        }
+        self.route_overlay_paste(text)
     }
 
     pub fn update(&mut self, msg: AppMessage) -> Option<AppEffect> {
@@ -4385,29 +4182,9 @@ impl App {
 
     fn close_overlay(&mut self) {
         self.overlay = Overlay::None;
-        self.attach.close();
-        self.attach_dir.close();
-        self.manage_attachments.close();
-        self.command_menu.close();
-        self.add_provider_form = None;
-        self.add_decision_provider_form = None;
-        self.model_picker.close();
-        self.sync_from.close();
+        self.close_overlay_models();
         self.sync_from_return = Overlay::None;
-        self.session_picker.close();
-        self.tree_popup.close();
-        self.history_search.close();
-        self.confirm_quit.close();
-        self.provider_scan.close();
-        self.title_popup.close();
-        self.assisted_by.close();
-        self.variant_picker.close();
-        self.theme_picker.close();
-        self.codemode_editor.close();
-        self.settings_editor.close();
         self.settings_saving = false;
-        self.todo_popup.close();
-        self.peak_table.close();
         // Walking away from the theme picker repaints with the palette
         // active at open (already cleared to `None` by a selection).
         if let Some(colors) = self.theme_backup.take() {
