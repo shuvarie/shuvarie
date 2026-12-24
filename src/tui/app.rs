@@ -303,7 +303,8 @@ pub enum AppEffect {
     /// try, in order, of which the first that exists is played; empty plays
     /// nothing). A turn finishing, failing, or blocking on the user all notify.
     /// Either half may be absent when its prefs are off. The render loop, which
-    /// owns the terminal, emits it — see [`App::take_pending_effects`].
+    /// owns the terminal, emits it: it is returned from `update` with the
+    /// rest.
     Notify {
         body: Option<String>,
         sounds: Vec<PathBuf>,
@@ -422,11 +423,6 @@ pub struct App {
     pub screensaver: Screensaver,
     /// The notification prefs (`ui.notify`): the turn-finish and prompt notices.
     notify: NotifyPrefs,
-    /// Notifications `update` queued for the render loop. Kept out of the
-    /// single `AppEffect` return slot so a note is never dropped by a competing
-    /// effect (the media load a stream end can carry); the render loop drains
-    /// them with [`App::take_pending_effects`].
-    pending_effects: Vec<AppEffect>,
     /// The tab [`AppMessage::TabOpened`] just created, taken by the render loop
     /// so it can register that tab's core. An outbox rather than a return value
     /// because `update` hands back one effect slot, which the switch may already
@@ -796,7 +792,6 @@ impl App {
             scene_default: None,
             current_scene: None,
             notify,
-            pending_effects: Vec::new(),
             opened_tab: None,
             quit: false,
         }
@@ -950,12 +945,16 @@ impl App {
     /// *its* chat pane, its session row lands in *its* screen, and the commands
     /// its handlers send go to *its* core. A message for a tab that has since
     /// been closed is dropped — a turn in flight is not an error.
-    fn apply_to_tab(&mut self, tab: TabId, msg: AppMessage) -> Option<AppEffect> {
+    fn apply_to_tab(&mut self, tab: TabId, msg: AppMessage) -> Vec<AppEffect> {
         if tab == self.active {
             return self.update(msg);
         }
-        let position = self.tabs.iter().position(|candidate| candidate.id == tab)?;
-        let staged = self.stage(position)?;
+        let Some(position) = self.tabs.iter().position(|candidate| candidate.id == tab) else {
+            return Vec::new();
+        };
+        let Some(staged) = self.stage(position) else {
+            return Vec::new();
+        };
         self.staged_tab = Some(tab);
         let effect = self.update(msg);
         self.staged_tab = None;
@@ -1176,15 +1175,6 @@ impl App {
             }
         }
         self.ctx.send(cmd);
-    }
-
-    /// Notifications queued by `update` that have to reach the terminal: a
-    /// notice is emitted even when the same message also produces an effect (a
-    /// media load), so it travels on this channel of its own rather than
-    /// competing for `update`'s single effect slot. The render loop drains it
-    /// right after each update.
-    pub fn take_pending_effects(&mut self) -> Vec<AppEffect> {
-        std::mem::take(&mut self.pending_effects)
     }
 
     /// The tab the last [`AppMessage::TabOpened`] created, so the render loop can
@@ -2144,7 +2134,7 @@ impl App {
         self.route_overlay_paste(text)
     }
 
-    pub fn update(&mut self, msg: AppMessage) -> Option<AppEffect> {
+    pub fn update(&mut self, msg: AppMessage) -> Vec<AppEffect> {
         match msg {
             // A message about a specific tab: routed there before anything else
             // looks at it (see `apply_to_tab`).
@@ -2195,7 +2185,7 @@ impl App {
                 if let Some(ConfirmQuitEffect::Confirm) =
                     self.confirm_quit.update(ConfirmQuitMessage::Confirm)
                 {
-                    return Some(self.quit_now());
+                    return vec![self.quit_now()];
                 }
             }
             AppMessage::CancelQuit => {
@@ -2267,29 +2257,26 @@ impl App {
                 // Detected before the session applies it: the notice only reads
                 // the session title (which no session message mutates) and the
                 // message's own prompt text.
-                if let Some(effect) = self.session_notice(&m) {
-                    self.pending_effects.push(effect);
-                }
-                let effect = self.session.update(m);
+                let notice = self.session_notice(&m);
+                let session_effects = self.session.update(m);
                 if self.tree_popup.open {
                     self.tree_popup.set_busy(self.session.is_busy());
                 }
-                // The message's own effect first (it may hop an app-effect —
-                // a clipboard write or a builtin command); the compose-side
-                // sync's queued core requests (attachment probe, attachment
-                // finder ranking) drain after — a session update on the very
-                // next message flushes any that collide with an app hop.
-                if let Some(app_effect) =
-                    effect.and_then(|effect| self.handle_session_effect(effect))
-                {
-                    return Some(app_effect);
-                }
-                for deferred in self.session.take_deferred_effects() {
-                    if let Some(app_effect) = self.handle_session_effect(deferred) {
-                        return Some(app_effect);
+                // The message's own effect first (it may hop an app-effect — a
+                // clipboard write or a builtin command); the compose-side
+                // sync's probe request (attachment probe) follows, then the
+                // notification the message earned, so a note is never dropped
+                // by a competing effect.
+                let mut effects = Vec::new();
+                for effect in session_effects {
+                    if let Some(app_effect) = self.handle_session_effect(effect) {
+                        effects.push(app_effect);
                     }
                 }
-                return None;
+                if let Some(notice) = notice {
+                    effects.push(notice);
+                }
+                return effects;
             }
             AppMessage::MediaArrived(items) => {
                 // Feed an open viewer from the same content channel the chat
@@ -2482,7 +2469,7 @@ impl App {
                 if let Some(effect) = self.assisted_by.update(m) {
                     match effect {
                         AssistedByEffect::Copy { content } => {
-                            return Some(AppEffect::CopyToClipboard(content));
+                            return vec![AppEffect::CopyToClipboard(content)];
                         }
                         AssistedByEffect::Close => self.close_overlay(),
                     }
@@ -2509,11 +2496,9 @@ impl App {
                         // The pick lands in the composer's strip; its probe is
                         // queued there and drained right away, since this hop
                         // bypasses `SessionMessage`.
-                        self.session.attach_picked(path);
+                        let effects = self.session.attach_picked(path);
                         self.close_attach_finder();
-                        if let Some(app_effect) = self.drain_session_effects() {
-                            return Some(app_effect);
-                        }
+                        return self.handle_session_effects(effects);
                     }
                     Some(AttachEffect::EditDir) => self.open_attach_dir_prompt(),
                     Some(AttachEffect::Close) => self.close_attach_finder(),
@@ -2530,16 +2515,12 @@ impl App {
                     match effect {
                         ManageAttachmentsEffect::Add => self.open_attach_finder(None),
                         ManageAttachmentsEffect::Remove(index) => {
-                            self.session.remove_attachment(index);
-                            if let Some(app_effect) = self.drain_session_effects() {
-                                return Some(app_effect);
-                            }
+                            let effects = self.session.remove_attachment(index);
+                            return self.handle_session_effects(effects);
                         }
                         ManageAttachmentsEffect::Move { from, to } => {
-                            self.session.move_attachment(from, to);
-                            if let Some(app_effect) = self.drain_session_effects() {
-                                return Some(app_effect);
-                            }
+                            let effects = self.session.move_attachment(from, to);
+                            return self.handle_session_effects(effects);
                         }
                         ManageAttachmentsEffect::Close => self.close_overlay(),
                     }
@@ -2706,7 +2687,7 @@ impl App {
                     match action {
                         CommandRef::Builtin(action) => {
                             if let Some(effect) = self.run_command(action, None) {
-                                return Some(effect);
+                                return vec![effect];
                             }
                         }
                         CommandRef::Custom { name, .. } => {
@@ -2730,7 +2711,7 @@ impl App {
                         HistorySearchMessage::Results { .. } | HistorySearchMessage::Error { .. }
                     )
                 {
-                    return None;
+                    return Vec::new();
                 }
                 if let Some(effect) = self.history_search.update(m) {
                     match effect {
@@ -2777,7 +2758,7 @@ impl App {
                 if matches!(report, theme::SchemeReport::Mode(_)) {
                     // A mode report names only dark or light; ask for the
                     // exact background so the session cover follows the tone.
-                    return Some(AppEffect::QueryBackground);
+                    return vec![AppEffect::QueryBackground];
                 }
             }
             AppMessage::ConfigSaved => {
@@ -2868,7 +2849,7 @@ impl App {
                         self.models.insert(provider_name.clone(), models.clone());
                         self.open_model_picker();
                     }
-                    return None;
+                    return Vec::new();
                 }
                 let empty = models.is_empty();
                 self.models.insert(provider_name.clone(), models);
@@ -2880,7 +2861,7 @@ impl App {
                         });
                 }
                 if empty {
-                    return None;
+                    return Vec::new();
                 }
                 if Some(provider_name.as_str())
                     == self
@@ -3117,15 +3098,15 @@ impl App {
             AppMessage::Auth(AuthMessage::OpenBrowser { url }) => {
                 // The popup stays up while the provider polls; the browser
                 // launch is fire-and-forget.
-                return Some(AppEffect::OpenBrowser(url));
+                return vec![AppEffect::OpenBrowser(url)];
             }
             AppMessage::Auth(AuthMessage::CopyUrl { url }) => {
                 self.auth.copied("URL copied to clipboard");
-                return Some(AppEffect::CopyToClipboard(url));
+                return vec![AppEffect::CopyToClipboard(url)];
             }
             AppMessage::Auth(AuthMessage::CopyCode { code }) => {
                 self.auth.copied("Code copied to clipboard");
-                return Some(AppEffect::CopyToClipboard(code));
+                return vec![AppEffect::CopyToClipboard(code)];
             }
             AppMessage::BranchChanged => {
                 // The watched `.git/HEAD` file changed: the sidebar (and the
@@ -3148,7 +3129,7 @@ impl App {
                 }
             }
         }
-        None
+        Vec::new()
     }
 
     /// Persists the chat pane's scroll position for the session being left
@@ -3586,12 +3567,12 @@ impl App {
     /// Send the core requests the session queued while the app edited it
     /// directly (the strip's probes). An app hop that calls a session method
     /// bypasses `SessionMessage`, so nothing else would flush them.
-    fn drain_session_effects(&mut self) -> Option<AppEffect> {
-        let mut first = None;
-        for deferred in self.session.take_deferred_effects() {
-            first = first.or(self.handle_session_effect(deferred));
-        }
-        first
+    /// Route a session effect list into app effects.
+    fn handle_session_effects(&mut self, effects: Vec<SessionEffect>) -> Vec<AppEffect> {
+        effects
+            .into_iter()
+            .filter_map(|effect| self.handle_session_effect(effect))
+            .collect()
     }
 
     /// Open the picker's directory prompt, prefilled with its current root.
@@ -3905,10 +3886,10 @@ impl App {
                 }
             }
             CommandAction::Images => {
-                let effect = self
+                let effects = self
                     .session
                     .update(SessionMessage::OpenMediaViewer { sha: None });
-                return effect.and_then(|effect| self.handle_session_effect(effect));
+                return self.handle_session_effects(effects).into_iter().next();
             }
             CommandAction::ClearError => {
                 // The hint bar shows the session's error in place of its key

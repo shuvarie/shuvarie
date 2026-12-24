@@ -19,13 +19,12 @@ fn key(screen: &SessionScreen, code: KeyCode) -> Option<SessionMessage> {
 #[test]
 fn a_pending_attachment_is_probed_and_renders_a_chip() {
     let mut screen = SessionScreen::new();
-    screen.update(SessionMessage::Attach {
+    let effects = screen.update(SessionMessage::Attach {
         path: "plan.pdf".into(),
     });
     // The strip's probe round-trips once for the new path set.
-    let deferred = screen.take_deferred_effects();
-    let probe_token = match deferred.last() {
-        Some(SessionEffect::ProbeAttachments { token, paths }) => {
+    let probe_token = match effects.as_slice() {
+        [SessionEffect::ProbeAttachments { token, paths }] => {
             assert_eq!(paths, &["plan.pdf".to_string()]);
             *token
         }
@@ -64,7 +63,6 @@ fn a_pending_attachment_is_probed_and_renders_a_chip() {
     assert!(chip_rows > 0, "the chip renders somewhere");
     // The composer text carries no attachments any more: an `@path` typed
     // into the buffer is prose, and the pending set is untouched by it.
-    screen.take_deferred_effects();
     type_text(&mut screen, "look at @plan.pdf");
     assert_eq!(
         screen.pending.len(),
@@ -72,7 +70,9 @@ fn a_pending_attachment_is_probed_and_renders_a_chip() {
         "an `@path` in the buffer attaches nothing"
     );
     assert!(
-        screen.take_deferred_effects().is_empty(),
+        screen
+            .update(SessionMessage::Text(TextAreaMessage::Input(' ')))
+            .is_empty(),
         "nothing new to probe"
     );
 }
@@ -95,7 +95,7 @@ fn a_pasted_file_path_becomes_a_dropped_attachment_and_is_probed() {
         text, payload,
         "the raw payload rides along for the fallback"
     );
-    screen.update(SessionMessage::PastedPath { text, path });
+    let effects = screen.update(SessionMessage::PastedPath { text, path });
     assert_eq!(screen.pending.len(), 1);
     assert_eq!(screen.pending[0].origin, PendingOrigin::Dropped);
     // The chip is the file name, not the whole temp path.
@@ -104,10 +104,9 @@ fn a_pasted_file_path_becomes_a_dropped_attachment_and_is_probed() {
         "Screenshot 2026-05-27 at 13.37.31.png"
     );
     // The structural attach still queues a probe for the strip.
-    let deferred = screen.take_deferred_effects();
     assert!(matches!(
-        deferred.last(),
-        Some(SessionEffect::ProbeAttachments { paths, .. }) if paths == &[shot]
+        effects.as_slice(),
+        [SessionEffect::ProbeAttachments { paths, .. }] if paths == &[shot]
     ));
     // The buffer text is untouched: a drop is not text.
     assert!(screen.input.buffer.value.is_empty());
@@ -140,12 +139,9 @@ fn a_pasted_path_that_is_not_a_file_pastes_as_text() {
         let Some(SessionMessage::PastedPath { text, path }) = screen.map_paste(&payload) else {
             panic!("{payload} is path-shaped");
         };
-        screen.update(SessionMessage::PastedPath { text, path });
+        let effects = screen.update(SessionMessage::PastedPath { text, path });
         assert!(screen.pending.is_empty(), "no chip for {payload}");
-        assert!(
-            screen.take_deferred_effects().is_empty(),
-            "nothing to probe for {payload}"
-        );
+        assert!(effects.is_empty(), "nothing to probe for {payload}");
         assert_eq!(screen.input.buffer.value, payload, "the payload was text");
     }
 }
@@ -226,19 +222,19 @@ fn send_carries_every_pending_attachment() {
     screen.update(SessionMessage::Attach {
         path: "/tmp/dropped shot.png".into(),
     });
-    let effect = screen
-        .update(SessionMessage::Text(TextAreaMessage::Submit))
-        .expect("a send");
-    match effect {
-        SessionEffect::SendMessage {
-            content,
-            attachments,
-            ..
-        } => {
+    let effects = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
+    match effects.as_slice() {
+        [
+            SessionEffect::SendMessage {
+                content,
+                attachments,
+                ..
+            },
+        ] => {
             assert_eq!(content, "hi", "the prompt text carries no paths");
             assert_eq!(
                 attachments,
-                vec![
+                &vec![
                     "docs/plan.pdf".to_string(),
                     "/tmp/dropped shot.png".to_string()
                 ]
@@ -255,7 +251,6 @@ fn the_attach_command_opens_the_finder_and_keeps_the_pending_chips() {
     screen.update(SessionMessage::Attach {
         path: "plan.pdf".into(),
     });
-    screen.take_deferred_effects();
     type_text(&mut screen, "/attach docs");
     // The command asks the app to open the picker over `docs`; the buffer
     // is consumed and the pending chip survives (the picker adds to the
@@ -263,76 +258,66 @@ fn the_attach_command_opens_the_finder_and_keeps_the_pending_chips() {
     let effect = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
     assert!(
         matches!(
-            &effect,
-            Some(SessionEffect::OpenAttachFinder { dir: Some(dir) }) if dir == "docs"
+            effect.as_slice(),
+            [SessionEffect::OpenAttachFinder { dir: Some(dir) }] if dir == "docs"
         ),
         "{effect:?}"
     );
     assert!(screen.input.buffer.value.is_empty());
     assert_eq!(screen.pending.len(), 1, "the chip is still attached");
-    assert!(
-        screen.take_deferred_effects().is_empty(),
-        "no probe is re-issued for an unchanged set"
-    );
 }
 
 #[test]
 fn a_finder_pick_becomes_a_probed_pending_attachment() {
     let mut screen = SessionScreen::new();
     // The app's picker hands its choice to the composer.
-    screen.attach_picked("docs/plan.pdf".into());
+    let effects = screen.attach_picked("docs/plan.pdf".into());
     assert_eq!(screen.pending.len(), 1);
     assert_eq!(screen.pending[0].path, "docs/plan.pdf");
     assert_eq!(screen.pending[0].origin, PendingOrigin::Picked);
     // The pick is probed for the strip, whose chip shows the picked path.
-    let deferred = screen.take_deferred_effects();
     assert!(matches!(
-        deferred.as_slice(),
+        effects.as_slice(),
         [SessionEffect::ProbeAttachments { paths, .. }]
             if paths == &["docs/plan.pdf".to_string()]
     ));
     assert_eq!(screen.pending[0].label(), "docs/plan.pdf");
     // A repeat pick of the same file is a no-op (no duplicate chip).
-    screen.attach_picked("docs/plan.pdf".into());
+    let repeat = screen.attach_picked("docs/plan.pdf".into());
     assert_eq!(screen.pending.len(), 1);
-    assert!(screen.take_deferred_effects().is_empty());
+    assert!(repeat.is_empty());
 }
 
 #[test]
 fn the_manage_command_opens_the_dialog_and_keeps_the_pending_chips() {
     let mut screen = SessionScreen::new();
     screen.attach_picked("docs/plan.pdf".into());
-    screen.take_deferred_effects();
     type_text(&mut screen, "/manage-attachments");
     // The dialog edits the strip rather than sending a turn, so the submit
     // must hand the chips back and dispatch the builtin like a menu launch.
     let effect = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
     assert!(
         matches!(
-            effect,
-            Some(SessionEffect::RunCommand {
+            effect.as_slice(),
+            [SessionEffect::RunCommand {
                 action: CommandRef::Builtin(CommandAction::ManageAttachments),
                 args: None
-            })
+            }]
         ),
         "{effect:?}"
     );
     assert_eq!(screen.pending.len(), 1, "the chip is still attached");
-    assert!(
-        screen.take_deferred_effects().is_empty(),
-        "no probe is re-issued for an unchanged set"
-    );
     // A launch from the inline menu follows the same rule.
     type_text(&mut screen, "/manage-attachments");
     assert!(screen.slash.active(), "the menu is open on the alias");
     let launch = screen.update(SessionMessage::Slash(SlashMessage::Run));
     assert!(
         matches!(
-            launch,
-            Some(SessionEffect::RunCommand {
+            launch.as_slice(),
+            [SessionEffect::RunCommand {
                 action: CommandRef::Builtin(CommandAction::ManageAttachments),
                 args: None
-            })
+            }]
         ),
         "{launch:?}"
     );
@@ -345,48 +330,47 @@ fn the_strip_can_be_reordered_and_trimmed_in_place() {
     for path in ["a.md", "b.md", "c.md"] {
         screen.attach_picked(path.into());
     }
-    screen.take_deferred_effects();
     // A reorder is a send-order change: the new order is what the prompt
     // will carry, and the set is re-probed under a fresh token so a reply
     // to the old order can never land on the wrong chip.
-    assert!(screen.move_attachment(2, 0));
+    let effects = screen.move_attachment(2, 0);
     assert_eq!(
         screen.pending_paths(),
         vec!["c.md".to_string(), "a.md".to_string(), "b.md".to_string()]
     );
     assert!(matches!(
-        screen.take_deferred_effects().as_slice(),
+        effects.as_slice(),
         [SessionEffect::ProbeAttachments { paths, .. }]
             if paths == &["c.md".to_string(), "a.md".to_string(), "b.md".to_string()]
     ));
     // Removing a row re-probes the rest, and out-of-range edits are no-ops.
-    assert!(screen.remove_attachment(1));
+    let effects = screen.remove_attachment(1);
     assert_eq!(
         screen.pending_paths(),
         vec!["c.md".to_string(), "b.md".to_string()]
     );
     assert!(matches!(
-        screen.take_deferred_effects().as_slice(),
+        effects.as_slice(),
         [SessionEffect::ProbeAttachments { paths, .. }]
             if paths == &["c.md".to_string(), "b.md".to_string()]
     ));
-    assert!(!screen.remove_attachment(2));
-    assert!(!screen.move_attachment(1, 1));
-    assert!(!screen.move_attachment(0, 5));
+    assert!(screen.remove_attachment(2).is_empty());
+    assert!(screen.move_attachment(1, 1).is_empty());
+    assert!(screen.move_attachment(0, 5).is_empty());
     assert_eq!(
         screen.pending_paths(),
         vec!["c.md".to_string(), "b.md".to_string()]
     );
     // The last two removals re-probe the surviving path once, then leave an
     // empty strip that asks the core for nothing at all.
-    assert!(screen.remove_attachment(0));
+    let effects = screen.remove_attachment(0);
     assert!(matches!(
-        screen.take_deferred_effects().as_slice(),
+        effects.as_slice(),
         [SessionEffect::ProbeAttachments { paths, .. }] if paths == &["b.md".to_string()]
     ));
-    assert!(screen.remove_attachment(0));
+    let effects = screen.remove_attachment(0);
     assert!(screen.pending_attachments().is_empty());
-    assert!(screen.take_deferred_effects().is_empty());
+    assert!(effects.is_empty());
 }
 
 #[test]
@@ -402,18 +386,20 @@ fn viewer_opens_through_the_images_slash_command() {
     // The command routes to the viewer through the builtin action.
     screen.input.buffer.set("/images");
     assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::RunCommand {
+        screen
+            .update(SessionMessage::Text(TextAreaMessage::Submit))
+            .as_slice(),
+        [SessionEffect::RunCommand {
             action: CommandRef::Builtin(CommandAction::Images),
             args: None
-        })
+        }]
     ));
     // No images yet: the menu entry is hidden, opening is a no-op with a
     // status notice explaining why.
     assert!(
         screen
             .update(SessionMessage::OpenMediaViewer { sha: None })
-            .is_none()
+            .is_empty()
     );
     assert_eq!(
         screen.status.as_deref(),
@@ -435,11 +421,12 @@ fn viewer_opens_through_the_images_slash_command() {
     assert!(screen.chat.has_images());
     assert!(screen.slash.available(CommandAction::Images));
     // Opening returns the viewer effect with the gallery and sha.
-    match screen.update(SessionMessage::OpenMediaViewer {
+    let effects = screen.update(SessionMessage::OpenMediaViewer {
         sha: Some("sha_x".into()),
-    }) {
-        Some(SessionEffect::OpenMediaViewer { items, selected }) => {
-            assert_eq!(items, vec![("sha_x".to_string(), "shot.png".to_string())]);
+    });
+    match effects.as_slice() {
+        [SessionEffect::OpenMediaViewer { items, selected }] => {
+            assert_eq!(items, &vec![("sha_x".to_string(), "shot.png".to_string())]);
             assert_eq!(selected.as_deref(), Some("sha_x"));
         }
         other => panic!("expected the open effect: {other:?}"),

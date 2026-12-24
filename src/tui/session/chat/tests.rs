@@ -282,13 +282,15 @@ fn turn_with_attachments_requests_then_paints_media() {
     chat.request_media(std::iter::once("sha_media"));
 
     assert_eq!(
-        chat.take_media_requests(),
-        vec!["sha_media".to_string()],
+        chat.take_effects(),
+        vec![ChatEffect::LoadMedia {
+            hashes: vec!["sha_media".to_string()]
+        }],
         "the unloaded image is requested"
     );
     assert_eq!(
-        chat.take_media_requests(),
-        Vec::<String>::new(),
+        chat.take_effects(),
+        Vec::<ChatEffect>::new(),
         "draining empties the queue"
     );
 
@@ -323,7 +325,7 @@ fn turn_with_attachments_requests_then_paints_media() {
 #[test]
 fn begin_user_turn_carries_attachments_into_blocks() {
     let mut chat = Chat::new();
-    chat.update(ChatMessage::BeginUserTurn {
+    let effects = chat.update(ChatMessage::BeginUserTurn {
         content: "describe".into(),
         attachments: vec![
             image_attachment("sha_img"),
@@ -336,10 +338,11 @@ fn begin_user_turn_carries_attachments_into_blocks() {
             },
         ],
     });
-    let requests = chat.take_media_requests();
     assert_eq!(
-        requests,
-        vec!["sha_img".to_string()],
+        effects,
+        vec![ChatEffect::LoadMedia {
+            hashes: vec!["sha_img".to_string()]
+        }],
         "only images request media"
     );
     let lines = render_turn_lines(&chat, Some(0), 60).unwrap();
@@ -2492,10 +2495,14 @@ fn focused_block_paints_the_accent_bar_in_the_left_margin() {
 
 /// Press and release inside the history pane: the click path the mouse
 /// events take.
-fn click(chat: &mut Chat, column: u16, row: u16) {
+fn click(chat: &mut Chat, column: u16, row: u16) -> Vec<ChatEffect> {
     for kind in [super::MouseKind::Down, super::MouseKind::Up] {
-        chat.update(ChatMessage::Mouse { kind, column, row });
+        let effects = chat.update(ChatMessage::Mouse { kind, column, row });
+        if !effects.is_empty() {
+            return effects;
+        }
     }
+    Vec::new()
 }
 
 /// The live turn's last block as `(body expanded, title expanded)`.
@@ -2618,14 +2625,17 @@ fn drag_selects_and_copies_plain_text() {
         row,
     });
     assert_eq!(chat.selected_text().as_deref(), Some("hello brave world"));
-    chat.update(ChatMessage::Mouse {
+    let effects = chat.update(ChatMessage::Mouse {
         kind: super::MouseKind::Up,
         column: end_col + "world".len() as u16,
         row,
     });
     assert_eq!(chat.selected_text().as_deref(), Some("hello brave world"));
-    assert!(chat.take_pending_copy().is_some(), "drag finalized");
-    assert!(chat.take_pending_copy().is_none(), "consumed once");
+    assert!(
+        effects.contains(&ChatEffect::CopySelection),
+        "drag finalized: {effects:?}"
+    );
+    assert!(chat.take_effects().is_empty(), "consumed once");
 }
 
 #[test]
@@ -4127,11 +4137,10 @@ fn click_on_a_subagent_block_opens_the_drawer() {
     let buf = draw(&mut chat, 80, 20);
     let rect = chat.history_rect;
     let (col, row) = row_with(&buf, "subagent").expect("subagent header painted");
-    click(&mut chat, rect.x + col, row);
+    let effects = click(&mut chat, rect.x + col, row);
     assert!(chat.is_drawer_open(), "the click opens the drawer");
-    assert_eq!(
-        chat.take_pending_focus(),
-        Some(addr),
-        "the block takes focus"
+    assert!(
+        effects.contains(&ChatEffect::Focus(addr)),
+        "the block takes focus: {effects:?}"
     );
 }

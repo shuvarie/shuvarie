@@ -300,6 +300,21 @@ fn find_tool_block(blocks: &mut [Block], is_match: impl Fn(&Block) -> bool) -> O
     blocks.get_mut(index)
 }
 
+/// An effect a chat update asks its owner (the session screen) to carry out:
+/// the things the chat cannot do itself. Returned from [`Chat::update`], so a
+/// message that produces several is handled in one pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEffect {
+    /// A click landed on a block: shift keyboard focus there.
+    Focus(BlockAddr),
+    /// A drag finalized a selection: copy it (when `copy-on-select` is on).
+    CopySelection,
+    /// A media click: open the viewer at that turn's image slot.
+    OpenMedia { turn: usize, slot: u16 },
+    /// These media shas are needed from the core.
+    LoadMedia { hashes: Vec<String> },
+}
+
 pub enum ChatMessage {
     BeginUserTurn {
         content: String,
@@ -874,6 +889,29 @@ impl Chat {
         }
     }
 
+    /// Drain the effects the last message queued, in the order the owner
+    /// applies them: focus, copy, open media, load media.
+    fn take_effects(&mut self) -> Vec<ChatEffect> {
+        let mut effects = Vec::new();
+        if let Some(addr) = self.pending_focus.take() {
+            effects.push(ChatEffect::Focus(addr));
+        }
+        if std::mem::take(&mut self.pending_copy) {
+            effects.push(ChatEffect::CopySelection);
+        }
+        if let Some((turn, slot)) = self.pending_media_open.take() {
+            effects.push(ChatEffect::OpenMedia { turn, slot });
+        }
+        if !self.pending_media.is_empty() {
+            effects.push(ChatEffect::LoadMedia {
+                hashes: std::mem::take(&mut self.pending_media)
+                    .into_iter()
+                    .collect(),
+            });
+        }
+        effects
+    }
+
     /// Set the live search needle (`None` or empty clears the highlight).
     pub(crate) fn set_search(&mut self, needle: Option<String>) {
         self.search = needle.filter(|text| !text.is_empty());
@@ -955,7 +993,7 @@ impl Chat {
         scroll.touch();
     }
 
-    pub fn update(&mut self, msg: ChatMessage) {
+    pub fn update(&mut self, msg: ChatMessage) -> Vec<ChatEffect> {
         match msg {
             ChatMessage::BeginUserTurn {
                 content,
@@ -1039,7 +1077,7 @@ impl Chat {
                             waiting,
                         })
                     });
-                    return;
+                    return self.take_effects();
                 }
                 self.streaming = true;
                 let in_flight = &mut self.in_flight;
@@ -1066,7 +1104,7 @@ impl Chat {
                     if applied {
                         self.touch_in_flight();
                     }
-                    return;
+                    return self.take_effects();
                 }
                 if name == shuvarie_llm::SUBAGENT_TOOL_NAME {
                     // A queued spawn's turn came: its block leaves the waiting
@@ -1077,7 +1115,7 @@ impl Chat {
                     if applied {
                         self.touch_in_flight();
                     }
-                    return;
+                    return self.take_effects();
                 }
                 let promoted = self.with_running_tool(&name, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::Run))
@@ -1115,7 +1153,7 @@ impl Chat {
                     if applied {
                         self.touch_in_flight();
                     }
-                    return;
+                    return self.take_effects();
                 }
                 self.with_running_tool(&name, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::Finish {
@@ -1147,7 +1185,7 @@ impl Chat {
                     if applied {
                         self.touch_in_flight();
                     }
-                    return;
+                    return self.take_effects();
                 }
                 let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::Output { stdout, stderr }))
@@ -1173,7 +1211,7 @@ impl Chat {
                     if applied {
                         self.touch_in_flight();
                     }
-                    return;
+                    return self.take_effects();
                 }
                 let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::FileChange(file_change)))
@@ -1199,7 +1237,7 @@ impl Chat {
                     if applied {
                         self.touch_in_flight();
                     }
-                    return;
+                    return self.take_effects();
                 }
                 let updated = self.with_running_tool(&tool, call_id.as_deref(), |block| {
                     block.update(BlockMessage::Tool(ToolMessage::Waiting(waiting_for)))
@@ -1373,11 +1411,11 @@ impl Chat {
                 let total = self.total_height;
                 let scroll = &mut self.scroll;
                 let Some(hold) = scroll.bar_hold else {
-                    return;
+                    return self.take_effects();
                 };
                 let now = Instant::now();
                 if now < hold.next {
-                    return;
+                    return self.take_effects();
                 }
                 let viewport = u32::from(rect.height);
                 if bar_area(rect, total).is_some() && scroll.page(hold.dir, viewport, total) {
@@ -1440,6 +1478,7 @@ impl Chat {
                 }
             }
         }
+        self.take_effects()
     }
 
     /// The pre-frame layout pass: resolves the geometry at `area`, opens the
@@ -2817,19 +2856,6 @@ impl Chat {
         }
     }
 
-    /// The pending media shas, draining them.
-    pub fn take_media_requests(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending_media)
-            .into_iter()
-            .collect()
-    }
-
-    /// A media click waiting to open the viewer: the turn index and the
-    /// clicked image's slot in that turn's attachment strip.
-    pub fn take_media_open(&mut self) -> Option<(usize, u16)> {
-        self.pending_media_open.take()
-    }
-
     /// The session's images in display order (committed turns from the
     /// stored session — its messages address turns 1:1 — then the live
     /// pushed turns), as (sha256, name) for the media viewer's gallery.
@@ -3052,15 +3078,6 @@ impl Chat {
         }
     }
 
-    /// Copy-on-select hook: the selection's text once, right after a drag
-    /// finalized it, then cleared.
-    pub fn take_pending_copy(&mut self) -> Option<String> {
-        if !std::mem::take(&mut self.pending_copy) {
-            return None;
-        }
-        self.selected_text()
-    }
-
     fn in_history(&self, column: u16, row: u16) -> bool {
         let rect = self.history_rect;
         rect.width > 0
@@ -3095,12 +3112,6 @@ impl Chat {
         let span = cache.block_spans.get(addr.block)?;
         let turn_y: u32 = heights.iter().take(addr.turn).sum();
         Some((turn_y + span.start, turn_y + span.end))
-    }
-
-    /// Take the block a mouse click landed on, so the session can shift focus
-    /// to it.
-    pub fn take_pending_focus(&mut self) -> Option<BlockAddr> {
-        self.pending_focus.take()
     }
 
     /// Turn indices in content order: committed turns, the in-flight turn,

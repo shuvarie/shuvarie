@@ -749,33 +749,30 @@ fn apply_msg(
     deferred: &mut Vec<AppEffect>,
 ) -> bool {
     if let Some(msg) = msg {
-        match app.update(msg) {
-            Some(AppEffect::Quit) => app.mark_quit(),
-            Some(AppEffect::CopyToClipboard(text)) => {
-                let _ = write!(terminal, "{}", escape::set_clipboard(&text));
-                let _ = terminal.flush();
-            }
-            Some(AppEffect::OpenBrowser(url)) => auth::open_in_browser(&url),
-            Some(AppEffect::QueryBackground) => {
-                let _ = write!(terminal, "{}", escape::query_background_color());
-                let _ = terminal.flush();
-            }
-            Some(effect @ (AppEffect::SpawnTab { .. } | AppEffect::CloseTab { .. })) => {
-                deferred.push(effect)
-            }
-            // Notifications never travel through the return slot; they are
-            // drained below.
-            Some(AppEffect::Notify { .. }) | None => {}
-        }
-        for effect in app.take_pending_effects() {
-            if let AppEffect::Notify { body, sounds } = effect {
-                if let Some(body) = body {
-                    let _ = write!(terminal, "{}", escape::notify(&body));
+        for effect in app.update(msg) {
+            match effect {
+                AppEffect::Quit => app.mark_quit(),
+                AppEffect::CopyToClipboard(text) => {
+                    let _ = write!(terminal, "{}", escape::set_clipboard(&text));
                     let _ = terminal.flush();
                 }
-                // An empty list is a notice with no sound to play; the first
-                // candidate that exists is the one heard.
-                notify::play_sound(&sounds);
+                AppEffect::OpenBrowser(url) => auth::open_in_browser(&url),
+                AppEffect::QueryBackground => {
+                    let _ = write!(terminal, "{}", escape::query_background_color());
+                    let _ = terminal.flush();
+                }
+                effect @ (AppEffect::SpawnTab { .. } | AppEffect::CloseTab { .. }) => {
+                    deferred.push(effect)
+                }
+                AppEffect::Notify { body, sounds } => {
+                    if let Some(body) = body {
+                        let _ = write!(terminal, "{}", escape::notify(&body));
+                        let _ = terminal.flush();
+                    }
+                    // An empty list is a notice with no sound to play; the
+                    // first candidate that exists is the one heard.
+                    notify::play_sound(&sounds);
+                }
             }
         }
         true

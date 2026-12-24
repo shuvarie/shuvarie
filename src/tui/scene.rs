@@ -1,10 +1,10 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::{ListItem, Paragraph};
 use termina::event::{KeyCode, KeyEvent};
 
 use super::{popup, theme};
-use crate::tui::list::scroll_offset_for;
+use crate::tui::list::{self, scroll_offset_for};
 use crate::tui::popup::centered_rect;
 use crate::tui::utils::ctrl;
 use shuvarie_core::scenes::SceneListEntry;
@@ -153,21 +153,14 @@ impl ScenePicker {
                     .fg(theme::text_muted())
                     .render(list_area, buf);
             } else {
-                let offset = scroll_offset_for(
+                list::render_window(
+                    buf,
+                    list_area,
+                    &self.entries,
                     self.selected,
                     self.offset,
-                    list_area.height as usize,
-                    self.entries.len(),
+                    |entry, is_selected| self.render_row(entry, is_selected),
                 );
-                let items: Vec<ListItem> = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .skip(offset)
-                    .take(list_area.height as usize)
-                    .map(|(idx, entry)| self.render_row(entry, idx == self.selected))
-                    .collect();
-                Widget::render(List::new(items), list_area, buf);
             }
 
             let hint = theme::help_line(&[("↑↓", "walk"), ("Enter", "switch"), ("Esc", "close")]);

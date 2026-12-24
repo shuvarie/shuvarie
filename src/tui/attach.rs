@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use termina::event::{KeyCode, KeyEvent};
 
 use super::components::{InputBuffer, flatten_newlines};
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
 use super::popup::centered_rect;
 use super::utils::{alt, ctrl};
 use super::{popup, theme};
@@ -406,26 +406,16 @@ impl AttachFinder {
             Paragraph::new(text).fg(color).render(area, buf);
             return;
         }
-        let offset = scroll_offset_for(
+        list::render_window(
+            buf,
+            area,
+            &self.candidates,
             self.selected,
             self.offset,
-            area.height as usize,
-            self.candidates.len(),
+            |path, is_selected| {
+                render_list_item_line(Line::from(path.clone()).fg(theme::text()), is_selected)
+            },
         );
-        let visible: Vec<ListItem> = self
-            .candidates
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(area.height as usize)
-            .map(|(idx, path)| {
-                render_list_item_line(
-                    Line::from(path.clone()).fg(theme::text()),
-                    idx == self.selected,
-                )
-            })
-            .collect();
-        Widget::render(List::new(visible), area, buf);
     }
 }
 

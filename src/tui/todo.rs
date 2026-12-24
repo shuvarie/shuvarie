@@ -9,7 +9,7 @@
 
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::{ListItem, Paragraph};
 use termina::event::{KeyCode, KeyEvent};
 
 use shuvarie_core::tools::todos::{TodoChapter, TodoItem, TodoStatus, format_chapter};
@@ -153,21 +153,14 @@ impl TodoPopup {
                 .render(header_area, buf);
 
             if !chapter.items.is_empty() {
-                let offset = scroll_offset_for(
+                list::render_window(
+                    buf,
+                    list_area,
+                    &chapter.items,
                     self.selected,
                     self.offset,
-                    list_area.height as usize,
-                    chapter.items.len(),
+                    |item, is_selected| self.render_row(item, is_selected),
                 );
-                let items: Vec<ListItem> = chapter
-                    .items
-                    .iter()
-                    .enumerate()
-                    .skip(offset)
-                    .take(list_area.height as usize)
-                    .map(|(idx, item)| self.render_row(item, idx == self.selected))
-                    .collect();
-                Widget::render(List::new(items), list_area, buf);
             }
 
             let hint = theme::help_line(&[("↑↓", "walk"), ("Esc", "close")]);

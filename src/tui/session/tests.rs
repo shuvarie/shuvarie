@@ -409,11 +409,13 @@ fn peak_table_availability_follows_the_active_schedule() {
     // schedule is the app's call (it reports the refusal).
     screen.input.buffer.set("/peak-table");
     assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::RunCommand {
+        screen
+            .update(SessionMessage::Text(TextAreaMessage::Submit))
+            .as_slice(),
+        [SessionEffect::RunCommand {
             action: CommandRef::Builtin(CommandAction::PeakTable),
             args: None
-        })
+        }]
     ));
 }
 
@@ -952,8 +954,10 @@ fn configured_keys_rebind_session_chords_and_footer_hints() {
 fn recall_steered_requests_recall_effect() {
     let mut screen = SessionScreen::new();
     assert!(matches!(
-        screen.update(SessionMessage::RecallSteered { stacked: false }),
-        Some(SessionEffect::RecallSteered { stacked: false })
+        screen
+            .update(SessionMessage::RecallSteered { stacked: false })
+            .as_slice(),
+        [SessionEffect::RecallSteered { stacked: false }]
     ));
 }
 
@@ -1224,9 +1228,9 @@ fn turn_started_with_attachments_requests_media_and_renders_the_strip() {
     });
     assert_eq!(
         effect,
-        Some(SessionEffect::LoadMedia {
+        vec![SessionEffect::LoadMedia {
             hashes: vec!["sha_turn".into()]
-        }),
+        }],
         "the turn's image is requested from core"
     );
     let render = |screen: &SessionScreen| {
@@ -1299,11 +1303,9 @@ fn bash_mode_submit_strips_prefix_and_runs_local() {
     let mut screen = SessionScreen::new();
     screen.input.buffer.set("!cargo build --release");
     assert!(screen.is_bash_mode());
-    assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::RunBash { command })
-            if command == "cargo build --release"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Text(TextAreaMessage::Submit)).as_slice(), [SessionEffect::RunBash { command }] if command == "cargo build --release")
+    );
     assert!(screen.input.buffer.value.is_empty());
     assert!(!screen.chat.has_messages(), "bash runs never create turns");
 }
@@ -1312,10 +1314,9 @@ fn bash_mode_submit_strips_prefix_and_runs_local() {
 fn bash_mode_submit_trims_after_bang() {
     let mut screen = SessionScreen::new();
     screen.input.buffer.set("!  ls -la\n");
-    assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::RunBash { command }) if command == "ls -la"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Text(TextAreaMessage::Submit)).as_slice(), [SessionEffect::RunBash { command }] if command == "ls -la")
+    );
 }
 
 #[test]
@@ -1326,7 +1327,7 @@ fn bash_mode_bare_exclamation_is_ignored() {
     assert!(
         screen
             .update(SessionMessage::Text(TextAreaMessage::Submit))
-            .is_none()
+            .is_empty()
     );
 }
 
@@ -1335,11 +1336,9 @@ fn plain_submit_still_sends_message() {
     let mut screen = SessionScreen::new();
     screen.input.buffer.set("hello agent");
     assert!(!screen.is_bash_mode());
-    assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::SendMessage { content, .. })
-            if content == "hello agent"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Text(TextAreaMessage::Submit)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == "hello agent")
+    );
 }
 
 /// A temp git worktree with one committed file, installed as the screen's
@@ -1392,11 +1391,12 @@ fn unstaged_files_hold_a_new_prompt_and_escape_hands_it_back() {
     });
 
     screen.input.buffer.set("hello agent");
+    let effects = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
     assert!(
-        screen
-            .update(SessionMessage::Text(TextAreaMessage::Submit))
-            .is_none(),
-        "the submit is held, not sent"
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, SessionEffect::SendMessage { .. })),
+        "the submit is held, not sent: {effects:?}"
     );
     assert!(screen.unstaged.active());
     assert_eq!(
@@ -1408,7 +1408,7 @@ fn unstaged_files_hold_a_new_prompt_and_escape_hands_it_back() {
     assert!(
         screen
             .update(SessionMessage::Unstaged(UnstagedMessage::Abort))
-            .is_none()
+            .is_empty()
     );
     assert!(!screen.unstaged.active());
     assert_eq!(
@@ -1422,10 +1422,9 @@ fn unstaged_files_hold_a_new_prompt_and_escape_hands_it_back() {
 fn a_clean_worktree_sends_straight_through() {
     let (_dir, mut screen) = repo_screen();
     screen.input.buffer.set("hello agent");
-    assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::SendMessage { content, .. }) if content == "hello agent"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Text(TextAreaMessage::Submit)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == "hello agent")
+    );
     assert!(!screen.unstaged.active());
 }
 
@@ -1445,8 +1444,10 @@ fn a_busy_agent_steers_instead_of_asking_about_the_worktree() {
     screen.input.buffer.set("hello agent");
     assert!(
         matches!(
-            screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-            Some(SessionEffect::SendMessage { .. })
+            screen
+                .update(SessionMessage::Text(TextAreaMessage::Submit))
+                .as_slice(),
+            [SessionEffect::SendMessage { .. }]
         ),
         "a steered submit leaves the worktree alone"
     );
@@ -1460,10 +1461,9 @@ fn continue_anyway_sends_and_leaves_the_worktree_dirty() {
     screen.input.buffer.set("hello agent");
     screen.update(SessionMessage::Text(TextAreaMessage::Submit));
 
-    assert!(matches!(
-        screen.update(SessionMessage::Unstaged(UnstagedMessage::Continue)),
-        Some(SessionEffect::SendMessage { content, .. }) if content == "hello agent"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Unstaged(UnstagedMessage::Continue)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == "hello agent")
+    );
     assert_eq!(git_status::unstaged(dir.path()).len(), 1);
 }
 
@@ -1478,7 +1478,7 @@ fn slash_guard_send_anyway_still_warns_about_unstaged_files() {
     assert!(
         screen
             .update(SessionMessage::Text(TextAreaMessage::Submit))
-            .is_none()
+            .is_empty()
     );
     assert!(screen.slash_guard.active());
     assert!(!screen.unstaged.active());
@@ -1488,7 +1488,7 @@ fn slash_guard_send_anyway_still_warns_about_unstaged_files() {
     assert!(
         screen
             .update(SessionMessage::SlashGuard(SlashGuardMessage::Send))
-            .is_none()
+            .is_empty()
     );
     assert!(!screen.slash_guard.active());
     assert!(
@@ -1496,11 +1496,9 @@ fn slash_guard_send_anyway_still_warns_about_unstaged_files() {
         "the worktree warning still comes up"
     );
 
-    assert!(matches!(
-        screen.update(SessionMessage::Unstaged(UnstagedMessage::Continue)),
-        Some(SessionEffect::SendMessage { content, .. })
-            if content == ":nonexistent-command"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Unstaged(UnstagedMessage::Continue)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == ":nonexistent-command")
+    );
 }
 
 #[test]
@@ -1522,14 +1520,15 @@ fn a_menu_launched_custom_command_answers_the_unstaged_prompt() {
             .update(SessionMessage::RunCustomCommand {
                 name: "commit".into(),
             })
-            .is_none()
+            .is_empty()
     );
     assert!(screen.unstaged.active());
 
     // The turn is held resolved: the template expanded once, and the
     // command's model override is still riding it.
-    match screen.update(SessionMessage::Unstaged(UnstagedMessage::Stage)) {
-        Some(SessionEffect::SendMessage { content, model, .. }) => {
+    let effects = screen.update(SessionMessage::Unstaged(UnstagedMessage::Stage));
+    match effects.as_slice() {
+        [SessionEffect::SendMessage { content, model, .. }] => {
             assert_eq!(content, "Commit with  please");
             assert_eq!(model.as_deref(), Some("openai/gpt-test"));
         }
@@ -1554,12 +1553,13 @@ fn a_typed_custom_command_keeps_its_model_override_across_the_prompt() {
     assert!(
         screen
             .update(SessionMessage::Text(TextAreaMessage::Submit))
-            .is_none()
+            .is_empty()
     );
     assert!(screen.unstaged.active());
 
-    match screen.update(SessionMessage::Unstaged(UnstagedMessage::Continue)) {
-        Some(SessionEffect::SendMessage { content, model, .. }) => {
+    let effects = screen.update(SessionMessage::Unstaged(UnstagedMessage::Continue));
+    match effects.as_slice() {
+        [SessionEffect::SendMessage { content, model, .. }] => {
             assert_eq!(content, "Commit with tidy the tests please");
             assert_eq!(model.as_deref(), Some("openai/gpt-test"));
         }
@@ -1575,10 +1575,9 @@ fn staging_clears_the_worktree_and_sends() {
     screen.input.buffer.set("hello agent");
     screen.update(SessionMessage::Text(TextAreaMessage::Submit));
 
-    assert!(matches!(
-        screen.update(SessionMessage::Unstaged(UnstagedMessage::Stage)),
-        Some(SessionEffect::SendMessage { content, .. }) if content == "hello agent"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Unstaged(UnstagedMessage::Stage)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == "hello agent")
+    );
     assert!(
         git_status::unstaged(dir.path()).is_empty(),
         "everything is staged before the turn starts"
@@ -1638,10 +1637,11 @@ fn custom_command_submit_expands_template_and_model() {
     let effect = screen.update(SessionMessage::SetCustomCommands {
         commands: vec![command],
     });
-    assert!(effect.is_none());
+    assert!(effect.is_empty());
     screen.input.buffer.set("/commit tidy the tests");
-    match screen.update(SessionMessage::Text(TextAreaMessage::Submit)) {
-        Some(SessionEffect::SendMessage { content, model, .. }) => {
+    let effects = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
+    match effects.as_slice() {
+        [SessionEffect::SendMessage { content, model, .. }] => {
             assert_eq!(content, "Commit with tidy the tests please");
             assert_eq!(model.as_deref(), Some("openai/gpt-test"));
         }
@@ -1659,10 +1659,11 @@ fn custom_command_submit_without_args_clears_placeholder() {
     let effect = screen.update(SessionMessage::SetCustomCommands {
         commands: vec![command],
     });
-    assert!(effect.is_none());
+    assert!(effect.is_empty());
     screen.input.buffer.set("/commit");
-    match screen.update(SessionMessage::Text(TextAreaMessage::Submit)) {
-        Some(SessionEffect::SendMessage { content, model, .. }) => {
+    let effects = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
+    match effects.as_slice() {
+        [SessionEffect::SendMessage { content, model, .. }] => {
             assert_eq!(content, "Commit with  please");
             assert_eq!(model.as_deref(), Some("openai/gpt-test"));
         }
@@ -1677,10 +1678,11 @@ fn custom_command_submit_appends_args_without_placeholder() {
     let effect = screen.update(SessionMessage::SetCustomCommands {
         commands: vec![command],
     });
-    assert!(effect.is_none());
+    assert!(effect.is_empty());
     screen.input.buffer.set("/review focus on the TUI");
-    match screen.update(SessionMessage::Text(TextAreaMessage::Submit)) {
-        Some(SessionEffect::SendMessage { content, .. }) => {
+    let effects = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
+    match effects.as_slice() {
+        [SessionEffect::SendMessage { content, .. }] => {
             assert_eq!(content, "Review it\n\nfocus on the TUI");
         }
         other => panic!("expected a custom command send, got {other:?}"),
@@ -1694,16 +1696,14 @@ fn unknown_colon_command_is_held_by_the_guardrail() {
     assert!(
         screen
             .update(SessionMessage::Text(TextAreaMessage::Submit))
-            .is_none(),
+            .is_empty(),
         "an unmatched colon command is held instead of sent"
     );
     assert!(screen.slash_guard.active());
     assert!(screen.input.buffer.value.is_empty());
-    assert!(matches!(
-        screen.update(SessionMessage::SlashGuard(SlashGuardMessage::Send)),
-        Some(SessionEffect::SendMessage { content, .. })
-            if content == ":nonexistent-command"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::SlashGuard(SlashGuardMessage::Send)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == ":nonexistent-command")
+    );
     assert!(!screen.slash_guard.active());
 }
 
@@ -1716,10 +1716,7 @@ fn an_absolute_path_prompt_sends_without_confirmation() {
         let mut screen = SessionScreen::new();
         screen.input.buffer.set(content);
         assert!(
-            matches!(
-                screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-                Some(SessionEffect::SendMessage { content: sent, .. }) if sent == content
-            ),
+            matches!(screen.update(SessionMessage::Text(TextAreaMessage::Submit)).as_slice(), [SessionEffect::SendMessage { content: sent, .. }] if sent == content),
             "{content} sends straight through"
         );
         assert!(!screen.slash_guard.active(), "{content} was not held");
@@ -1731,10 +1728,9 @@ fn escaped_prefix_still_sends_literally() {
     let mut screen = SessionScreen::new();
     // `//` escapes the trigger: explicit prose, not a command attempt.
     screen.input.buffer.set("//not-a-command");
-    assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::SendMessage { content, .. }) if content == "/not-a-command"
-    ));
+    assert!(
+        matches!(screen.update(SessionMessage::Text(TextAreaMessage::Submit)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == "/not-a-command")
+    );
     assert!(!screen.slash_guard.active());
 }
 
@@ -1745,13 +1741,13 @@ fn guardrail_holds_colon_command_and_escape_puts_it_back() {
     assert!(
         screen
             .update(SessionMessage::Text(TextAreaMessage::Submit))
-            .is_none()
+            .is_empty()
     );
     assert!(screen.slash_guard.active());
     assert!(
         screen
             .update(SessionMessage::SlashGuard(SlashGuardMessage::Edit))
-            .is_none()
+            .is_empty()
     );
     assert!(!screen.slash_guard.active());
     assert_eq!(screen.input.buffer.value, ":maybe a command");
@@ -1759,7 +1755,7 @@ fn guardrail_holds_colon_command_and_escape_puts_it_back() {
     assert!(
         screen
             .update(SessionMessage::Text(TextAreaMessage::Submit))
-            .is_none()
+            .is_empty()
     );
     assert!(screen.slash_guard.active());
 }
@@ -1829,17 +1825,20 @@ fn custom_command_with_builtin_name_needs_custom_prefix() {
     let effect = screen.update(SessionMessage::SetCustomCommands {
         commands: vec![command],
     });
-    assert!(effect.is_none());
+    assert!(effect.is_empty());
     // `/model` stays the builtin (the model picker); the custom command
     // answers to `/custom:model`.
     screen.input.buffer.set("/model");
     assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::RunCommand { .. })
+        screen
+            .update(SessionMessage::Text(TextAreaMessage::Submit))
+            .as_slice(),
+        [SessionEffect::RunCommand { .. }]
     ));
     screen.input.buffer.set("/custom:model");
-    match screen.update(SessionMessage::Text(TextAreaMessage::Submit)) {
-        Some(SessionEffect::SendMessage { content, .. }) => {
+    let effects = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
+    match effects.as_slice() {
+        [SessionEffect::SendMessage { content, .. }] => {
             assert_eq!(content, "Override the model");
         }
         other => panic!("expected a custom command send, got {other:?}"),
@@ -1852,11 +1851,14 @@ fn slash_menu_runs_custom_command() {
     let effect = screen.update(SessionMessage::SetCustomCommands {
         commands: vec![command],
     });
-    assert!(effect.is_none());
+    assert!(effect.is_empty());
     let effect = screen.update(SessionMessage::RunCustomCommand {
         name: "commit".into(),
     });
-    assert!(matches!(effect, Some(SessionEffect::SendMessage { .. })));
+    assert!(matches!(
+        effect.as_slice(),
+        [SessionEffect::SendMessage { .. }]
+    ));
 }
 
 #[test]
@@ -2018,8 +2020,8 @@ fn double_escape_while_streaming_requests_cancel() {
         Some(SessionMessage::CancelRequested)
     ));
     assert!(matches!(
-        screen.update(SessionMessage::CancelRequested),
-        Some(SessionEffect::CancelStream)
+        screen.update(SessionMessage::CancelRequested).as_slice(),
+        [SessionEffect::CancelStream]
     ));
     assert!(screen.last_escape.is_none(), "window closes after a cancel");
 }
@@ -2239,8 +2241,10 @@ fn escape_on_the_question_popup_interrupts_the_stream() {
     // One Escape both dismisses the blocking question and cuts the turn:
     // the core's cancel path settles the pending ask on its own.
     assert!(matches!(
-        screen.update(SessionMessage::Question(QuestionMessage::Escape)),
-        Some(SessionEffect::CancelStream)
+        screen
+            .update(SessionMessage::Question(QuestionMessage::Escape))
+            .as_slice(),
+        [SessionEffect::CancelStream]
     ));
     assert!(!screen.question.open, "the popup closes with the interrupt");
     assert!(screen.last_escape.is_none());
@@ -2250,11 +2254,13 @@ fn escape_on_the_question_popup_interrupts_the_stream() {
 fn escape_on_the_question_popup_dismisses_when_idle() {
     let mut screen = screen_with_question(false);
     assert!(matches!(
-        screen.update(SessionMessage::Question(QuestionMessage::Escape)),
-        Some(SessionEffect::AnswerQuestion {
+        screen
+            .update(SessionMessage::Question(QuestionMessage::Escape))
+            .as_slice(),
+        [SessionEffect::AnswerQuestion {
             id: 7,
             answers: None
-        })
+        }]
     ));
     assert!(!screen.question.open);
 }
@@ -2279,10 +2285,9 @@ fn passphrase_prompt_typed_answer_is_routed_back_to_the_core() {
         screen.update(SessionMessage::Passphrase(PassphraseMessage::Input(c)));
     }
     let effect = screen.update(SessionMessage::Passphrase(PassphraseMessage::Submit));
-    assert!(matches!(
-        effect,
-        Some(SessionEffect::PassphraseAnswer { id: 9, passphrase: Some(ref p) }) if p == "secret"
-    ));
+    assert!(
+        matches!(effect.as_slice(), [SessionEffect::PassphraseAnswer { id: 9, passphrase: Some(p) }] if p == "secret")
+    );
     assert!(!screen.passphrase.open);
     assert_eq!(screen.busy_kind, BusyKind::Idle);
 }
@@ -2304,8 +2309,8 @@ fn passphrase_prompt_parks_a_streaming_turn_on_waiting() {
     );
     let effect = screen.update(SessionMessage::Passphrase(PassphraseMessage::Submit));
     assert!(matches!(
-        effect,
-        Some(SessionEffect::PassphraseAnswer { .. })
+        effect.as_slice(),
+        [SessionEffect::PassphraseAnswer { .. }]
     ));
     assert_eq!(screen.busy_kind, BusyKind::Tool);
     assert_eq!(screen.status.as_deref(), Some("Calling tool"));
@@ -2327,11 +2332,11 @@ fn escaping_the_passphrase_prompt_cancels_it() {
     ));
     let effect = screen.update(SessionMessage::Passphrase(PassphraseMessage::Cancel));
     assert!(matches!(
-        effect,
-        Some(SessionEffect::PassphraseAnswer {
+        effect.as_slice(),
+        [SessionEffect::PassphraseAnswer {
             id: 10,
             passphrase: None
-        })
+        }]
     ));
     assert!(!screen.passphrase.open);
 }
@@ -2543,20 +2548,21 @@ fn search_submit_parses_with_args() {
     let mut screen = SessionScreen::new();
     screen.input.width.set(40);
     screen.input.buffer.set("/search foo bar");
-    assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::RunCommand {
+    assert!(
+        matches!(screen.update(SessionMessage::Text(TextAreaMessage::Submit)).as_slice(), [SessionEffect::RunCommand {
             action: CommandRef::Builtin(CommandAction::Search),
             args: Some(args)
-        }) if args == "foo bar"
-    ));
+        }] if args == "foo bar")
+    );
     screen.input.buffer.set("/search");
     assert!(matches!(
-        screen.update(SessionMessage::Text(TextAreaMessage::Submit)),
-        Some(SessionEffect::RunCommand {
+        screen
+            .update(SessionMessage::Text(TextAreaMessage::Submit))
+            .as_slice(),
+        [SessionEffect::RunCommand {
             action: CommandRef::Builtin(CommandAction::Search),
             args: None
-        })
+        }]
     ));
 }
 
@@ -2792,17 +2798,13 @@ fn ctrl_o_opens_the_subagent_drawer() {
 fn btw_submit_dispatches_the_side_question_and_keeps_pending_chips() {
     let mut screen = SessionScreen::new();
     screen.attach_picked("docs/plan.pdf".into());
-    screen.take_deferred_effects();
     screen.input.buffer.set("/btw why is this slow?");
     let effect = screen.update(SessionMessage::Text(TextAreaMessage::Submit));
     assert!(
-        matches!(
-            effect,
-            Some(SessionEffect::RunCommand {
+        matches!(effect.as_slice(), [SessionEffect::RunCommand {
                 action: CommandRef::Builtin(CommandAction::Btw),
-                args: Some(ref question),
-            }) if question == "why is this slow?"
-        ),
+                args: Some(question),
+            }] if question == "why is this slow?"),
         "{effect:?}"
     );
     assert_eq!(
@@ -2843,7 +2845,10 @@ fn side_question_tab_renders_the_fork_answer_and_closes_on_escape() {
     let msg = key(&screen, KeyCode::Escape).expect("Escape maps");
     assert!(matches!(msg, SessionMessage::Side(_)));
     let effect = screen.update(msg);
-    assert!(matches!(effect, Some(SessionEffect::CloseSideQuestionTab)));
+    assert!(matches!(
+        effect.as_slice(),
+        [SessionEffect::CloseSideQuestionTab]
+    ));
     assert!(!screen.side.is_open());
 }
 
@@ -2853,7 +2858,10 @@ fn side_question_tab_escape_also_closes_a_running_fork() {
     let msg = key(&screen, KeyCode::Escape).expect("Escape maps");
     assert!(matches!(msg, SessionMessage::Side(_)));
     let effect = screen.update(msg);
-    assert!(matches!(effect, Some(SessionEffect::CloseSideQuestionTab)));
+    assert!(matches!(
+        effect.as_slice(),
+        [SessionEffect::CloseSideQuestionTab]
+    ));
     assert!(!screen.side.is_open());
 }
 
@@ -2933,8 +2941,8 @@ fn side_question_tab_routes_permission_keys_first_and_stays_idle() {
     ));
     let effect = screen.update(msg);
     assert!(matches!(
-        effect,
-        Some(SessionEffect::PermissionDecide { id: 1, .. })
+        effect.as_slice(),
+        [SessionEffect::PermissionDecide { id: 1, .. }]
     ));
     assert!(!screen.permission.open);
 }
@@ -2967,11 +2975,11 @@ fn concurrent_permission_asks_are_answered_one_at_a_time() {
 
     let effect = screen.update(SessionMessage::Permission(PermissionMessage::Allow));
     assert!(matches!(
-        effect,
-        Some(SessionEffect::PermissionDecide {
+        effect.as_slice(),
+        [SessionEffect::PermissionDecide {
             id: 1,
             decision: shuvarie_core::PermissionAnswer::Allow,
-        })
+        }]
     ));
     assert!(screen.permission.open, "the queued ask takes the prompt");
     assert_eq!(screen.permission.id, 2);
@@ -2983,11 +2991,11 @@ fn concurrent_permission_asks_are_answered_one_at_a_time() {
 
     let effect = screen.update(SessionMessage::Permission(PermissionMessage::Deny));
     assert!(matches!(
-        effect,
-        Some(SessionEffect::PermissionDecide {
+        effect.as_slice(),
+        [SessionEffect::PermissionDecide {
             id: 2,
             decision: shuvarie_core::PermissionAnswer::Deny,
-        })
+        }]
     ));
     assert!(!screen.permission.open, "no ask is left");
 }

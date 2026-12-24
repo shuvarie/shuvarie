@@ -1,5 +1,5 @@
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Clear, ListItem, Padding};
+use ratatui::widgets::{Block, Clear, Padding};
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
@@ -7,7 +7,7 @@ use crate::tui::utils::ctrl;
 use super::commands::{
     CommandAction, CommandEntry, CommandRef, TRIGGER_CHARS, default_commands, is_escaped,
 };
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
 use super::search;
 use super::theme;
 
@@ -216,19 +216,13 @@ impl SlashMenu {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        let offset = scroll_offset_for(
+        list::render_window(
+            frame.buffer_mut(),
+            inner,
+            &self.filtered,
             self.selected,
             self.offset,
-            inner.height as usize,
-            self.filtered.len(),
-        );
-        let visible: Vec<ListItem> = self
-            .filtered
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(inner.height as usize)
-            .map(|(idx, &i)| {
+            |&i, is_selected| {
                 let cmd = &self.commands[i];
                 let line = Line::from(vec![
                     Span::raw(format!(
@@ -239,10 +233,9 @@ impl SlashMenu {
                     .bold(),
                     Span::raw(cmd.description.to_string()).fg(theme::text_muted()),
                 ]);
-                render_list_item_line(line, idx == self.selected)
-            })
-            .collect();
-        frame.render_widget(ratatui::widgets::List::new(visible), inner);
+                render_list_item_line(line, is_selected)
+            },
+        );
     }
 }
 

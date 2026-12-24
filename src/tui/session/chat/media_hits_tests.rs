@@ -134,17 +134,23 @@ fn click_on_an_image_region_opens_the_viewer_at_it() {
         column: rect.x + 2,
         row,
     });
-    chat.update(ChatMessage::Mouse {
+    let effects = chat.update(ChatMessage::Mouse {
         kind: MouseKind::Up,
         column: rect.x + 2,
         row,
     });
     assert_eq!(
-        chat.take_media_open(),
+        effects.iter().find_map(|e| match e {
+            ChatEffect::OpenMedia { turn, slot } => Some((*turn, *slot)),
+            _ => None,
+        }),
         Some((0, media_slot(media_hit).unwrap())),
         "the image click opens the viewer"
     );
-    assert_eq!(chat.take_media_open(), None, "draining empties the request");
+    assert!(
+        chat.take_effects().is_empty(),
+        "draining empties the request"
+    );
 }
 
 #[test]

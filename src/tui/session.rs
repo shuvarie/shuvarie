@@ -553,7 +553,6 @@ pub struct SessionScreen {
     pending_token: u64,
     requested_probes: Vec<String>,
     pending: Vec<PendingAttachment>,
-    deferred_effects: Vec<SessionEffect>,
 }
 
 /// The session page's geometry for one frame, computed by
@@ -640,7 +639,6 @@ impl SessionScreen {
             pending_token: 0,
             requested_probes: Vec::new(),
             pending: Vec::new(),
-            deferred_effects: Vec::new(),
         };
         // The composer opens focused; the paint state goes in the same way
         // every update refreshes it.
@@ -812,9 +810,9 @@ impl SessionScreen {
     /// strip is the composer's own state, so the picker hands its choice back
     /// here rather than keeping it; the probe for the new chip is queued for
     /// the app hop to send.
-    pub fn attach_picked(&mut self, path: String) {
+    pub fn attach_picked(&mut self, path: String) -> Vec<SessionEffect> {
         self.push_pending(path, PendingOrigin::Picked, None);
-        self.sync_compose();
+        self.sync_compose().into_iter().collect()
     }
 
     /// The pending attachments in strip order, for the surface that paints or
@@ -827,13 +825,12 @@ impl SessionScreen {
     /// The remaining set is re-probed under a fresh token, so a probe still in
     /// flight for the old set cannot land on the wrong chip. `false` when
     /// `index` is out of range.
-    pub fn remove_attachment(&mut self, index: usize) -> bool {
+    pub fn remove_attachment(&mut self, index: usize) -> Vec<SessionEffect> {
         if index >= self.pending.len() {
-            return false;
+            return Vec::new();
         }
         self.pending.remove(index);
-        self.sync_compose();
-        true
+        self.sync_compose().into_iter().collect()
     }
 
     /// Move the pending attachment at `from` to position `to`, shifting the rows
@@ -841,14 +838,13 @@ impl SessionScreen {
     /// order, so the move is the whole point. The token bump
     /// [`SessionScreen::sync_compose`] makes for the new order drops replies to
     /// the probe of the old one.
-    pub fn move_attachment(&mut self, from: usize, to: usize) -> bool {
+    pub fn move_attachment(&mut self, from: usize, to: usize) -> Vec<SessionEffect> {
         if from >= self.pending.len() || to >= self.pending.len() || from == to {
-            return false;
+            return Vec::new();
         }
         let attachment = self.pending.remove(from);
         self.pending.insert(to, attachment);
-        self.sync_compose();
-        true
+        self.sync_compose().into_iter().collect()
     }
 
     /// The pending attachment paths, in strip order. (The app's picker checks
@@ -918,23 +914,28 @@ impl SessionScreen {
             let mv = if self.keys.matches(KeyAction::ToggleDrawer, key) {
                 DrawerMove::Close
             } else {
-                match key.code {
-                    KeyCode::Escape => DrawerMove::Close,
-                    KeyCode::Up => DrawerMove::Up,
-                    KeyCode::Down => DrawerMove::Down,
-                    KeyCode::PageUp => DrawerMove::PageUp,
-                    KeyCode::PageDown => DrawerMove::PageDown,
-                    KeyCode::Char('b') if ctrl(key) => DrawerMove::PageUp,
-                    KeyCode::Char('f') if ctrl(key) => DrawerMove::PageDown,
-                    KeyCode::Char('d') if ctrl(key) => DrawerMove::HalfDown,
-                    KeyCode::Char('u') if ctrl(key) => DrawerMove::HalfUp,
-                    KeyCode::Char('v') if ctrl(key) => DrawerMove::HalfDown,
-                    KeyCode::Char('v') if alt(key) => DrawerMove::HalfUp,
-                    KeyCode::Char('k') => DrawerMove::Up,
-                    KeyCode::Char('j') => DrawerMove::Down,
-                    KeyCode::Char('g') => DrawerMove::Top,
-                    KeyCode::Char('G') => DrawerMove::Bottom,
-                    _ => DrawerMove::Swallow,
+                let keys = &self.keys;
+                if keys.matches(KeyAction::ScrollPageUp, key) {
+                    DrawerMove::PageUp
+                } else if keys.matches(KeyAction::ScrollPageDown, key) {
+                    DrawerMove::PageDown
+                } else if keys.matches(KeyAction::ScrollHalfUp, key) {
+                    DrawerMove::HalfUp
+                } else if keys.matches(KeyAction::ScrollHalfDown, key) {
+                    DrawerMove::HalfDown
+                } else {
+                    match key.code {
+                        KeyCode::Escape => DrawerMove::Close,
+                        KeyCode::Up => DrawerMove::Up,
+                        KeyCode::Down => DrawerMove::Down,
+                        KeyCode::PageUp => DrawerMove::PageUp,
+                        KeyCode::PageDown => DrawerMove::PageDown,
+                        KeyCode::Char('k') => DrawerMove::Up,
+                        KeyCode::Char('j') => DrawerMove::Down,
+                        KeyCode::Char('g') => DrawerMove::Top,
+                        KeyCode::Char('G') => DrawerMove::Bottom,
+                        _ => DrawerMove::Swallow,
+                    }
                 }
             };
             return Some(SessionMessage::Chat(ChatMessage::Drawer(mv)));
@@ -947,23 +948,24 @@ impl SessionScreen {
             if let Some(m) = self.search.map_event(key) {
                 return Some(SessionMessage::Search(m));
             }
-            return match key.code {
-                KeyCode::Up => Some(SessionMessage::Chat(ChatMessage::ScrollUp)),
-                KeyCode::Down => Some(SessionMessage::Chat(ChatMessage::ScrollDown)),
-                KeyCode::Char('n') if ctrl(key) => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollDown))
-                }
-                KeyCode::Char('p') if ctrl(key) => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollUp))
-                }
-                KeyCode::Char('v') if ctrl(key) => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown))
-                }
-                KeyCode::Char('v') if alt(key) => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageUp))
-                }
-                _ => Some(SessionMessage::Search(SearchMessage::Swallow)),
+            let scroll = if self.keys.matches(KeyAction::ScrollDown, key)
+                || matches!(key.code, KeyCode::Down)
+            {
+                Some(ChatMessage::ScrollDown)
+            } else if self.keys.matches(KeyAction::ScrollUp, key) || matches!(key.code, KeyCode::Up)
+            {
+                Some(ChatMessage::ScrollUp)
+            } else if self.keys.matches(KeyAction::ScrollHalfDown, key) {
+                Some(ChatMessage::ScrollHalfPageDown)
+            } else if self.keys.matches(KeyAction::ScrollHalfUp, key) {
+                Some(ChatMessage::ScrollHalfPageUp)
+            } else {
+                None
             };
+            return Some(match scroll {
+                Some(msg) => SessionMessage::Chat(msg),
+                None => SessionMessage::Search(SearchMessage::Swallow),
+            });
         }
         // The bash popup floats above the chat; Escape dismisses it before
         // the event reaches anything underneath.
@@ -1002,48 +1004,15 @@ impl SessionScreen {
                 return Some(SessionMessage::RecallSteered { stacked: true });
             }
         }
-        if ctrl(key) {
-            return match key.code {
-                KeyCode::Char('n') => {
-                    if !chat_focused && self.input.wants_recall_down() {
-                        Some(SessionMessage::Text(TextAreaMessage::CursorDown))
-                    } else {
-                        Some(SessionMessage::Chat(ChatMessage::ScrollDown))
-                    }
-                }
-                KeyCode::Char('p') => {
-                    if !chat_focused && self.input.wants_recall_up() {
-                        Some(SessionMessage::Text(TextAreaMessage::CursorUp))
-                    } else {
-                        Some(SessionMessage::Chat(ChatMessage::ScrollUp))
-                    }
-                }
-                // Emacs `C-v`: half a screen toward the end of the history.
-                KeyCode::Char('v') => Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown)),
-                // Vim-style scrolling while the chat holds focus: `C-d`/`C-u`
-                // half a page, `C-f`/`C-b` a full page.
-                KeyCode::Char('d') if chat_focused => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageDown))
-                }
-                KeyCode::Char('u') if chat_focused => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageUp))
-                }
-                KeyCode::Char('f') if chat_focused => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollPageDown))
-                }
-                KeyCode::Char('b') if chat_focused => {
-                    Some(SessionMessage::Chat(ChatMessage::ScrollPageUp))
-                }
-                _ if chat_focused => None,
-                _ => self.input.map_event(key).map(SessionMessage::Text),
-            };
+        // Chat scroll chords, from the key map's `scroll-*` actions.
+        if let Some(msg) = self.scroll_key(key, chat_focused) {
+            return Some(msg);
         }
-        if alt(key) {
-            return match key.code {
-                // Emacs `M-v`: half a screen back toward the start.
-                KeyCode::Char('v') => Some(SessionMessage::Chat(ChatMessage::ScrollHalfPageUp)),
-                _ if chat_focused => None,
-                _ => self.input.map_event(key).map(SessionMessage::Text),
+        if ctrl(key) || alt(key) {
+            return if chat_focused {
+                None
+            } else {
+                self.input.map_event(key).map(SessionMessage::Text)
             };
         }
         if chat_focused {
@@ -1092,6 +1061,46 @@ impl SessionScreen {
             }
             _ => self.input.map_event(key).map(SessionMessage::Text),
         }
+    }
+
+    /// The chat scroll a key press asks for, from the key map's `scroll-*`
+    /// actions. `Ctrl+P`/`Ctrl+N` recall the composer's prompt history first
+    /// while it holds entries; the half/full page chords are the chat's own,
+    /// and a chord the composer binds (`Ctrl+D` delete, `Ctrl+U`
+    /// kill-to-line-start, `Ctrl+B`/`Ctrl+F` cursor moves) stays a text edit
+    /// while it holds focus.
+    fn scroll_key(&self, key: &KeyEvent, chat_focused: bool) -> Option<SessionMessage> {
+        let keys = &self.keys;
+        if keys.matches(KeyAction::ScrollDown, key) {
+            return Some(if !chat_focused && self.input.wants_recall_down() {
+                SessionMessage::Text(TextAreaMessage::CursorDown)
+            } else {
+                SessionMessage::Chat(ChatMessage::ScrollDown)
+            });
+        }
+        if keys.matches(KeyAction::ScrollUp, key) {
+            return Some(if !chat_focused && self.input.wants_recall_up() {
+                SessionMessage::Text(TextAreaMessage::CursorUp)
+            } else {
+                SessionMessage::Chat(ChatMessage::ScrollUp)
+            });
+        }
+        if !chat_focused && self.input.map_event(key).is_some() {
+            // The composer owns this chord as an edit.
+            return None;
+        }
+        let msg = if keys.matches(KeyAction::ScrollHalfDown, key) {
+            ChatMessage::ScrollHalfPageDown
+        } else if keys.matches(KeyAction::ScrollHalfUp, key) {
+            ChatMessage::ScrollHalfPageUp
+        } else if keys.matches(KeyAction::ScrollPageDown, key) {
+            ChatMessage::ScrollPageDown
+        } else if keys.matches(KeyAction::ScrollPageUp, key) {
+            ChatMessage::ScrollPageUp
+        } else {
+            return None;
+        };
+        Some(SessionMessage::Chat(msg))
     }
 
     fn input_is_multiline(&self) -> bool {
@@ -1182,12 +1191,14 @@ impl SessionScreen {
         self.slash.sync(&buffer);
     }
 
-    pub fn update(&mut self, msg: SessionMessage) -> Option<SessionEffect> {
+    pub fn update(&mut self, msg: SessionMessage) -> Vec<SessionEffect> {
         self.sync_slash();
-        let effect = self.update_effect(msg);
-        self.sync_compose();
+        let mut effects: Vec<SessionEffect> = self.update_effect(msg).into_iter().collect();
+        // The compose-side sync answers with a re-probe when the pending path
+        // set changed under the message (a drop, a paste).
+        effects.extend(self.sync_compose());
         self.sync_input_style();
-        effect
+        effects
     }
 
     /// Push the composer's own paint state into the text area: whether it holds
@@ -1427,22 +1438,13 @@ impl SessionScreen {
                     &msg,
                     ChatMessage::Load { .. } | ChatMessage::Forked { .. } | ChatMessage::Reset
                 );
-                self.chat.update(msg);
+                let chat_effects = self.chat.update(msg);
                 if reset_focus
                     || matches!(self.focus, Focus::Chat(addr) if !self.chat.has_block(addr))
                 {
                     self.focus = Focus::Input;
                 }
-                if let Some((turn, slot)) = self.chat.take_media_open()
-                    && let Some((_, item)) = self.chat.image_hit_item(turn, slot)
-                {
-                    let items = self.chat.image_inventory();
-                    return Some(SessionEffect::OpenMediaViewer {
-                        items,
-                        selected: Some(item.0),
-                    });
-                }
-                self.drain_media()
+                self.apply_chat_effects(chat_effects)
             }
             SessionMessage::Mouse { kind, column, row } => {
                 self.chat.update(ChatMessage::Pointer { column, row });
@@ -1903,8 +1905,8 @@ impl SessionScreen {
                 self.sync_todos(shuvarie_core::tools::todos::replay_board(
                     &session.tool_records,
                 ));
-                self.chat.update(ChatMessage::Forked { session });
-                None
+                let chat_effects = self.chat.update(ChatMessage::Forked { session });
+                self.apply_chat_effects(chat_effects)
             }
             SessionMessage::ModelsUsed { session_id, models } => {
                 if self.session_id == Some(session_id) {
@@ -1955,8 +1957,8 @@ impl SessionScreen {
                 self.sync_todos(shuvarie_core::tools::todos::replay_board(
                     &session.tool_records,
                 ));
-                self.chat.update(ChatMessage::Load { session });
-                None
+                let chat_effects = self.chat.update(ChatMessage::Load { session });
+                self.apply_chat_effects(chat_effects)
             }
             SessionMessage::Forked { session, prompt } => {
                 let usage = session.usage();
@@ -1978,13 +1980,13 @@ impl SessionScreen {
                 self.sync_todos(shuvarie_core::tools::todos::replay_board(
                     &session.tool_records,
                 ));
-                self.chat.update(ChatMessage::Forked { session });
+                let chat_effects = self.chat.update(ChatMessage::Forked { session });
                 if let Some(prompt) = prompt {
                     self.input.stash_draft();
                     self.input.buffer.set(&prompt);
                     self.sync_slash();
                 }
-                None
+                self.apply_chat_effects(chat_effects)
             }
             SessionMessage::TurnStarted {
                 content,
@@ -1999,8 +2001,8 @@ impl SessionScreen {
                     attachments: attachments.clone(),
                 };
                 self.observe_chat(&turn_message);
-                self.chat.update(turn_message);
-                let media = self.drain_media();
+                let chat_effects = self.chat.update(turn_message);
+                let media = self.apply_chat_effects(chat_effects);
                 self.busy_kind = BusyKind::Initializing;
                 self.status = Some(INITIALIZING_STATUS.to_string());
                 self.retry = None;
@@ -2284,16 +2286,8 @@ impl SessionScreen {
             }
             return None;
         }
-        self.chat.update(ChatMessage::Mouse { kind, column, row });
-        if let Some(addr) = self.chat.take_pending_focus() {
-            self.focus = Focus::Chat(addr);
-        }
-        if self.copy_on_select
-            && let Some(text) = self.chat.take_pending_copy()
-        {
-            return Some(SessionEffect::CopyToClipboard { text });
-        }
-        None
+        let chat_effects = self.chat.update(ChatMessage::Mouse { kind, column, row });
+        self.apply_chat_effects(chat_effects).into_iter().next()
     }
 
     /// The pre-frame layout pass: hands the frame's area to the chat (or the
@@ -3029,23 +3023,49 @@ impl Default for SessionScreen {
 impl SessionScreen {
     /// Turn the chat's pending media requests into a load effect. Empty →
     /// `None` so update arms without media keep returning `None`.
-    fn drain_media(&mut self) -> Option<SessionEffect> {
-        let hashes = self.chat.take_media_requests();
-        (!hashes.is_empty()).then_some(SessionEffect::LoadMedia { hashes })
+    /// Applies the effects a chat update returned: shifts keyboard focus to a
+    /// clicked block, opens the media viewer at a clicked image, copies a
+    /// finalized selection (when `copy-on-select` is on), and turns media
+    /// requests into a load effect.
+    fn apply_chat_effects(&mut self, effects: Vec<chat::ChatEffect>) -> Option<SessionEffect> {
+        let mut out = None;
+        for effect in effects {
+            match effect {
+                chat::ChatEffect::Focus(addr) => self.focus = Focus::Chat(addr),
+                chat::ChatEffect::CopySelection => {
+                    if self.copy_on_select
+                        && let Some(text) = self.chat.selected_text()
+                    {
+                        out = Some(SessionEffect::CopyToClipboard { text });
+                    }
+                }
+                chat::ChatEffect::OpenMedia { turn, slot } => {
+                    if let Some((_, item)) = self.chat.image_hit_item(turn, slot) {
+                        let items = self.chat.image_inventory();
+                        out = Some(SessionEffect::OpenMediaViewer {
+                            items,
+                            selected: Some(item.0),
+                        });
+                    }
+                }
+                chat::ChatEffect::LoadMedia { hashes } => {
+                    out = Some(SessionEffect::LoadMedia { hashes });
+                }
+            }
+        }
+        out
     }
 
     /// Sync the compose-side attachment surface: the pending attachments (the
-    /// attach strip). They answer through effects queued into
-    /// `deferred_effects` — the app hop drains them via
-    /// [`SessionScreen::take_deferred_effects`] so a message with its own effect
-    /// still gets them sent.
+    /// attach strip). When the probe set changed this returns the re-probe
+    /// effect for the caller to send alongside the message's own effect.
     ///
     /// The pending list is authoritative: attachments enter it by being picked
     /// in the finder, dropped, pasted, or read off the clipboard, and the buffer
     /// text carries none. When the list's path set differs from the last issued
     /// probe, the whole set is re-probed (preserving the probes of surviving
     /// paths).
-    fn sync_compose(&mut self) {
+    fn sync_compose(&mut self) -> Option<SessionEffect> {
         let paths: Vec<String> = self.pending.iter().map(|a| a.path.clone()).collect();
         // Re-probe whenever the set differs from the last issued probe — a new
         // attachment or a removal. An attachment is pushed straight into
@@ -3055,12 +3075,13 @@ impl SessionScreen {
             self.pending_token = self.pending_token.wrapping_add(1);
             self.requested_probes = paths.clone();
             if !paths.is_empty() {
-                self.deferred_effects.push(SessionEffect::ProbeAttachments {
+                return Some(SessionEffect::ProbeAttachments {
                     token: self.pending_token,
                     paths,
                 });
             }
         }
+        None
     }
 
     /// Drop every pending attachment. Called on a submit that consumes the
@@ -3089,13 +3110,6 @@ impl SessionScreen {
             origin,
             probe,
         });
-    }
-
-    /// Queued core requests from the compose-side sync; the app hop sends
-    /// each through `ctx.send`. Kept separate from `update`'s own effect so
-    /// both survive one message.
-    pub fn take_deferred_effects(&mut self) -> Vec<SessionEffect> {
-        std::mem::take(&mut self.deferred_effects)
     }
 }
 

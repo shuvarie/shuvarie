@@ -1,12 +1,12 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use shuvarie_core::SessionSummary;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
 
-use super::list::{render_list_item, render_list_item_dim, scroll_offset_for};
+use super::list::{self, render_list_item, render_list_item_dim, scroll_offset_for};
 use super::search::{Search, SearchMessage};
 use super::{popup, theme};
 
@@ -273,19 +273,13 @@ impl SessionPicker {
                 Paragraph::new(Span::raw("  no matching session").fg(theme::text_muted()))
                     .render(list_area, buf);
             } else {
-                let offset = scroll_offset_for(
+                list::render_window(
+                    buf,
+                    list_area,
+                    &self.matches,
                     self.selected,
                     self.offset,
-                    list_area.height as usize,
-                    self.matches.len(),
-                );
-                let visible: Vec<ListItem> = self
-                    .matches
-                    .iter()
-                    .enumerate()
-                    .skip(offset)
-                    .take(list_area.height as usize)
-                    .map(|(idx, session)| {
+                    |session, is_selected| {
                         let s = &self.sessions[*session];
                         let marker = theme::active_marker(Some(s.id) == self.active_id);
                         if s.in_use {
@@ -294,17 +288,16 @@ impl SessionPicker {
                                     "{marker}{} · {} msgs · used elsewhere",
                                     s.title, s.message_count
                                 ),
-                                idx == self.selected,
+                                is_selected,
                             )
                         } else {
                             render_list_item(
                                 format!("{marker}{} · {} msgs", s.title, s.message_count),
-                                idx == self.selected,
+                                is_selected,
                             )
                         }
-                    })
-                    .collect();
-                Widget::render(List::new(visible), list_area, buf);
+                    },
+                );
             }
 
             let locked_selected = self.selected_session().is_some_and(|s| s.in_use);

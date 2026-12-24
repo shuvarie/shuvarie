@@ -216,11 +216,11 @@ fn auth_failure_for_another_provider_leaves_the_popup_open() {
 #[test]
 fn auth_open_browser_returns_an_open_browser_effect() {
     let mut app = app_with(oauth_connected());
-    let effect = app.update(AppMessage::Auth(AuthMessage::OpenBrowser {
+    let effects = app.update(AppMessage::Auth(AuthMessage::OpenBrowser {
         url: "https://auth.openai.com/codex/device".into(),
     }));
-    let Some(AppEffect::OpenBrowser(url)) = &effect else {
-        panic!("expected an OpenBrowser effect, got {effect:?}");
+    let [AppEffect::OpenBrowser(url)] = effects.as_slice() else {
+        panic!("expected an OpenBrowser effect, got {effects:?}");
     };
     assert_eq!(url, "https://auth.openai.com/codex/device");
 }
@@ -817,10 +817,9 @@ fn peak_wake_is_armed_only_while_a_schedule_is_installed() {
     );
 }
 
-/// The one effect a finished turn queued, or a panic naming what came back
+/// The one effect a finished turn produced, or a panic naming what came back
 /// instead.
-fn sole_notice(app: &mut App) -> (Option<String>, Vec<PathBuf>) {
-    let effects = app.take_pending_effects();
+fn sole_notice(effects: Vec<AppEffect>) -> (Option<String>, Vec<PathBuf>) {
     assert_eq!(effects.len(), 1, "expected one effect, got {effects:?}");
     match effects.into_iter().next() {
         Some(AppEffect::Notify { body, sounds }) => (body, sounds),
@@ -828,14 +827,18 @@ fn sole_notice(app: &mut App) -> (Option<String>, Vec<PathBuf>) {
     }
 }
 
-fn done(app: &mut App) {
+/// Finishes the active turn and returns the effects it produced (the notice).
+fn done(app: &mut App) -> Vec<AppEffect> {
+    let effects = app.update(AppMessage::Session(SessionMessage::Chat(
+        ChatMessage::StreamDone,
+    )));
     assert!(
-        app.update(AppMessage::Session(SessionMessage::Chat(
-            ChatMessage::StreamDone
-        )))
-        .is_none(),
-        "a finished turn returns no app effect"
+        effects
+            .iter()
+            .all(|effect| matches!(effect, AppEffect::Notify { .. })),
+        "a finished turn only notifies: {effects:?}"
     );
+    effects
 }
 
 #[test]
@@ -843,8 +846,8 @@ fn a_finished_turn_queues_a_desktop_notification() {
     let mut app = app_with(connected());
     active_session(&mut app);
     app.session.session_title = Some("Fix the login bug".into());
-    done(&mut app);
-    let (body, sounds) = sole_notice(&mut app);
+    let effects = done(&mut app);
+    let (body, sounds) = sole_notice(effects);
     assert_eq!(
         body.as_deref(),
         Some("Shuvarie — agent completed: Fix the login bug")
@@ -860,8 +863,8 @@ fn a_finished_turn_queues_a_desktop_notification() {
 fn a_finished_turn_without_a_session_title_names_the_app() {
     let mut app = app_with(connected());
     app.session.session_title = Some("\n".into());
-    done(&mut app);
-    assert_eq!(sole_notice(&mut app).0.as_deref(), Some("Shuvarie"));
+    let effects = done(&mut app);
+    assert_eq!(sole_notice(effects).0.as_deref(), Some("Shuvarie"));
 }
 
 #[test]
@@ -869,12 +872,12 @@ fn a_failed_turn_notifies_with_the_error_and_its_sound() {
     let mut app = app_with(connected());
     active_session(&mut app);
     app.notify.error_sound_file = Some(PathBuf::from("~/.local/share/sounds/error.oga"));
-    app.update(AppMessage::Session(SessionMessage::Chat(
+    let effects = app.update(AppMessage::Session(SessionMessage::Chat(
         ChatMessage::StreamError {
             error: "provider returned 500\nretry later".into(),
         },
     )));
-    let (body, sounds) = sole_notice(&mut app);
+    let (body, sounds) = sole_notice(effects);
     assert_eq!(
         body.as_deref(),
         Some("Shuvarie — agent error: provider returned 500"),
@@ -894,13 +897,13 @@ fn a_failed_turn_notifies_with_the_error_and_its_sound() {
 fn a_failed_turn_with_no_named_sound_plays_the_platform_list() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::Chat(
+    let effects = app.update(AppMessage::Session(SessionMessage::Chat(
         ChatMessage::StreamError {
             error: "connection reset".into(),
         },
     )));
     assert_eq!(
-        sole_notice(&mut app).1,
+        sole_notice(effects).1,
         notify::candidates(None, DEFAULT_NOTIFY_ERROR_SOUNDS),
         "the whole list travels, in order"
     );
@@ -911,8 +914,8 @@ fn turning_the_toast_off_leaves_a_sound_only_notification() {
     let mut app = app_with(connected());
     active_session(&mut app);
     app.notify.toast = false;
-    done(&mut app);
-    let (body, sounds) = sole_notice(&mut app);
+    let effects = done(&mut app);
+    let (body, sounds) = sole_notice(effects);
     assert!(body.is_none(), "`disabled #true` drops the toast");
     assert_eq!(
         sounds,
@@ -926,8 +929,8 @@ fn turning_the_sound_off_leaves_a_toast_only_notification() {
     let mut app = app_with(connected());
     active_session(&mut app);
     app.notify.sound = false;
-    done(&mut app);
-    let (body, sounds) = sole_notice(&mut app);
+    let effects = done(&mut app);
+    let (body, sounds) = sole_notice(effects);
     assert!(body.is_some(), "`sound #false` keeps the toast");
     assert!(sounds.is_empty(), "`sound #false` silences the audio");
 }
@@ -938,32 +941,31 @@ fn notifications_off_queue_nothing() {
     active_session(&mut app);
     app.notify.toast = false;
     app.notify.sound = false;
-    done(&mut app);
-    assert!(app.take_pending_effects().is_empty());
+    assert!(done(&mut app).is_empty());
 }
 
 #[test]
 fn a_scheduled_retry_does_not_notify() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::RetryScheduled {
+    let effects = app.update(AppMessage::Session(SessionMessage::RetryScheduled {
         reason: "connection reset".into(),
         message: "connection reset by peer".into(),
         attempt: 1,
         max_attempts: 3,
         delay_ms: 500,
     }));
-    assert!(app.take_pending_effects().is_empty());
+    assert!(effects.is_empty());
 }
 
 #[test]
 fn a_cancelled_stream_does_not_notify() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::Chat(
+    let effects = app.update(AppMessage::Session(SessionMessage::Chat(
         ChatMessage::StreamCancelled,
     )));
-    assert!(app.take_pending_effects().is_empty());
+    assert!(effects.is_empty());
 }
 
 /// A prompt to pick from, `header` short and `question` long.
@@ -987,13 +989,13 @@ fn question(header: &str, question: &str) -> shuvarie_core::QuestionPrompt {
 fn a_permission_prompt_notifies_with_the_request() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::PermissionRequested {
+    let effects = app.update(AppMessage::Session(SessionMessage::PermissionRequested {
         id: 3,
         description: "Run `cargo test`\n(the suite takes a minute)".into(),
         allow_session: true,
         allow_dir: false,
     }));
-    let (body, sounds) = sole_notice(&mut app);
+    let (body, sounds) = sole_notice(effects);
     assert_eq!(
         body.as_deref(),
         Some("Shuvarie — waiting for permission: Run `cargo test`"),
@@ -1013,12 +1015,12 @@ fn a_permission_prompt_notifies_with_the_request() {
 fn a_question_prompt_notifies_with_its_header() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::QuestionAsked {
+    let effects = app.update(AppMessage::Session(SessionMessage::QuestionAsked {
         id: 4,
         questions: vec![question("Pick", "Which database?\nTwo are supported.")],
     }));
     assert_eq!(
-        sole_notice(&mut app).0.as_deref(),
+        sole_notice(effects).0.as_deref(),
         Some("Shuvarie — waiting for an answer: Pick")
     );
 }
@@ -1028,12 +1030,12 @@ fn a_question_prompt_notifies_with_its_header() {
 fn a_question_without_a_header_notifies_with_the_question() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::QuestionAsked {
+    let effects = app.update(AppMessage::Session(SessionMessage::QuestionAsked {
         id: 5,
         questions: vec![question("  ", "Which database?\nTwo are supported.")],
     }));
     assert_eq!(
-        sole_notice(&mut app).0.as_deref(),
+        sole_notice(effects).0.as_deref(),
         Some("Shuvarie — waiting for an answer: Which database?"),
         "a blank header falls back to the question, first line only"
     );
@@ -1044,12 +1046,12 @@ fn a_question_without_a_header_notifies_with_the_question() {
 fn a_question_prompt_without_questions_still_notifies() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::QuestionAsked {
+    let effects = app.update(AppMessage::Session(SessionMessage::QuestionAsked {
         id: 6,
         questions: Vec::new(),
     }));
     assert_eq!(
-        sole_notice(&mut app).0.as_deref(),
+        sole_notice(effects).0.as_deref(),
         Some("Shuvarie — waiting for an answer")
     );
 }
@@ -1061,14 +1063,14 @@ fn a_question_prompt_without_questions_still_notifies() {
 fn a_gpg_passphrase_prompt_notifies_with_the_command() {
     let mut app = app_with(connected());
     active_session(&mut app);
-    app.update(AppMessage::Session(SessionMessage::PassphraseRequested {
+    let effects = app.update(AppMessage::Session(SessionMessage::PassphraseRequested {
         id: 8,
         prompt: "Enter passphrase:".into(),
         command: "git commit -m \"sign the release\"".into(),
         attempt: 1,
         max_attempts: 3,
     }));
-    let (body, sounds) = sole_notice(&mut app);
+    let (body, sounds) = sole_notice(effects);
     assert_eq!(
         body.as_deref(),
         Some("Shuvarie — waiting for a GPG passphrase: git commit -m \"sign the release\"")
@@ -1082,13 +1084,13 @@ fn turning_both_notifications_off_silences_a_waiting_prompt() {
     active_session(&mut app);
     app.notify.toast = false;
     app.notify.sound = false;
-    app.update(AppMessage::Session(SessionMessage::PermissionRequested {
+    let effects = app.update(AppMessage::Session(SessionMessage::PermissionRequested {
         id: 7,
         description: "Run `cargo test`".into(),
         allow_session: false,
         allow_dir: false,
     }));
-    assert!(app.take_pending_effects().is_empty());
+    assert!(effects.is_empty());
 }
 
 #[test]
@@ -1178,8 +1180,8 @@ fn welcome_ctrl_c_opens_the_quit_prompt_and_confirming_quits() {
         Some(AppMessage::ConfirmQuit)
     ));
     assert!(matches!(
-        app.update(AppMessage::ConfirmQuit),
-        Some(AppEffect::Quit)
+        app.update(AppMessage::ConfirmQuit).as_slice(),
+        [AppEffect::Quit]
     ));
 }
 
@@ -1206,7 +1208,7 @@ fn canceling_the_quit_prompt_restores_the_previous_screen() {
 fn quit_on_an_idle_single_tab_exits_without_a_prompt() {
     let (mut app, _receivers) = app_with_tabs(1);
     let effect = app.run_command(CommandAction::Quit, None);
-    assert!(matches!(effect, Some(AppEffect::Quit)));
+    assert!(matches!(effect.as_slice(), [AppEffect::Quit]));
     assert!(!app.confirm_quit.open, "a lone idle tab needs no prompt");
     assert!(matches!(app.overlay, Overlay::None));
 }
@@ -1233,7 +1235,7 @@ fn quit_confirms_while_an_agent_is_running() {
     assert!(app.confirm_quit.open, "quit prompt opens");
     assert!(matches!(app.overlay, Overlay::ConfirmQuit));
 
-    assert!(app.update(AppMessage::CancelQuit).is_none());
+    assert!(app.update(AppMessage::CancelQuit).is_empty());
     assert!(!app.confirm_quit.open);
     assert!(matches!(app.overlay, Overlay::None));
     assert!(app.session.is_busy(), "canceling leaves the turn running");
@@ -1244,7 +1246,7 @@ fn quit_confirms_while_an_agent_is_running() {
 
     assert!(app.run_command(CommandAction::Quit, None).is_none());
     let effect = app.update(AppMessage::ConfirmQuit);
-    assert!(matches!(effect, Some(AppEffect::Quit)));
+    assert!(matches!(effect.as_slice(), [AppEffect::Quit]));
     assert!(!app.confirm_quit.open);
     let commands = take_commands(&mut receivers[0]);
     assert!(
@@ -1263,7 +1265,7 @@ fn quit_confirms_when_another_tab_is_open() {
     assert!(app.confirm_quit.open, "other tabs are worth a prompt");
     assert!(matches!(app.overlay, Overlay::ConfirmQuit));
 
-    assert!(app.update(AppMessage::CancelQuit).is_none());
+    assert!(app.update(AppMessage::CancelQuit).is_empty());
     assert!(!app.confirm_quit.open);
     assert_eq!(app.tabs.len(), 2, "canceling keeps every tab");
     assert!(matches!(app.overlay, Overlay::None));
@@ -1276,12 +1278,15 @@ fn typed_quit_goes_through_the_confirmation() {
     let effect = app.update(AppMessage::Session(SessionMessage::Text(
         TextAreaMessage::Submit,
     )));
-    assert!(effect.is_none(), "the slash command only raises the prompt");
+    assert!(
+        effect.is_empty(),
+        "the slash command only raises the prompt"
+    );
     assert!(app.confirm_quit.open);
     assert!(matches!(app.overlay, Overlay::ConfirmQuit));
     assert!(matches!(
-        app.update(AppMessage::ConfirmQuit),
-        Some(AppEffect::Quit)
+        app.update(AppMessage::ConfirmQuit).as_slice(),
+        [AppEffect::Quit]
     ));
 }
 
@@ -1292,12 +1297,15 @@ fn typed_exit_is_typed_quit() {
     let effect = app.update(AppMessage::Session(SessionMessage::Text(
         TextAreaMessage::Submit,
     )));
-    assert!(effect.is_none(), "the slash command only raises the prompt");
+    assert!(
+        effect.is_empty(),
+        "the slash command only raises the prompt"
+    );
     assert!(app.confirm_quit.open, "`/exit` asks like `/quit`");
     assert!(matches!(app.overlay, Overlay::ConfirmQuit));
     assert!(matches!(
-        app.update(AppMessage::ConfirmQuit),
-        Some(AppEffect::Quit)
+        app.update(AppMessage::ConfirmQuit).as_slice(),
+        [AppEffect::Quit]
     ));
 }
 
@@ -2833,7 +2841,7 @@ fn terminal_scheme_report_repaints_the_auto_theme_for_the_new_mode() {
         .expect("the report maps to a message");
     let effect = app.update(msg);
     assert!(
-        matches!(effect, Some(AppEffect::QueryBackground)),
+        matches!(effect.as_slice(), [AppEffect::QueryBackground]),
         "the exact background is re-queried after a mode report"
     );
     assert_eq!(
@@ -2856,7 +2864,7 @@ fn terminal_scheme_report_repaints_the_auto_theme_for_the_new_mode() {
     ));
     let msg = app.map_event(Event::Terminal(answer)).expect("mapped");
     assert!(
-        app.update(msg).is_none(),
+        app.update(msg).is_empty(),
         "a background color report sends no query of its own"
     );
     assert_eq!(theme::current(), shuvarie_core::ThemeColors::faerun_light());
@@ -2870,7 +2878,10 @@ fn terminal_scheme_report_leaves_an_explicit_variant_alone() {
     let msg = app
         .map_event(Event::Terminal(report))
         .expect("the report maps to a message");
-    assert!(matches!(app.update(msg), Some(AppEffect::QueryBackground)));
+    assert!(matches!(
+        app.update(msg).as_slice(),
+        [AppEffect::QueryBackground]
+    ));
     assert_eq!(
         theme::current(),
         shuvarie_core::ThemeColors::faerun(),
@@ -3299,7 +3310,7 @@ fn newtab_without_a_path_inherits_the_active_tabs_workspace() {
     app.overlay = Overlay::None;
     let effect = app.run_command(CommandAction::NewTab, None);
     assert!(
-        matches!(effect, Some(AppEffect::SpawnTab { path: None })),
+        matches!(effect.as_slice(), [AppEffect::SpawnTab { path: None }]),
         "no path means the tab I am looking at, not the process"
     );
     // The loop resolves it with `active_root`, which is the strip's tab.
@@ -3355,7 +3366,7 @@ fn closing_a_tab_asks_the_loop_to_stop_the_tab_on_screen() {
 
     let effect = app.run_command(CommandAction::CloseTab, None);
     assert!(
-        matches!(effect, Some(AppEffect::CloseTab { id }) if id == closing),
+        matches!(effect.as_slice(), [AppEffect::CloseTab { id }] if *id == closing),
         "the loop is told which core to stop"
     );
     // The strip is untouched until the loop answers with `TabClosed`: the
@@ -4042,7 +4053,7 @@ fn closing_the_main_tab_closes_its_side_question_tabs() {
     app.update(AppMessage::GotoTab { position: 0 });
     let _ = take_commands(&mut receivers[0]);
     let effect = app.run_command(CommandAction::CloseTab, None);
-    assert!(matches!(effect, Some(AppEffect::CloseTab { id }) if id == first));
+    assert!(matches!(effect.as_slice(), [AppEffect::CloseTab { id }] if *id == first));
     let _ = take_commands(&mut receivers[0]);
     // The loop answers `TabClosed` after stopping the core; applying it here
     // removes the main tab and its side tab together, cancelling the fork
@@ -4095,7 +4106,7 @@ fn a_background_side_question_tab_closing_restores_the_active_tab() {
         ))),
     });
     assert!(
-        effect.is_none(),
+        effect.is_empty(),
         "closing a side tab is carried out in the app loop"
     );
     assert_eq!(app.tabs.len(), 1, "the side tab is gone");

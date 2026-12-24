@@ -3,6 +3,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use termina::event::{KeyCode, KeyEvent, KeyEventKind};
 use unicode_width::UnicodeWidthChar;
 
+use crate::tui::components::InputBuffer;
 use crate::tui::utils::ctrl;
 
 use super::super::theme;
@@ -37,17 +38,15 @@ pub enum SearchMessage {
 /// persisted or sent to the core.
 pub struct SearchPrompt {
     open: bool,
-    buffer: String,
-    /// Cursor position as a char index into `buffer`.
-    cursor: usize,
+    /// The needle buffer: text plus its editing cursor.
+    buffer: InputBuffer,
 }
 
 impl SearchPrompt {
     pub fn new() -> Self {
         Self {
             open: false,
-            buffer: String::new(),
-            cursor: 0,
+            buffer: InputBuffer::new(),
         }
     }
 
@@ -60,9 +59,10 @@ impl SearchPrompt {
     pub fn open(&mut self, initial: Option<&str>) {
         self.open = true;
         if let Some(text) = initial {
-            self.buffer = text.to_string();
+            self.buffer.set(text);
         }
-        self.cursor = self.buffer.chars().count();
+        let end = self.buffer.value.len();
+        self.buffer.place_cursor(end);
     }
 
     pub fn close(&mut self) {
@@ -73,14 +73,13 @@ impl SearchPrompt {
     pub fn reset(&mut self) {
         self.open = false;
         self.buffer.clear();
-        self.cursor = 0;
     }
 
     /// The active needle: the text only while the tooltip is open and
     /// non-empty; an empty needle disables highlighting.
     pub fn needle(&self) -> Option<String> {
         self.open
-            .then(|| self.buffer.clone())
+            .then(|| self.buffer.value.clone())
             .filter(|text| !text.is_empty())
     }
 
@@ -106,48 +105,42 @@ impl SearchPrompt {
     pub fn update(&mut self, msg: SearchMessage) -> bool {
         match msg {
             SearchMessage::Insert(c) => {
-                let byte = self.cursor_byte();
-                self.buffer.insert(byte, c);
-                self.cursor += 1;
+                self.buffer.insert_char(c);
                 true
             }
             SearchMessage::Backspace => {
-                if self.cursor == 0 {
+                if self.buffer.cursor == 0 {
                     return false;
                 }
-                self.cursor -= 1;
-                let byte = self.cursor_byte();
-                self.buffer.replace_range(byte..self.next_byte(byte), "");
+                self.buffer.backspace();
                 true
             }
             SearchMessage::Delete => {
-                let byte = self.cursor_byte();
-                if byte >= self.buffer.len() {
+                if self.buffer.cursor >= self.buffer.value.len() {
                     return false;
                 }
-                self.buffer.replace_range(byte..self.next_byte(byte), "");
+                self.buffer.delete();
                 true
             }
             SearchMessage::CursorLeft => {
-                self.cursor = self.cursor.saturating_sub(1);
+                self.buffer.left();
                 false
             }
             SearchMessage::CursorRight => {
-                self.cursor = (self.cursor + 1).min(self.buffer.chars().count());
+                self.buffer.right();
                 false
             }
             SearchMessage::CursorHome => {
-                self.cursor = 0;
+                self.buffer.place_cursor(0);
                 false
             }
             SearchMessage::CursorEnd => {
-                self.cursor = self.buffer.chars().count();
+                let end = self.buffer.value.len();
+                self.buffer.place_cursor(end);
                 false
             }
             SearchMessage::Paste(text) => {
-                let byte = self.cursor_byte();
-                self.cursor += text.chars().count();
-                self.buffer.insert_str(byte, &text);
+                self.buffer.insert_str(&text);
                 true
             }
             SearchMessage::Swallow => false,
@@ -156,20 +149,6 @@ impl SearchPrompt {
                 false
             }
         }
-    }
-
-    fn cursor_byte(&self) -> usize {
-        self.buffer
-            .char_indices()
-            .nth(self.cursor)
-            .map_or(self.buffer.len(), |(byte, _)| byte)
-    }
-
-    fn next_byte(&self, byte: usize) -> usize {
-        self.buffer[byte..]
-            .chars()
-            .next()
-            .map_or(byte, |c| byte + c.len_utf8())
     }
 
     /// The tooltip rect: one title row, one padding row, and the needle row
@@ -198,7 +177,7 @@ impl SearchPrompt {
         frame.render_widget(block, area);
 
         let inner_w = usize::from(inner.width);
-        let label = right_label(matches, !self.buffer.is_empty());
+        let label = right_label(matches, !self.buffer.value.is_empty());
         let label_w = if label.is_empty() {
             0
         } else {
@@ -239,10 +218,11 @@ impl SearchPrompt {
         let cursor_style = Style::new()
             .fg(theme::text())
             .add_modifier(Modifier::REVERSED);
-        let chars: Vec<char> = self.buffer.chars().collect();
+        let chars: Vec<char> = self.buffer.value.chars().collect();
+        let cursor = self.buffer.cursor_char_index();
 
         let mut used = 1usize; // the cursor cell is always visible
-        let mut start = self.cursor.min(chars.len());
+        let mut start = cursor.min(chars.len());
         while start > 0 {
             let w = chars[start - 1].width().unwrap_or(0);
             if used + w > budget {
@@ -251,7 +231,7 @@ impl SearchPrompt {
             used += w;
             start -= 1;
         }
-        let mut end = self.cursor.min(chars.len());
+        let mut end = cursor.min(chars.len());
         while end < chars.len() && used + chars[end].width().unwrap_or(0) <= budget {
             used += chars[end].width().unwrap_or(0);
             end += 1;
@@ -259,14 +239,14 @@ impl SearchPrompt {
 
         let mut spans: Vec<Span<'static>> = Vec::new();
         for (i, c) in chars.iter().enumerate().skip(start).take(end - start) {
-            let style = if i == self.cursor {
+            let style = if i == cursor {
                 cursor_style
             } else {
                 text_style
             };
             spans.push(Span::styled(c.to_string(), style));
         }
-        if self.cursor >= end {
+        if cursor >= end {
             spans.push(Span::styled(" ".to_string(), cursor_style));
         }
         spans
@@ -300,7 +280,15 @@ mod tests {
     }
 
     fn text(p: &SearchPrompt) -> String {
-        p.buffer.clone()
+        p.buffer.value.clone()
+    }
+
+    fn cursor(p: &SearchPrompt) -> usize {
+        p.buffer.cursor_char_index()
+    }
+
+    fn set_cursor(p: &mut SearchPrompt, at: usize) {
+        p.buffer.place_cursor(at);
     }
 
     #[test]
@@ -308,7 +296,7 @@ mod tests {
         let mut p = SearchPrompt::new();
         p.open(Some("foo"));
         assert_eq!(text(&p), "foo");
-        assert_eq!(p.cursor, 3);
+        assert_eq!(cursor(&p), 3);
         assert_eq!(p.needle().as_deref(), Some("foo"));
 
         p.open(None);
@@ -322,7 +310,7 @@ mod tests {
     fn editing_updates_the_needle() {
         let mut p = SearchPrompt::new();
         p.open(Some("ab"));
-        p.cursor = 1;
+        set_cursor(&mut p, 1);
 
         assert!(p.update(SearchMessage::Insert('x')));
         assert_eq!(text(&p), "axb");
@@ -343,13 +331,13 @@ mod tests {
         let mut p = SearchPrompt::new();
         p.open(Some("abc"));
         p.update(SearchMessage::CursorHome);
-        assert_eq!(p.cursor, 0);
+        assert_eq!(cursor(&p), 0);
         p.update(SearchMessage::CursorEnd);
-        assert_eq!(p.cursor, 3);
+        assert_eq!(cursor(&p), 3);
         p.update(SearchMessage::CursorLeft);
-        assert_eq!(p.cursor, 2);
+        assert_eq!(cursor(&p), 2);
         p.update(SearchMessage::CursorRight);
-        assert_eq!(p.cursor, 3);
+        assert_eq!(cursor(&p), 3);
         assert_eq!(p.needle().as_deref(), Some("abc"));
     }
 
@@ -357,10 +345,29 @@ mod tests {
     fn paste_inserts_at_the_cursor() {
         let mut p = SearchPrompt::new();
         p.open(Some("ac"));
-        p.cursor = 1;
+        set_cursor(&mut p, 1);
         assert!(p.update(SearchMessage::Paste("bx".into())));
         assert_eq!(text(&p), "abxc");
-        assert_eq!(p.cursor, 3);
+        assert_eq!(cursor(&p), 3);
+    }
+
+    #[test]
+    fn edits_step_over_whole_multibyte_chars() {
+        let mut p = SearchPrompt::new();
+        // `é` is two UTF-8 bytes, so a byte-indexed cursor must step by its
+        // width instead of splitting it.
+        p.open(Some("éa"));
+        p.update(SearchMessage::CursorLeft);
+        assert_eq!(cursor(&p), 1, "one char left of the end");
+        p.update(SearchMessage::CursorLeft);
+        assert_eq!(cursor(&p), 0);
+        p.update(SearchMessage::CursorRight);
+        p.update(SearchMessage::Backspace);
+        assert_eq!(text(&p), "a");
+        p.update(SearchMessage::CursorEnd);
+        p.update(SearchMessage::Insert('é'));
+        assert_eq!(text(&p), "aé");
+        assert_eq!(cursor(&p), 2);
     }
 
     #[test]

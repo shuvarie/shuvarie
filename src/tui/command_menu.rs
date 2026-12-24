@@ -1,12 +1,12 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
 
 use super::commands::{CommandAction, CommandEntry, CommandRef, default_commands};
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
 use super::search::{Search, SearchMessage};
 use super::{popup, theme};
 
@@ -197,28 +197,21 @@ impl CommandMenu {
 
             self.search.view(buf, input_area, "Type to search commands");
 
-            let offset = scroll_offset_for(
+            list::render_window(
+                buf,
+                list_area,
+                &self.filtered,
                 self.selected,
                 self.offset,
-                list_area.height as usize,
-                self.filtered.len(),
-            );
-            let visible: Vec<ListItem> = self
-                .filtered
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(list_area.height as usize)
-                .map(|(idx, &i)| {
+                |&i, is_selected| {
                     let cmd = &self.commands[i];
                     let line = Line::from(vec![
                         Span::raw(format!("{:<20} ", cmd.name)).fg(theme::text()),
                         Span::raw(cmd.description.to_string()).fg(theme::text_muted()),
                     ]);
-                    render_list_item_line(line, idx == self.selected)
-                })
-                .collect();
-            Widget::render(ratatui::widgets::List::new(visible), list_area, buf);
+                    render_list_item_line(line, is_selected)
+                },
+            );
 
             Paragraph::new(theme::help_line(&[
                 ("Enter", "run"),

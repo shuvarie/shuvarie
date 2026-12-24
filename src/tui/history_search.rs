@@ -1,13 +1,13 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use shuvarie_core::SearchHit;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
 
 use super::components::InputBuffer;
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
 use super::{popup, theme};
 /// The dialog's share of the frame: `(x%, y%)`.
 const POPUP_PERCENT: (u16, u16) = (64, 40);
@@ -260,19 +260,13 @@ impl HistorySearch {
             };
             status.render(status_area, buf);
 
-            let offset = scroll_offset_for(
+            list::render_window(
+                buf,
+                list_area,
+                &self.hits,
                 self.selected,
                 self.offset,
-                list_area.height as usize,
-                self.hits.len(),
-            );
-            let visible: Vec<ListItem> = self
-                .hits
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(list_area.height as usize)
-                .map(|(idx, hit)| {
+                |hit, is_selected| {
                     let role_tag = match hit.role {
                         shuvarie_core::MsgRole::System => "sys",
                         shuvarie_core::MsgRole::User => "user",
@@ -290,10 +284,9 @@ impl HistorySearch {
                         Span::raw(Self::snippet(&hit.content)).fg(theme::text()),
                         Span::raw(format!("  {:.2}", hit.score)).fg(theme::text_muted()),
                     ]);
-                    render_list_item_line(line, idx == self.selected)
-                })
-                .collect();
-            Widget::render(List::new(visible), list_area, buf);
+                    render_list_item_line(line, is_selected)
+                },
+            );
 
             Paragraph::new(theme::help_line(&[
                 ("Type", "to search"),

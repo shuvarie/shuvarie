@@ -12,10 +12,10 @@
 
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph, Widget};
+use ratatui::widgets::{Paragraph, Widget};
 use termina::event::{KeyCode, KeyEvent};
 
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
 use super::session::PendingAttachment;
 use super::utils::{alt, ctrl};
 use super::{popup, theme};
@@ -287,15 +287,14 @@ impl ManageAttachments {
                 .render(area, buf);
             return;
         };
-        let offset = scroll_offset_for(selected, self.offset, area.height as usize, items.len());
-        let rows: Vec<ListItem> = items
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(area.height as usize)
-            .map(|(idx, attachment)| render_list_item_line(attachment.line(), idx == selected))
-            .collect();
-        Widget::render(List::new(rows), area, buf);
+        list::render_window(
+            buf,
+            area,
+            items,
+            selected,
+            self.offset,
+            |attachment, is_selected| render_list_item_line(attachment.line(), is_selected),
+        );
     }
 }
 

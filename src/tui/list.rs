@@ -1,6 +1,8 @@
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::prelude::Stylize;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::ListItem;
+use ratatui::widgets::{List, ListItem, Widget};
 
 use super::theme;
 
@@ -51,6 +53,31 @@ pub fn scroll_offset_for_row(
     } else {
         old_offset.min(max_offset)
     }
+}
+
+/// Paints the visible window of a selectable list into `area`: the rows
+/// `[offset, offset + area.height)` of `entries`, with `offset` clamped so the
+/// selected row stays in view. `row` builds one row's item, told whether the
+/// row is the selected one. Returns the offset painted from, so a caller
+/// painting the same list twice (or measuring it) agrees with the last frame.
+pub fn render_window<T>(
+    buf: &mut Buffer,
+    area: Rect,
+    entries: &[T],
+    selected: usize,
+    offset: usize,
+    mut row: impl FnMut(&T, bool) -> ListItem<'static>,
+) -> usize {
+    let offset = scroll_offset_for(selected, offset, area.height as usize, entries.len());
+    let items: Vec<ListItem> = entries
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(area.height as usize)
+        .map(|(idx, entry)| row(entry, idx == selected))
+        .collect();
+    Widget::render(List::new(items), area, buf);
+    offset
 }
 
 pub fn render_list_item(content: String, is_selected: bool) -> ListItem<'static> {

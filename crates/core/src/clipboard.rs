@@ -313,13 +313,16 @@ mod tests {
         bytes.into_inner()
     }
 
+    /// A shell command running `body`: `/bin/sh <script>`, so the program
+    /// being exec'd is the long-lived shell rather than the freshly written
+    /// script. Exec'ing a file this thread just wrote can fail with `ETXTBSY`
+    /// while a sibling test's `fork()` still holds the inherited write fd, so
+    /// the script is passed as an argument instead.
     #[cfg(unix)]
     fn script(dir: &Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-clipboard.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_string_lossy().into_owned()
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        format!("/bin/sh {}", path.display())
     }
 
     #[test]
