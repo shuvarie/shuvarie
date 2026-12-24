@@ -16,7 +16,7 @@ const HIDDEN_ROOT_EXEMPT: [&str; 2] = [".agents", shuvarie_config::WORKSPACE_DIR
 /// Canonicalizes a read path under `root` (symlinks resolved). The permission
 /// engine, not this function, decides whether the path may be read.
 pub(crate) fn resolve_read_at(root: &Path, path: &str) -> Result<PathBuf, String> {
-    let joined = root.join(expand_home(path));
+    let joined = root.join(shuvarie_config::expand_tilde(path));
     joined.canonicalize().map_err(|e| format!("{path}: {e}"))
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn resolve_write_in_at(
     path: &str,
     home: Option<&std::path::Path>,
 ) -> Result<PathBuf, String> {
-    let joined = root.join(expand_home_in(path, home));
+    let joined = root.join(shuvarie_config::expand_tilde_in(path, home));
     if joined.exists() {
         return joined.canonicalize().map_err(|e| format!("{path}: {e}"));
     }
@@ -58,25 +58,6 @@ pub(crate) fn resolve_write_in_at(
         abs.push(name);
     }
     Ok(abs)
-}
-
-pub(crate) fn expand_home(path: &str) -> String {
-    expand_home_in(path, dirs::home_dir().as_deref())
-}
-
-/// [`expand_home`] with an explicit home directory, so tests can exercise
-/// tilde expansion without mutating the process environment.
-pub(crate) fn expand_home_in(path: &str, home: Option<&std::path::Path>) -> String {
-    if (path == "~" || path.starts_with("~/") || path.starts_with("~\\"))
-        && let Some(home) = home
-    {
-        let rest = path
-            .strip_prefix("~/")
-            .or_else(|| path.strip_prefix("~\\"))
-            .unwrap_or("");
-        return home.join(rest).to_string_lossy().into_owned();
-    }
-    path.to_string()
 }
 
 /// Which side of a file tool is being authorized. Only the app-owned read
@@ -676,9 +657,9 @@ impl Permissions {
 
 impl CompiledPathRule {
     fn build(rule: &PathRuleConfig, root: &Path) -> Result<Self, String> {
-        let expanded = expand_home(&rule.path);
-        let candidate = if Path::new(&expanded).is_absolute() {
-            PathBuf::from(&expanded)
+        let expanded = shuvarie_config::expand_tilde(&rule.path);
+        let candidate = if expanded.is_absolute() {
+            expanded
         } else {
             root.join(&expanded)
         };

@@ -1,9 +1,29 @@
 //! Where config and state live: platform config/data/state dirs and the
 //! `scene.d`/`themes.d` drop-in loaders.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::*;
+
+/// Expands a leading `~` to `home`: a bare `~`, or `~/…` / `~\…`. Anything
+/// else — `~user` included, which needs the passwd database — is kept as
+/// written, and so is everything when no home directory is known.
+pub fn expand_tilde_in(path: &str, home: Option<&Path>) -> PathBuf {
+    if let Some(home) = home {
+        if path == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+/// [`expand_tilde_in`] against this user's home directory.
+pub fn expand_tilde(path: &str) -> PathBuf {
+    expand_tilde_in(path, dirs::home_dir().as_deref())
+}
 
 pub fn config_dir() -> Result<PathBuf> {
     let dir = dirs::config_dir().ok_or_else(|| {

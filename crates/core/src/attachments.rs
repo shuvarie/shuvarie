@@ -28,7 +28,6 @@ mod ingest;
 mod picker;
 mod shape;
 
-use sha2::Digest;
 use shuvarie_llm::Attachment;
 use std::path::{Path, PathBuf};
 
@@ -127,8 +126,7 @@ pub(super) fn normalize_path(workspace_root: &Path, path: &str) -> PathBuf {
 
 /// [`normalize_path`] with an explicit home directory for tilde expansion.
 pub(super) fn normalize_path_in(workspace_root: &Path, home: Option<&Path>, path: &str) -> PathBuf {
-    let path = crate::permissions::expand_home_in(path.trim(), home);
-    let path = PathBuf::from(path);
+    let path = shuvarie_config::expand_tilde_in(path.trim(), home);
     if path.is_absolute() {
         path
     } else {
@@ -136,12 +134,6 @@ pub(super) fn normalize_path_in(workspace_root: &Path, home: Option<&Path>, path
     }
 }
 
-/// The hex sha256 of `bytes` — the content address every layer keys on.
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = sha2::Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
+/// The hex sha256 of `bytes` — the content address every layer keys on,
+/// defined in [`shuvarie_types`] so the store computes the same address.
+pub(super) use shuvarie_types::sha256_hex;

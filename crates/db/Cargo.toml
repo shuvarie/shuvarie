@@ -15,9 +15,8 @@ jiff.workspace = true
 kdl.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 shuvarie-config.workspace = true
-shuvarie-llm.workspace = true
+shuvarie-types.workspace = true
 thiserror.workspace = true
 toasty = { version = "0.12", features = ["turso", "jiff", "migration"] }
 toasty-driver-turso = { version = "0.12", features = ["fts"] }

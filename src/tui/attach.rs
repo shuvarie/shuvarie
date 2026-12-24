@@ -94,14 +94,7 @@ impl Roots {
     pub fn root_for(&self, arg: Option<&str>) -> PathBuf {
         let path = match arg.map(str::trim).filter(|arg| !arg.is_empty()) {
             None => return self.workspace.clone(),
-            Some("~") => self.home.clone().unwrap_or_default(),
-            Some(arg) => match arg.strip_prefix("~/") {
-                Some(rest) => self
-                    .home
-                    .as_ref()
-                    .map_or_else(|| PathBuf::from(arg), |home| home.join(rest)),
-                None => PathBuf::from(arg),
-            },
+            Some(arg) => shuvarie_core::expand_tilde_in(arg, self.home.as_deref()),
         };
         if path.is_absolute() || self.workspace.as_os_str().is_empty() {
             path

@@ -149,7 +149,7 @@ impl RegistryState {
         let path = self
             .local_path
             .as_deref()
-            .map(|p| expand_tilde_in(Path::new(p), dirs::home_dir().as_deref()))
+            .map(|p| shuvarie_config::expand_tilde(&p.to_string_lossy()))
             .unwrap_or_default();
         match load_local_file(&path) {
             Ok(providers) => self.local = providers,
@@ -179,23 +179,6 @@ impl RegistryState {
     /// fetch succeeded, else the local one.
     fn effective(&self) -> Vec<Provider> {
         self.remote.clone().unwrap_or_else(|| self.local.clone())
-    }
-}
-
-/// Expand a leading `~` to the home directory; the rest is kept as written
-/// (the same convention the trust store uses).
-fn expand_tilde_in(path: &Path, home: Option<&Path>) -> std::path::PathBuf {
-    let text = path.to_string_lossy();
-    if text == "~" {
-        home.map(Path::to_path_buf)
-            .unwrap_or_else(|| path.to_path_buf())
-    } else if let Some(rest) = text.strip_prefix("~/") {
-        match home {
-            Some(home) => home.join(rest),
-            None => path.to_path_buf(),
-        }
-    } else {
-        path.to_path_buf()
     }
 }
 
@@ -1755,28 +1738,6 @@ mod tests {
             url: format!("http://{addr}/providers.json"),
             requests,
         }
-    }
-
-    #[test]
-    fn expand_tilde_resolves_the_home_prefix() {
-        let home = Some(Path::new("/home/u"));
-        assert_eq!(
-            expand_tilde_in(Path::new("~"), home),
-            std::path::PathBuf::from("/home/u")
-        );
-        assert_eq!(
-            expand_tilde_in(Path::new("~/providers.json"), home),
-            std::path::PathBuf::from("/home/u/providers.json")
-        );
-        assert_eq!(
-            expand_tilde_in(Path::new("/abs/providers.json"), home),
-            std::path::PathBuf::from("/abs/providers.json")
-        );
-        assert_eq!(
-            expand_tilde_in(Path::new("~"), None),
-            std::path::PathBuf::from("~"),
-            "without a home the path is kept as written"
-        );
     }
 
     #[test]

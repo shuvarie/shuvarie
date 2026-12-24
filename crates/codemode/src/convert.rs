@@ -40,15 +40,9 @@ pub fn preview(value: &Value, max_chars: usize) -> String {
     truncate(&text, max_chars)
 }
 
-/// Truncate on a character boundary, marking that it happened.
-pub fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
+/// Truncate on a character boundary, marking that it happened: the `…` spends
+/// part of `max_chars`, so the result never exceeds it.
+pub use shuvarie_types::text::truncate_chars as truncate;
 
 #[cfg(test)]
 mod tests {

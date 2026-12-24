@@ -3,7 +3,6 @@ use std::time::Instant;
 use ratatui::prelude::*;
 use shuvarie_core::tool_record::{SubagentItem, ToolRecord};
 use shuvarie_llm::FileChange;
-use unicode_width::UnicodeWidthStr;
 
 use super::super::segment::{BLOCK_PADDING, BodyChunk, Segment};
 use super::super::virtualizer::TurnEst;
@@ -402,7 +401,7 @@ impl SubagentBlock {
         let used = 2 + "subagent".len() + tail.len();
         let avail = inner_w.saturating_sub(used);
         if avail > 0 && !self.preview.is_empty() {
-            let preview = truncate(&self.preview, avail);
+            let preview = shuvarie_types::text::truncate_display(&self.preview, avail);
             spans.push(Span::raw(format!(" {preview}")).fg(theme::text_muted()));
         }
         spans.push(Span::raw(tail).fg(theme::text_muted()).italic());
@@ -525,28 +524,6 @@ fn first_line(text: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("");
     line.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Truncate to at most `width` display cells, ending with `…` when cut.
-fn truncate(text: &str, width: usize) -> String {
-    if UnicodeWidthStr::width(text) <= width {
-        return text.to_string();
-    }
-    if width <= 1 {
-        return "…".to_string();
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w + 1 > width {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 /// The duration format the header shows: seconds with one decimal below a

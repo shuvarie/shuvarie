@@ -1,0 +1,21 @@
+[package]
+name = "shuvarie-types"
+description = "Blazingly fast AI coding TUI for chivalrous people (shared value types)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["data-structures", "artificial-intelligence"]
+
+[dependencies]
+# `TokenUsage` is rig's `completion::Usage` (the provider wire's counters);
+# `default-features = false` keeps this crate free of the bundled HTTP
+# transport so a storage-only consumer does not build it.
+riglite = { workspace = true, default-features = false }
+serde.workspace = true
+sha2.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

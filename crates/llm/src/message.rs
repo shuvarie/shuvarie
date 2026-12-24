@@ -1,12 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-}
+/// The author of a chat message; defined in [`shuvarie_types`] so the storage
+/// layer can name it too.
+pub use shuvarie_types::Role;
 
 /// One tool call a request's history replays for an assistant message that ran
 /// tools. A session stores an assistant turn as its text; the request builder

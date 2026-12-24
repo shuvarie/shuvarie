@@ -23,7 +23,7 @@ consolidation is wanted where it removes repetition.
 | Phase | Items | State |
 |---|---|---|
 | 0 — Correctness & breakage | 0.1–0.7 | done |
-| 1 — Crate boundaries | 1.1–1.4 | **not started** |
+| 1 — Crate boundaries | 1.1–1.4 | done |
 | 2 — God-file splits | 2.1–2.7 | done |
 | 3 — TUI architecture | 3.1–3.7, 3.9 | done |
 | 4 — Tests, docs & tooling | — | **not started** |
@@ -64,24 +64,48 @@ consolidation is wanted where it removes repetition.
   no `[patch]` line for it) and added `branch = main` to `.gitmodules`; fixed the
   stale `reqwest` comment in `crates/decision/Cargo.toml`.
 
-## Phase 1 — Crate boundaries (NOT STARTED)
+## Phase 1 — Crate boundaries (done)
 
-1. **1.1 Break the `db -> llm` inversion.** `shuvarie-db` depends on the whole
-   provider stack (`shuvarie-llm`, `selune`, `reqwest`, `tokio`) for four value
-   types: `Role`, `TokenUsage`, `Attachment`/`AttachmentKind`. Extract a leaf
-   `shuvarie-types` crate (re-exported by `llm` so callers keep working).
-   Already caused `sha256_hex` to exist twice: `crates/db/src/model.rs:429` vs
-   `crates/core/src/attachments.rs:140`.
-2. **1.2 Consolidate `truncate`.** Seven overlapping helpers: `core/src/truncate.rs`,
-   `llm/src/context_policy.rs:305`, `core/src/decisions.rs:795`,
-   `core/src/compaction.rs:904`, `decision/src/client.rs:212`,
-   `codemode/src/convert.rs:44`, `src/tui/session/blocks/subagent.rs:531`.
-3. **1.3 Consolidate tilde expansion.** Seven copies; only
-   `attachments.rs:129` calls the canonical `permissions::expand_home_in`. Sites:
-   `core/catalog.rs:192`, `core/permissions.rs:70`, `config/trusts.rs:213`,
-   `src/tui/notify.rs:166`, `paste_path.rs:156`, `attach.rs:88`, `app.rs:1267`.
-4. **1.4 Fold `crates/llm/src/prune.rs` into `context_policy.rs`** (complementary
-   halves of one policy; currently one is `pub mod`, the other private).
+- **1.1 New leaf crate `shuvarie-types`; `db -> llm` inversion broken.**
+  `crates/types/` (`shuvarie-types`) holds the shared vocabulary: `Attachment`,
+  `AttachmentKind`, `Blobs`, `format_size` (`attachment`), `Role` (`message`),
+  `TokenUsage` + `context_footprint`/`read_tokens` (`usage`), `sha256_hex`
+  (`hash`), and the text cuts `char_prefix`/`byte_prefix`/`truncate_chars`/
+  `truncate_bytes`/`truncate_display` (`text`). Deps: `serde`, `sha2`,
+  `unicode-width`, and `riglite` with `default-features = false` (no reqwest /
+  rustls / tokio) — `TokenUsage` is rig's `completion::Usage`, re-exported
+  rather than mirrored so its summing and `Cost` semantics cannot drift.
+  `shuvarie-llm` re-exports the types at its crate root (`attachment.rs`,
+  `message.rs` `Role`, `usage.rs` are now one-line re-export modules), so every
+  existing `shuvarie_llm::…` import still resolves. `shuvarie-db` depends on
+  `shuvarie-types` instead of `shuvarie-llm` (`cargo tree -p shuvarie-db` now
+  shows no `shuvarie-llm`, `reqwest` or `selune`) and lost its direct `sha2`
+  dependency. `sha256_hex` exists once (in `types`); `shuvarie_db::sha256_hex`
+  and `core::attachments::sha256_hex` are re-exports of it.
+- **1.2 `truncate` consolidated on `shuvarie_types::text`.** The seven helpers
+  are gone: `core/src/truncate.rs` composes `char_prefix`/`byte_prefix`;
+  `core/src/compaction.rs` uses `char_prefix`; `core/src/decisions.rs`,
+  `llm/src/context_policy.rs` use `char_prefix`/`truncate_chars`;
+  `decision/src/client.rs` uses `truncate_bytes`; `codemode/src/convert.rs`
+  re-exports `truncate_chars as truncate`; `tui/session/blocks/subagent.rs`
+  uses `truncate_display`. Behavior note: the three `truncate_*` functions fit
+  the result, marker included, inside the budget (`decisions` and the decision
+  client used to overrun it by one char / three bytes).
+- **1.3 Tilde expansion consolidated in `config::paths`.**
+  `expand_tilde_in(&str, Option<&Path>) -> PathBuf` and `expand_tilde(&str)`
+  live in `crates/config/src/paths.rs` (tests in `paths/tests.rs`), re-exported
+  through `shuvarie_core` (`pub use shuvarie_config::*`). The copies in
+  `config/trusts.rs`, `core/permissions.rs` (`expand_home`/`expand_home_in`,
+  removed), `core/catalog.rs`, `core/attachments.rs`, `tui/notify.rs`,
+  `tui/app.rs::tab_path` and `tui/attach.rs::root_for` all call it. One rule
+  everywhere: bare `~`, `~/…` and `~\…` expand; `~user/…` and everything else
+  is kept as written (and so is everything when no home is known).
+- **1.4 `crates/llm/src/prune.rs` folded into `context_policy.rs`.**
+  `tool_outputs` and `PROTECTED_TOOLS` now live beside the compaction trigger
+  and the output cap (the module docs describe all three policies); the prune
+  tests moved into `context_policy/tests.rs`. `pub mod prune` is gone;
+  `shuvarie_llm::prune_tool_outputs` and `crate::context_policy::tool_outputs`
+  are the paths.
 
 ## Phase 2 — God-file splits (done)
 

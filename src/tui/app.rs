@@ -1203,16 +1203,7 @@ impl App {
     /// spawner does both and reports them, which is the message that reaches the
     /// user.
     pub(crate) fn tab_path(&self, arg: &str) -> PathBuf {
-        let arg = arg.trim();
-        if arg == "~" {
-            return dirs::home_dir().unwrap_or_else(|| PathBuf::from(arg));
-        }
-        if let Some(rest) = arg.strip_prefix("~/").or_else(|| arg.strip_prefix("~\\"))
-            && let Some(home) = dirs::home_dir()
-        {
-            return home.join(rest);
-        }
-        PathBuf::from(arg)
+        shuvarie_core::expand_tilde(arg.trim())
     }
 
     /// The notification a session message calls for: a desktop toast and/or an

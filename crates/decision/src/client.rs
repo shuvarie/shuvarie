@@ -164,7 +164,7 @@ impl DecisionClient {
             let body = body.trim();
             if !body.is_empty() {
                 message.push_str(": ");
-                message.push_str(&truncate(body, 512));
+                message.push_str(&shuvarie_types::text::truncate_bytes(body, 512));
             }
         }
         if is_authentication_failure(error) && !self.authenticated {
@@ -205,19 +205,6 @@ fn system_one_endpoint(url: &str) -> String {
     } else {
         format!("{url}/v1/systemone")
     }
-}
-
-/// Truncate on a character boundary, marking the cut so a shortened provider
-/// body is never mistaken for the whole reply.
-fn truncate(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_string();
-    }
-    let mut end = limit;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", text.get(..end).unwrap_or_default())
 }
 
 #[cfg(test)]

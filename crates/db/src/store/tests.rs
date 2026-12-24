@@ -16,8 +16,8 @@ async fn store_with_attached_image() -> (Store, uuid::Uuid) {
             message.id,
             id,
             &[(
-                shuvarie_llm::Attachment {
-                    kind: shuvarie_llm::AttachmentKind::Image,
+                shuvarie_types::Attachment {
+                    kind: shuvarie_types::AttachmentKind::Image,
                     name: "a.png".into(),
                     media_type: "image/png".into(),
                     size: content.len() as u64,
@@ -60,8 +60,8 @@ async fn attaching_identical_content_stores_one_blob() {
             message.id,
             id,
             &[(
-                shuvarie_llm::Attachment {
-                    kind: shuvarie_llm::AttachmentKind::Image,
+                shuvarie_types::Attachment {
+                    kind: shuvarie_types::AttachmentKind::Image,
                     name: "b.png".into(),
                     media_type: "image/png".into(),
                     size: content.len() as u64,

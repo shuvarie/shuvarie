@@ -1,4 +1,4 @@
-use shuvarie_llm::Role;
+use shuvarie_types::Role;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReasoningSegment {
@@ -344,7 +344,7 @@ pub struct MessageEmbedding {
 }
 
 /// Storage-level attachment media category (a `message_attachments.kind`
-/// column value); mirrored from [`shuvarie_llm::AttachmentKind`].
+/// column value); mirrored from [`shuvarie_types::AttachmentKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, toasty::Embed)]
 #[column(rename_all = "snake_case")]
 pub enum StoredAttachmentKind {
@@ -352,20 +352,20 @@ pub enum StoredAttachmentKind {
     Document,
 }
 
-impl From<shuvarie_llm::AttachmentKind> for StoredAttachmentKind {
-    fn from(kind: shuvarie_llm::AttachmentKind) -> Self {
+impl From<shuvarie_types::AttachmentKind> for StoredAttachmentKind {
+    fn from(kind: shuvarie_types::AttachmentKind) -> Self {
         match kind {
-            shuvarie_llm::AttachmentKind::Image => Self::Image,
-            shuvarie_llm::AttachmentKind::Document => Self::Document,
+            shuvarie_types::AttachmentKind::Image => Self::Image,
+            shuvarie_types::AttachmentKind::Document => Self::Document,
         }
     }
 }
 
-impl From<StoredAttachmentKind> for shuvarie_llm::AttachmentKind {
+impl From<StoredAttachmentKind> for shuvarie_types::AttachmentKind {
     fn from(kind: StoredAttachmentKind) -> Self {
         match kind {
-            StoredAttachmentKind::Image => shuvarie_llm::AttachmentKind::Image,
-            StoredAttachmentKind::Document => shuvarie_llm::AttachmentKind::Document,
+            StoredAttachmentKind::Image => shuvarie_types::AttachmentKind::Image,
+            StoredAttachmentKind::Document => shuvarie_types::AttachmentKind::Document,
         }
     }
 }
@@ -412,7 +412,7 @@ pub struct AttachmentBlob {
     pub content: Vec<u8>,
 }
 
-impl From<MessageAttachment> for shuvarie_llm::Attachment {
+impl From<MessageAttachment> for shuvarie_types::Attachment {
     fn from(a: MessageAttachment) -> Self {
         Self {
             kind: a.kind.into(),
@@ -425,13 +425,5 @@ impl From<MessageAttachment> for shuvarie_llm::Attachment {
 }
 
 /// SHA-256 of `content` as lowercase hex — the format of the blob address
-/// ([`AttachmentBlob::sha256`] / [`shuvarie_llm::Attachment::sha256`]).
-pub fn sha256_hex(content: &[u8]) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(content);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
+/// ([`AttachmentBlob::sha256`] / [`shuvarie_types::Attachment::sha256`]).
+pub use shuvarie_types::sha256_hex;

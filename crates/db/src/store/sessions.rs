@@ -183,7 +183,7 @@ impl Store {
             .exec(&mut self.db)
             .await
             .map_err(|e| DbError::Query(e.to_string()))?;
-        let mut by_msg: HashMap<u64, Vec<shuvarie_llm::Attachment>> = HashMap::new();
+        let mut by_msg: HashMap<u64, Vec<shuvarie_types::Attachment>> = HashMap::new();
         for row in attachments {
             by_msg.entry(row.message_id).or_default().push(row.into());
         }

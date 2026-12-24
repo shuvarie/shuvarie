@@ -389,7 +389,7 @@ impl ProviderClient {
         if let Some(budget) = context_budget
             && budget.allows_prune()
         {
-            crate::prune::tool_outputs(&mut rig_history, budget.window());
+            crate::context_policy::tool_outputs(&mut rig_history, budget.window());
         }
         let mut dynamic = tools;
         let mut receivers: Vec<tokio::sync::mpsc::Receiver<StreamItem>> = Vec::new();

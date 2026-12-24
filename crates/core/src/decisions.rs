@@ -781,24 +781,14 @@ fn parse_worker_verdict(reply: &str) -> Result<CheckAnswer, String> {
         } else {
             format!(
                 "reads this command as suspicious: {}",
-                truncate_chars(&reason, MAX_WORKER_REASON_CHARS)
+                shuvarie_types::text::truncate_chars(&reason, MAX_WORKER_REASON_CHARS)
             )
         }));
     }
     Err(format!(
         "the worker did not answer `safe` or `suspicious` (it said `{}`)",
-        truncate_chars(line, MAX_WORKER_ANSWER_CHARS)
+        shuvarie_types::text::truncate_chars(line, MAX_WORKER_ANSWER_CHARS)
     ))
-}
-
-/// `text` capped to `max` characters, marked when it was cut.
-fn truncate_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut cut: String = text.chars().take(max).collect();
-    cut.push('…');
-    cut
 }
 
 /// Fold one check's outcome into a verdict, tightening only.

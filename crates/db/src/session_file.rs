@@ -6,7 +6,7 @@
 //! they are regenerated after an import.
 
 use jiff::Timestamp;
-use shuvarie_llm::TokenUsage;
+use shuvarie_types::TokenUsage;
 
 use crate::error::{DbError, Result};
 use crate::model::{MsgRole, ReasoningSegment, TextSegment};
@@ -21,7 +21,7 @@ pub const FILE_FORMAT: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileAttachment {
     pub seq: u64,
-    pub kind: shuvarie_llm::AttachmentKind,
+    pub kind: shuvarie_types::AttachmentKind,
     pub name: String,
     pub media_type: String,
     pub size: u64,

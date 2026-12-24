@@ -7261,6 +7261,7 @@ dependencies = [
  "shuvarie-db",
  "shuvarie-highlight",
  "shuvarie-llm",
+ "shuvarie-types",
  "tachyonfx",
  "tar",
  "tempfile",
@@ -7280,6 +7281,7 @@ dependencies = [
  "rhai",
  "serde",
  "serde_json",
+ "shuvarie-types",
  "thiserror 2.0.24",
  "tokio",
 ]
@@ -7316,7 +7318,6 @@ dependencies = [
  "selune",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "shuvarie-codemode",
  "shuvarie-config",
  "shuvarie-db",
@@ -7325,6 +7326,7 @@ dependencies = [
  "shuvarie-llm",
  "shuvarie-lsp",
  "shuvarie-mcp",
+ "shuvarie-types",
  "similar",
  "tempfile",
  "tokio",
@@ -7343,9 +7345,8 @@ dependencies = [
  "kdl",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "shuvarie-config",
- "shuvarie-llm",
+ "shuvarie-types",
  "tempfile",
  "thiserror 2.0.24",
  "toasty",
@@ -7363,6 +7364,7 @@ dependencies = [
  "httpmock",
  "riglite",
  "serde_json",
+ "shuvarie-types",
  "thiserror 2.0.24",
  "tokio",
 ]
@@ -7404,6 +7406,7 @@ dependencies = [
  "selune",
  "serde",
  "serde_json",
+ "shuvarie-types",
  "thiserror 2.0.24",
  "tokio",
 ]
@@ -7429,6 +7432,17 @@ dependencies = [
  "rmcp",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "shuvarie-types"
+version = "0.6.7"
+dependencies = [
+ "riglite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]

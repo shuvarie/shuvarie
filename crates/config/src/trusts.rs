@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use super::paths::expand_tilde_in;
 use super::{
     CONFIG_FILE_NAME, LOCAL_CONFIG_FILE_NAME, SCENE_DIR_NAME, THEMES_DIR_NAME, WORKSPACE_DIR_NAME,
 };
@@ -203,21 +204,6 @@ impl TrustFile {
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// Expands a leading `~` to the home directory; the rest is kept as written.
-fn expand_tilde_in(path: &str, home: Option<&Path>) -> PathBuf {
-    if path == "~" {
-        home.map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(path))
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        match home {
-            Some(home) => home.join(rest),
-            None => PathBuf::from(path),
-        }
-    } else {
-        PathBuf::from(path)
-    }
 }
 
 fn resolve_record_path(record: &str) -> Option<PathBuf> {

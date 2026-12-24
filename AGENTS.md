@@ -13,6 +13,7 @@
 - `./crates/lsp/` (`shuvarie-lsp`): LSP module
 - `./crates/mcp/` (`shuvarie-mcp`): MCP module
 - `./crates/codemode/` (`shuvarie-codemode`): Codemode module
+- `./crates/types/` (`shuvarie-types`): Shared value types (attachments, `Role`, `TokenUsage`, sha256, text cuts, tilde expansion) — a leaf crate every other module may depend on
 
 `./vendor/` holds crates pulled in as path dependencies.
 

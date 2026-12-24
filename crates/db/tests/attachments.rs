@@ -4,7 +4,7 @@
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use shuvarie_db::{FileAttachment, FileMessage, SessionFile, Store, StoredMessage, sha256_hex};
-use shuvarie_llm::{Attachment, AttachmentKind, Role, TokenUsage};
+use shuvarie_types::{Attachment, AttachmentKind, Role, TokenUsage};
 
 async fn user_message(store: &mut Store, content: &str) -> (uuid::Uuid, StoredMessage) {
     let id = store

@@ -4,8 +4,8 @@ use shuvarie_db::{
     LockAcquire, ReasoningSegment, SESSION_LOCK_TTL_MS, Store, StoredScroll, StoredSession,
     WORKSPACE_DIR_NAME,
 };
-use shuvarie_llm::Role;
-use shuvarie_llm::TokenUsage;
+use shuvarie_types::Role;
+use shuvarie_types::TokenUsage;
 
 fn aux_file(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut os = path.as_os_str().to_owned();

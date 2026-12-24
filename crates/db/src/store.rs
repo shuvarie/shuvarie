@@ -12,7 +12,7 @@ use crate::{
     session_file::{FileAttachment, FileMessage, SessionFile, timestamp_from_millis},
 };
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use shuvarie_llm::{Role, TokenUsage};
+use shuvarie_types::{Role, TokenUsage};
 use toasty::{db::Driver, schema::db, stmt::Type};
 
 static MIGRATIONS: toasty::migration::MigrationSet = toasty::embed_migrations!();
@@ -143,7 +143,7 @@ pub struct StoredMessage {
     /// attachment order; hydrated from `message_attachments` rows when the
     /// session is loaded, always empty in rows freshly appended by the
     /// writer methods (`attach_message_content` writes them afterwards).
-    pub attachments: Vec<shuvarie_llm::Attachment>,
+    pub attachments: Vec<shuvarie_types::Attachment>,
 }
 
 /// Which model — and under which scene — produced an assistant message.

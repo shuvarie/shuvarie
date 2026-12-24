@@ -1,3 +1,5 @@
+use shuvarie_types::text;
+
 pub(crate) fn truncate_output(text: &str, max_chars: usize, hint: &str) -> Option<String> {
     if max_chars == 0 {
         return None;
@@ -6,7 +8,7 @@ pub(crate) fn truncate_output(text: &str, max_chars: usize, hint: &str) -> Optio
     if total <= max_chars {
         return None;
     }
-    let truncated: String = text.chars().take(max_chars).collect();
+    let truncated = text::char_prefix(text, max_chars);
     let omitted = total - max_chars;
     Some(format!(
         "{truncated}… (output truncated: {omitted} chars omitted — {hint})"
@@ -20,11 +22,7 @@ pub(crate) fn truncate_bytes(text: &str, max_bytes: usize, hint: &str) -> Option
     if text.len() <= max_bytes {
         return None;
     }
-    let mut cut = max_bytes;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let kept = &text[..cut];
+    let kept = text::byte_prefix(text, max_bytes);
     let omitted = text.len() - kept.len();
     Some(format!(
         "{kept}… (output truncated: {omitted} bytes omitted — {hint})"

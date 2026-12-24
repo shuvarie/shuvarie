@@ -5,7 +5,7 @@ impl Store {
     /// blobs already present) and (re)write the metadata rows of `message_id`
     /// in attachment order. Called by the turn flow right after the user
     /// message row exists; re-calling for the same message replaces its rows.
-    /// The [`shuvarie_llm::Attachment`] metadata's `size` must match
+    /// The [`shuvarie_types::Attachment`] metadata's `size` must match
     /// `content.len()` — the caller computes both from the same bytes.
     /// Persist one user message's attachments (a turn or replay): upserting
     /// each `Some` blob (missing ones keep the already-stored content) and
@@ -16,7 +16,7 @@ impl Store {
         &mut self,
         message_id: u64,
         session_id: uuid::Uuid,
-        items: &[(shuvarie_llm::Attachment, Option<Vec<u8>>)],
+        items: &[(shuvarie_types::Attachment, Option<Vec<u8>>)],
     ) -> Result<()> {
         for (attachment, content) in items {
             if let Some(content) = content {
