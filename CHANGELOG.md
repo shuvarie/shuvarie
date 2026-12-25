@@ -1,5 +1,92 @@
 # Changelog
 
+## [unreleased]
+
+### 🐛 Bug Fixes
+
+- *(tool)* Remove read guardrail for `write_file`
+## [0.7.0] - 2026-12-25
+
+### 🚀 Features
+
+- *(provider)* Scan environment variables for providers (#114)
+- *(agent)* [**breaking**] Switch from Rig to Riglite (#115)
+- *(notification)* Make sound on by default
+- *(tool)* Add todo chapters
+- *(agent)* Crush-style compaction (#126)
+- Sync provider registry
+- Add gpg passphrase capture
+- *(key)* Add mac keyboard labels
+- *(theme)* Detect terminal color scheme change
+- *(tui)* Scrollbar rework
+- *(session)* Builtin random title generation
+- *(tui)* Focus navigation / vim-like key bindings for chat navigation
+- *(agent)* AI-defined subagent / swarm support
+- Add `/btw` slash command
+- Add settings view
+- *(tool)* [**breaking**] Make default tool concurrency 5
+- *(tui)* Click for opening subagent drawer
+- *(tui)* Add waiting message for editing blocks
+- *(tui)* Quit confirmation for `/quit`
+- *(tui)* Add slash alias `/exit`
+- *(key)* [**breaking**] Change default key bindings for switch tabs
+- *(config)* Add key bindings configuration
+- *(tui)* Subagent drawer close when click empty area
+- *(tool)* Add subagent title
+- *(session)* Initiate chat search with `/` when focusing on chat
+- Goal mode
+- Worktree isolation
+
+### 🐛 Bug Fixes
+
+- *(agent)* Early stop during agent loop
+- *(config)* Local config leaking to global config
+- *(tui)* Pgp passphrase interaction
+- Lsp diagnostic visibility / codemode tool concurrency
+- *(lsp)* Diagnostics update
+- *(tool)* File diff should display immediately
+- *(title)* LLM title generation deadlock
+- *(scrolling)* Scrolling speed
+- Full text search failure
+- *(macos)* Openpty and TIOCSTTY type errors
+- *(linux)* TIOCSTTY error
+
+### 🚜 Refactor
+
+- Remove fff
+- Make text input keep bash mode and focused states
+- [**breaking**] Major codebase refactoring (#131)
+
+### 🎨 Styling
+
+- Add padding for markdown titles
+- Update title bar
+- *(tui)* Remove working chat block
+- *(tui)* Change LSP display on sidebar
+- *(title)* Change window title for new session
+- Add unfocused style for prompt input
+- Model list shows display name
+- Show id in provider selection
+
+### 🧪 Testing
+
+- Remove remote selune fetch test
+- Fix stale test
+- Fix test errors
+
+### ⚙️ Miscellaneous Tasks
+
+- Update readme
+- *(readme)* Add arch install
+## [0.6.7] - 2026-11-27
+
+### 🚀 Features
+
+- *(cli)* Add mcp/stdio commands
+
+### 🐛 Bug Fixes
+
+- *(theme)* Faerun theme orders
 ## [0.6.6] - 2026-11-19
 
 ### 🚀 Features
