@@ -157,6 +157,11 @@ impl MediaViewer {
         }
     }
 
+    /// Dismiss the gallery (the overlay's close hook).
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
     pub fn map_event(&self, key: &KeyEvent) -> Option<MediaViewerMessage> {
         match key.code {
             KeyCode::Left | KeyCode::Char('h') => Some(MediaViewerMessage::Move(-1)),

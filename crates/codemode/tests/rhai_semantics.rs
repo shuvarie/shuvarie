@@ -1,11 +1,14 @@
-//! Phase 0 of the codemode build order: the Rhai semantics the design leans on,
-//! pinned as assertions so a dependency bump cannot change them silently.
+//! The Rhai language semantics the codemode dialect card teaches, pinned as
+//! assertions so a `rhai` bump cannot change them silently.
 //!
-//! Each test names the design claim it holds up. Where the claim is about
-//! something Rhai does *not* do (no module resolver, no implicit conversions),
-//! the test asserts the failure, because the dialect card teaches against it.
+//! `tests/doc.rs` runs every *fenced* example in the dialect card and the
+//! built-in skill; a prose claim ("`trim` returns `()`") cannot be executed, so
+//! it is pinned here instead. Everything about *this crate's* engine — tool
+//! calls, limits, cancellation, console capture, the store — lives in
+//! `tests/script.rs` and the unit tests, not here.
 //!
-//! What the spike turned up, none of which the design assumed:
+//! What the spike that produced these pins turned up, none of which the design
+//! assumed:
 //!
 //! - `call`, `eval`, `curry`, `spawn`, `type`, `switch`, `throw`, `in`, ... are
 //!   reserved words, so a tool by one of those names needs a mangled callable
@@ -32,49 +35,13 @@
 //! - Not every runtime error carries a position: an arithmetic failure has
 //!   none, while a missing function does.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 
-use rhai::{Dynamic, Engine, EvalAltResult, FuncRegistration, Module, OptimizationLevel, Position};
+use rhai::{Dynamic, Engine, EvalAltResult, FuncRegistration, Module, OptimizationLevel};
 use serde_json::{Value, json};
 
 use shuvarie_codemode::to_runtime_error;
-
-/// `tools::read_file(...)` and `mcp::dev_radius::search(...)`: static modules
-/// resolve namespace-qualified, with no `import` and no module resolver.
-#[test]
-fn static_modules_resolve_without_import() {
-    let mut tools = Module::new();
-    tools.set_native_fn("read_file", |path: rhai::ImmutableString| {
-        Ok::<_, Box<EvalAltResult>>(format!("contents of {path}"))
-    });
-
-    // Sub-modules are the MCP servers: one namespace per server, registered
-    // either as a sub-module or with a `::` path in the name.
-    let mut dev_radius = Module::new();
-    dev_radius.set_native_fn("search", |query: rhai::ImmutableString| {
-        Ok::<_, Box<EvalAltResult>>(query.len() as i64)
-    });
-    let mut mcp = Module::new();
-    mcp.set_sub_module("dev_radius", dev_radius);
-
-    let mut engine = Engine::new();
-    engine.register_static_module("tools", tools.into());
-    engine.register_static_module("mcp", mcp.into());
-
-    assert_eq!(
-        engine
-            .eval::<String>(r#"tools::read_file("src/main.rs")"#)
-            .unwrap(),
-        "contents of src/main.rs"
-    );
-    assert_eq!(
-        engine
-            .eval::<i64>(r#"mcp::dev_radius::search("orders")"#)
-            .unwrap(),
-        6
-    );
-}
 
 /// A module-level variable (`ALL_TOOLS`, `models`) is readable as
 /// `module::NAME` from the script.
@@ -108,47 +75,6 @@ fn import_resolves_nothing() {
         matches!(*err, EvalAltResult::ErrorModuleNotFound(..)),
         "unexpected error: {err}"
     );
-}
-
-/// A tool name is not automatically a callable name. Mangling is the catalog's
-/// job, and it has to be exhaustive, because the model cannot detect any of
-/// this from the name it was given.
-#[test]
-fn tool_names_are_not_always_callable_names() {
-    let mut module = Module::new();
-    for name in ["_call", "call_", "type", "read_file", "resolve_library_id"] {
-        let body = name.to_string();
-        module.set_native_fn(name, move || Ok::<_, Box<EvalAltResult>>(body.clone()));
-    }
-
-    let mut engine = Engine::new();
-    engine.register_static_module("tools", module.into());
-
-    // Reserved words cannot be called at all -- not even qualified.
-    assert!(engine.compile("tools::call()").is_err());
-    assert!(engine.compile("tools::eval()").is_err());
-    assert!(engine.compile("tools::switch()").is_err());
-    assert!(engine.compile("tools::match()").is_err());
-    assert!(engine.compile("tools::in()").is_err());
-
-    // ... but a word that merely *looks* like a keyword can be fine, so the
-    // rule has to be the exact list rather than a guess.
-    assert_eq!(engine.eval::<String>("tools::type()").unwrap(), "type");
-
-    // What the mangling rule produces instead: a `_` prefix, which is callable.
-    assert_eq!(engine.eval::<String>("tools::_call()").unwrap(), "_call");
-    assert_eq!(engine.eval::<String>("tools::call_()").unwrap(), "call_");
-
-    // A bare `_` is not an identifier either, so a nameless tool needs a real
-    // fallback name rather than a `_` prefix.
-    assert!(engine.compile("tools::_()").is_err());
-
-    // `-` is the sharp one: the name *parses*, as subtraction, and fails only
-    // at run time on the undefined variables it became.
-    let ast = engine
-        .compile("tools::resolve-library-id()")
-        .expect("a dashed name parses as arithmetic");
-    assert!(engine.eval_ast::<Dynamic>(&ast).is_err());
 }
 
 /// A tool call must be registered **impure and volatile**, and must run exactly
@@ -206,145 +132,6 @@ fn tool_calls_run_exactly_once_per_evaluation() {
             "{level:?}: an unused call was elided"
         );
     }
-}
-
-/// `max_operations` bounds a runaway loop even when nothing is cancelled.
-#[test]
-fn operation_limit_stops_a_runaway_script() {
-    let mut engine = Engine::new();
-    engine.set_max_operations(10_000);
-
-    let err = engine
-        .eval::<Dynamic>("let x = 0; while true { x += 1; }")
-        .unwrap_err();
-    assert!(
-        matches!(*err, EvalAltResult::ErrorTooManyOperations(..)),
-        "unexpected error: {err}"
-    );
-}
-
-/// `on_progress` is the cancellation hook: it fires often, and returning a
-/// value stops the script -- the only way out, since the callback cannot raise.
-/// The abort arrives as `ErrorTerminated`, so the host checks its own flag and
-/// reports the abort itself.
-#[test]
-fn on_progress_is_the_cancel_hook() {
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let ticks = Arc::new(AtomicU64::new(0));
-
-    let flag = Arc::clone(&cancelled);
-    let counter = Arc::clone(&ticks);
-    let mut engine = Engine::new();
-    engine.on_progress(move |_| {
-        counter.fetch_add(1, Ordering::Relaxed);
-        flag.load(Ordering::Relaxed).then_some(Dynamic::UNIT)
-    });
-
-    // Not cancelled: the script runs to completion and yields its value.
-    let value = engine
-        .eval::<i64>("let x = 0; while x < 10 { x += 1; } x")
-        .unwrap();
-    assert_eq!(value, 10);
-
-    // Cancelled: the stop is an error, not a value -- unlike `exit()`, whose
-    // `Exit` variant `Engine::eval` does map to one.
-    cancelled.store(true, Ordering::Relaxed);
-    let err = engine
-        .eval::<Dynamic>("let x = 0; while true { x += 1; } x")
-        .unwrap_err();
-    assert!(
-        matches!(*err, EvalAltResult::ErrorTerminated(..)),
-        "unexpected error: {err}"
-    );
-    assert!(ticks.load(Ordering::Relaxed) > 0);
-}
-
-/// The script's value: a top-level `return`, or the last expression, or the
-/// built-in `exit(value)` -- which `Engine::eval` maps to the return value
-/// rather than an error, so no host-side `exit` is needed.
-#[test]
-fn top_level_return_and_exit_are_the_value() {
-    let engine = Engine::new();
-
-    assert_eq!(engine.eval::<i64>("if true { return 41; } 0").unwrap(), 41);
-    assert_eq!(engine.eval::<i64>("let x = 1; x + 1").unwrap(), 2);
-    assert_eq!(
-        engine
-            .eval::<i64>("let x = { let y = 2; y * 3 }; x")
-            .unwrap(),
-        6
-    );
-
-    let value = engine.eval::<Dynamic>("exit(#{ ok: true })").unwrap();
-    assert_eq!(
-        rhai::serde::from_dynamic::<Value>(&value).unwrap(),
-        json!({ "ok": true })
-    );
-}
-
-/// JSON is the crossing type, so the conversion has to be total and stable:
-/// null has no Rhai equivalent (it becomes `()`, which is also what a missing
-/// map key reads as), and integers stay integers.
-#[test]
-fn serde_round_trips_json() {
-    let value = json!({
-        "null": null,
-        "int": 7,
-        "neg": -7,
-        "float": 1.5,
-        "string": "hi",
-        "bool": true,
-        "array": [1, "two", null],
-        "object": { "nested": { "k": "v" } },
-    });
-
-    let dynamic = rhai::serde::to_dynamic(&value).unwrap();
-    assert!(dynamic.is_map());
-
-    let null =
-        rhai::serde::from_dynamic::<Value>(&rhai::serde::to_dynamic(json!(null)).unwrap()).unwrap();
-    assert!(null.is_null());
-
-    let back = rhai::serde::from_dynamic::<Value>(&dynamic).unwrap();
-    assert_eq!(back, value);
-
-    // Arguments arrive as a scope value, which is how a tool's JSON arguments
-    // reach a script.
-    let engine = Engine::new();
-    let mut scope = rhai::Scope::new();
-    scope.push_dynamic("args", rhai::serde::to_dynamic(json!({ "n": 41 })).unwrap());
-    assert_eq!(
-        engine
-            .eval_with_scope::<i64>(&mut scope, "args.n + 1")
-            .unwrap(),
-        42
-    );
-}
-
-/// `console` output is captured, not streamed: `on_print`/`on_debug` are where
-/// the result block's `<console_output>` comes from.
-#[test]
-fn console_output_is_captured() {
-    let captured: Arc<Mutex<Vec<String>>> = Arc::default();
-
-    let mut engine = Engine::new();
-    let sink = Arc::clone(&captured);
-    engine.on_print(move |line| sink.lock().unwrap().push(format!("log: {line}")));
-    let sink = Arc::clone(&captured);
-    engine.on_debug(move |line, _source, pos| {
-        sink.lock()
-            .unwrap()
-            .push(format!("debug: {line} at {pos:?}"))
-    });
-
-    engine
-        .eval::<i64>("print(\"hello\"); debug(\"world\"); 0")
-        .unwrap();
-
-    let captured = captured.lock().unwrap();
-    assert_eq!(captured.len(), 2, "{captured:?}");
-    assert_eq!(captured[0], "log: hello");
-    assert!(captured[1].starts_with("debug: \"world\" at"));
 }
 
 /// The Rhai footguns the dialect card has to teach, asserted as they actually
@@ -579,57 +366,6 @@ fn fn_ptr_callbacks_cross_both_ways() {
             .eval::<i64>("let base = 40; apply(|n| base + n, 2)")
             .unwrap(),
         42
-    );
-}
-
-/// Errors carry a position, which is what the result block reports instead of
-/// making the model hunt through its own script. A script error and a parse
-/// error are different types, so both are read here.
-#[test]
-fn errors_carry_positions() {
-    let engine = Engine::new();
-
-    // Calling something that does not exist is the common script bug, and it
-    // does carry a position.
-    let err = engine.eval::<Dynamic>("let x = 1;\nnope()").unwrap_err();
-    assert!(
-        matches!(*err, EvalAltResult::ErrorFunctionNotFound(..)),
-        "unexpected error: {err}"
-    );
-    assert_eq!(err.position().line(), Some(2));
-
-    // A built-in operation carries one too, as of 1.27: `Division by zero:
-    // 1 / 0 (line 2, position 3)`. Before that an arithmetic failure reported
-    // `none`, so a script that divided by zero in the middle of a long run
-    // pointed nowhere.
-    let err = engine.eval::<Dynamic>("let x = 1;\n1 / 0").unwrap_err();
-    assert!(
-        matches!(*err, EvalAltResult::ErrorArithmetic(..)),
-        "unexpected error: {err}"
-    );
-    assert_eq!(err.position().line(), Some(2));
-
-    let parse = engine.compile("let x = ;").unwrap_err();
-    assert_eq!(parse.position().line(), Some(1));
-
-    // A `Result`-shaped native error the host raises itself has no position,
-    // and its `Display` is prefixed -- the payload is the message, so that is
-    // what a result block renders and what a script's `catch (e)` sees.
-    let raised = to_runtime_error("permission denied");
-    assert_eq!(raised.position(), Position::NONE);
-    assert_eq!(raised.to_string(), "Runtime error: permission denied");
-
-    // A script's `catch (err)` receives the payload, not the prefixed
-    // rendering, which is what makes a denied permission readable in-script.
-    let mut engine = Engine::new();
-    engine.register_fn("deny", || -> Result<(), Box<EvalAltResult>> {
-        Err(to_runtime_error("permission denied"))
-    });
-    assert_eq!(
-        engine
-            .eval::<String>(r#"let e = ""; try { deny(); } catch (err) { e = err.to_string(); } e"#)
-            .unwrap(),
-        "permission denied"
     );
 }
 

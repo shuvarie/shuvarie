@@ -2,19 +2,19 @@
 
 An `Extractor` turns unstructured text into a strongly-typed Rust value. Give it a target type and Rig drives an LLM to parse text into that type with type-safe deserialization and minimal boilerplate — useful for pulling entities, fields, or records out of free-form input.
 
-Official docs: https://rig.rs/docs/concepts/extractors · API: https://docs.rs/rig-agent/latest/rig_agent/extractor/index.html (authoritative reference: `rig-agent-0.46.0/src/extractor.rs`, `rig-agent-0.46.0/src/agent/typed.rs`, `rig-core-0.46.0/src/structured_output.rs`).
+Official docs: https://rig.rs/docs/concepts/extractors · API: `vendor/riglite/src/extractor/` (authoritative reference: `vendor/riglite/src/extractor.rs`, `vendor/riglite/src/agent/typed.rs`, `vendor/riglite/src/structured_output.rs`).
 
-> **Changed in 0.44** — the structured-output *policy* is shared by the agent runtimes in `rig_core::structured_output` (output-tool name and description, instructions, reprompts, required-field check). A typed run is `AgentRunner<TypedOutput<T>>` and **shares every `AgentRunner` setter** (0.43 forwarded them one by one). `PromptResponse::output()` is a **method derived from `content`** (no `output: String` field), and 0.44 tightened the extractor to match: `StructuredOutputError` is `Prompt` / `Deserialization { output, error }` / `EmptyResponse`, and `ExtractorBuilder::retries` takes `usize`.
+> **Changed in 0.44** — the structured-output *policy* is shared by the agent runtimes in `riglite::structured_output` (output-tool name and description, instructions, reprompts, required-field check). A typed run is `AgentRunner<TypedOutput<T>>` and **shares every `AgentRunner` setter** (0.43 forwarded them one by one). `PromptResponse::output()` is a **method derived from `content`** (no `output: String` field), and 0.44 tightened the extractor to match: `StructuredOutputError` is `Prompt` / `Deserialization { output, error }` / `EmptyResponse`, and `ExtractorBuilder::retries` takes `usize`.
 
 ## Minimal example
 
 Target type must derive `serde::Deserialize`, `serde::Serialize`, and `schemars::JsonSchema`:
 
 ```rust
-use rig_agent::extractor::ExtractorBuilder;
-use rig_core::providers::openai::{self, OpenAI};
+use riglite::extractor::ExtractorBuilder;
+use riglite::providers::openai::{self, OpenAI};
 
-#[derive(serde::Deserialize, serde::Serialize, rig_core::schemars::JsonSchema)]
+#[derive(serde::Deserialize, serde::Serialize, riglite::schemars::JsonSchema)]
 struct Person {
     name: Option<String>,
     age: Option<u8>,
@@ -59,7 +59,7 @@ TypedRun::output_tool(runner).retries(self.retries)
 - Native structured-output providers can constrain the reply via `output_schema` instead; the submit-tool flow is the shape hooks observe. A model that *rejects* a forced tool choice (`ProviderCapabilities::rejects_forced_tool_choice`, checked only for Rig's own output-tool flow) has the force dropped: the tool choice is cleared and a preamble line tells the model to reply with **only** the JSON object when the wire composes native output with tools (the mode switches to `Native`), or to call the tool instead of replying in text otherwise.
 - `retries(n)` on the extractor is the **attempt** budget of each `TypedRun<T>`; separately, the run itself has an in-run **output-reprompt** budget (see below).
 
-## Structured-output policy (`rig_core::structured_output`)
+## Structured-output policy (`riglite::structured_output`)
 
 The model-facing policy shared by the agent runtimes — one implementation, so no runtime can drift on how an output tool is named, asked for, checked and re-prompted:
 
@@ -79,7 +79,7 @@ A runtime needs all of it because the flow is name → advertise → ask → val
 
 ## Output modes and schema resolution
 
-`rig_agent::run::OutputMode` (re-exported by `agent`):
+`riglite::run::OutputMode` (re-exported by `agent`):
 
 | Mode | What the request carries |
 |------|--------------------------|
@@ -99,7 +99,7 @@ In Tool mode the preamble is augmented with `output_tool_augmentation(name)` whe
 
 | Where the schema is set | Surface |
 |------------------------|---------|
-| `RunSpec` (`rig_agent::run`) | `output_schema: Option<serde_json::Value>`, `output_mode: OutputMode`, `output_tool_name: Option<String>`, `output_tool_description: Option<String>`, `augment_output_preamble: bool` (default `true`), plus `DEFAULT_OUTPUT_RETRIES: usize = 1` for the in-run output reprompt budget |
+| `RunSpec` (`riglite::run`) | `output_schema: Option<serde_json::Value>`, `output_mode: OutputMode`, `output_tool_name: Option<String>`, `output_tool_description: Option<String>`, `augment_output_preamble: bool` (default `true`), plus `DEFAULT_OUTPUT_RETRIES: usize = 1` for the in-run output reprompt budget |
 | `AgentBuilder` | `output_schema::<T>()` (the schema for `T`), `output_schema_raw(schemars::Schema)`, `output_mode(OutputMode)` — agent-wide defaults for every run |
 | `AgentRunner` | inherits the agent's schema/mode (`Agent::run_spec()`); no public schema/mode setter. `unhandled_invalid_tool_call(UnhandledInvalidToolCall::{Fail, Ignore})` is the public output-related setter; the synthetic output tool is configured crate-internally by `Agent::prompt_typed` and the extractor |
 | `AgentRun` (sans-IO) | `with_output_validation(schema, max_output_retries)`, `with_output_tool_name(name)` / `commit_output_tool_name(name)` / `output_tool_name()`, `with_tool_choice(choice)` |
@@ -135,7 +135,7 @@ The extraction preamble itself is **fixed** (it tells the model to call the `sub
 
 ## Error handling
 
-A typed run fails with `StructuredOutputError` (`rig_agent::completion`):
+A typed run fails with `StructuredOutputError` (`riglite::completion`):
 
 | Variant | Meaning |
 |---------|---------|
@@ -146,7 +146,7 @@ A typed run fails with `StructuredOutputError` (`rig_agent::completion`):
 `StructuredOutputError` is the thin wrapper: `#[from] PromptError` makes the run's own failure surface unchanged (and it forwards `provider_response_body()` / `provider_response_json()` / `provider_request_id()` / `provider_response_status()` from it). It is *not* `PromptError` itself — a streamed or awaited run yields `PromptError` directly.
 
 ```rust
-use rig_agent::completion::StructuredOutputError;
+use riglite::completion::StructuredOutputError;
 
 match extractor.extract("...").await {
     Ok(person) => { /* person.output, person.usage, person.messages */ }
@@ -170,7 +170,7 @@ Two independent retry budgets:
 Extractors are cheap to reuse across many inputs — build once, extract in a loop:
 
 ```rust
-use rig_agent::extractor::Extractor;
+use riglite::extractor::Extractor;
 
 async fn process_documents(
     extractor: &Extractor<Person>,
@@ -187,10 +187,10 @@ async fn process_documents(
 }
 ```
 
-Feed extractors from document loaders (`rig_core::loaders`):
+Feed extractors from document loaders (`riglite::loaders`):
 
 ```rust
-use rig_core::loaders::FileLoader;
+use riglite::loaders::FileLoader;
 
 let docs = FileLoader::with_glob("*.txt")?.read().ignore_errors();
 for doc in docs {

@@ -180,7 +180,8 @@ fn parse_options_absent() {
 
 #[test]
 fn load_from_missing_file_returns_default() {
-    let path = std::env::temp_dir().join("shuvarie-nonexistent-connections.kdl");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("nonexistent-connections.kdl");
     let connections = Connections::load_from(&path).expect("load");
     assert_eq!(connections, Connections::default());
 }
@@ -361,7 +362,36 @@ fn malformed_kdl_detailed_display() {
         panic!("expected ConfigParse error, got {err:?}");
     };
     let display = parse_err.to_string();
-    assert!(display.contains("config parse error") || display.contains("1:"));
+    // The detail is the message plus its `line:column`, not just the generic
+    // prefix every parse error carries.
+    assert!(
+        display.contains(&parse_err.location()),
+        "display names the location: {display}"
+    );
+    assert!(
+        display.contains(&parse_err.message),
+        "display names the offending syntax: {display}"
+    );
+}
+
+#[test]
+fn malformed_kdl_reports_a_char_accurate_column_after_non_ascii() {
+    // `/* é */` is 8 bytes but 7 chars: the error column counts chars, so it
+    // lands on `frame-rate` rather than one column past it.
+    let kdl = "ui {\n    /* é */ frame-rate \"sixty\"\n}\n";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.kdl");
+    std::fs::write(&path, kdl).expect("write");
+
+    let err = Config::load_from(&path).expect_err("should fail to parse");
+    let ConfigError::Parse(parse_err) = err else {
+        panic!("expected ConfigParse error, got {err:?}");
+    };
+    assert_eq!(parse_err.line, 2);
+    assert_eq!(parse_err.column, 13, "column counts chars: {parse_err:?}");
+
+    let snippet = parse_err.snippet(kdl).expect("snippet");
+    assert!(snippet.contains("frame-rate"), "{snippet}");
 }
 
 #[test]

@@ -1,18 +1,20 @@
 use serde_json::{Value, json};
 use shuvarie_llm::{FileChange, Tool, ToolContext, ToolExecutionError, ToolOutput};
 
+use crate::lsp_manager::SharedManager;
 use crate::permissions::{Access, PathKind};
 
 use super::FileLocks;
 
 pub(crate) struct DeleteFile {
+    lsp: Option<SharedManager>,
     locks: FileLocks,
     access: Access,
 }
 
 impl DeleteFile {
-    pub(crate) fn new(locks: FileLocks, access: Access) -> Self {
-        Self { locks, access }
+    pub(crate) fn new(lsp: Option<SharedManager>, locks: FileLocks, access: Access) -> Self {
+        Self { lsp, locks, access }
     }
 }
 
@@ -47,6 +49,7 @@ impl Tool for DeleteFile {
     ) -> Result<ToolOutput, ToolExecutionError> {
         let locks = self.locks.clone();
         let access = self.access.clone();
+        let lsp = self.lsp.clone();
         let result: Result<ToolOutput, String> = async move {
             let path = super::arg_value(&args, "path")?;
             let abs = access.resolve_write(&path)?;
@@ -64,6 +67,11 @@ impl Tool for DeleteFile {
             tokio::fs::remove_file(&abs)
                 .await
                 .map_err(|e| format!("delete {path}: {e}"))?;
+            // The server has to let go of the document: a deleted file's
+            // published diagnostics would otherwise linger in the TUI.
+            if let Some(lsp) = &lsp {
+                crate::lsp_manager::close_files(lsp, &[abs.as_path()]).await;
+            }
             let summary = format!("deleted {path}");
             let _ = ctx.insert_result(FileChange::Delete { path, original });
             Ok(ToolOutput::text(summary))
@@ -79,7 +87,7 @@ mod tests {
     use crate::test_util::{new_ctx, tempdir};
 
     fn delete_file_tool() -> DeleteFile {
-        DeleteFile::new(FileLocks::new(), crate::test_util::access())
+        DeleteFile::new(None, FileLocks::new(), crate::test_util::access())
     }
 
     #[tokio::test]

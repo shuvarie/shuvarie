@@ -18,10 +18,10 @@ riglite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 selune.workspace = true
+shuvarie-types.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-httpmock = "0.9"
 riglite = { workspace = true, features = ["test-utils"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

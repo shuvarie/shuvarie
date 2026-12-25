@@ -1,14 +1,24 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use shuvarie_core::SearchHit;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
 
 use super::components::InputBuffer;
-use super::list::{render_list_item_line, scroll_offset_for};
-use super::{add_provider::centered_rect, popup, theme};
+use super::list::{self, render_list_item_line, scroll_offset_for};
+use super::{popup, theme};
+/// The dialog's share of the frame: `(x%, y%)`.
+const POPUP_PERCENT: (u16, u16) = (64, 40);
+/// Rows outside the list: the query input, the status line, and the hint bar.
+const FIXED_ROWS: u16 = 3;
+
+/// The height of the result list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, POPUP_PERCENT, FIXED_ROWS)
+}
+
 pub enum HistorySearchMessage {
     Open,
     Input(char),
@@ -220,7 +230,7 @@ impl HistorySearch {
         if !self.open {
             return;
         }
-        let popup = centered_rect(64, 40, area);
+        let popup = popup::centered_rect(POPUP_PERCENT.0, POPUP_PERCENT.1, area);
         popup::dialog(frame, popup, "Search history", dimmed, |inner, buf| {
             let [input_area, status_area, list_area, hint_area] =
                 Layout::vertical([Length(1), Length(1), Min(0), Length(1)]).areas(inner);
@@ -250,19 +260,13 @@ impl HistorySearch {
             };
             status.render(status_area, buf);
 
-            let offset = scroll_offset_for(
+            list::render_window(
+                buf,
+                list_area,
+                &self.hits,
                 self.selected,
                 self.offset,
-                list_area.height as usize,
-                self.hits.len(),
-            );
-            let visible: Vec<ListItem> = self
-                .hits
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(list_area.height as usize)
-                .map(|(idx, hit)| {
+                |hit, is_selected| {
                     let role_tag = match hit.role {
                         shuvarie_core::MsgRole::System => "sys",
                         shuvarie_core::MsgRole::User => "user",
@@ -280,10 +284,9 @@ impl HistorySearch {
                         Span::raw(Self::snippet(&hit.content)).fg(theme::text()),
                         Span::raw(format!("  {:.2}", hit.score)).fg(theme::text_muted()),
                     ]);
-                    render_list_item_line(line, idx == self.selected)
-                })
-                .collect();
-            Widget::render(List::new(visible), list_area, buf);
+                    render_list_item_line(line, is_selected)
+                },
+            );
 
             Paragraph::new(theme::help_line(&[
                 ("Type", "to search"),

@@ -2,7 +2,7 @@
 
 Streaming processes an LLM response incrementally as it's generated, essential for responsive UIs and long-form output. The streaming surface is a **runner mode**: `agent.prompt(...)` builds an `AgentRunner`; driving it with `.stream()` yields one lazy, `Send` stream of `MultiTurnStreamItem`s (identical loop, hooks and history as `.run()`; only the deltas differ). The 0.42 `Prompt`/`Chat`/`StreamingPrompt`/`StreamingChat` traits are gone.
 
-Official docs: https://rig.rs/docs/concepts/streaming · API: https://docs.rs/rig-agent/latest/rig_agent/agent/struct.AgentRunner.html (authoritative reference: `rig-agent-0.46.0/src/agent/streaming.rs` + `rig-core-0.46.0/src/streaming/`).
+Official docs: https://rig.rs/docs/concepts/streaming · API: `vendor/riglite/src/agent/` (authoritative reference: `vendor/riglite/src/agent/streaming.rs` + `vendor/riglite/src/streaming/`).
 
 > **Changed in 0.44** — one error type for a run: the stream yields `Result<MultiTurnStreamItem, PromptError>`; **`StreamingError` is gone**. **`StreamUserItem`/`StreamedUserContent` are gone**: results arrive as `MultiTurnStreamItem::ToolResult { tool_result }`, a plain `ToolResult`. Tool-call arguments now stream as they arrive (`StreamEvent::Arguments`, `PartKind::Opaque`), and reasoning is a plain `Reasoning` — `Sealed`/`Issuer` no longer exist. `MultiTurnStreamItem` and `StreamEvent` serialize/deserialize again.
 
@@ -10,13 +10,13 @@ Official docs: https://rig.rs/docs/concepts/streaming · API: https://docs.rs/ri
 
 ```rust
 use futures::StreamExt;
-use rig_agent::agent::MultiTurnStreamItem;
-use rig_core::providers::openai::{self, OpenAI};
+use riglite::agent::MultiTurnStreamItem;
+use riglite::providers::openai::{self, OpenAI};
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
     let openai = OpenAI::from_env()?;
-    let agent = rig_agent::AgentBuilder::new(openai.completion(openai::GPT_5_2))
+    let agent = riglite::AgentBuilder::new(openai.completion(openai::GPT_5_2))
         .preamble("You are a storyteller.")
         .build();
 
@@ -25,7 +25,7 @@ async fn main() -> Result<(), anyhow::Error> {
     while let Some(item) = stream.next().await {
         match item? {
             MultiTurnStreamItem::StreamAssistantItem(item) => {
-                use rig_core::streaming::{Item, StreamEvent};
+                use riglite::streaming::{Item, StreamEvent};
                 if let Item::Event(StreamEvent::Text { text, .. }) = item {
                     print!("{text}");
                 }
@@ -40,7 +40,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
 The stream's type is `StreamingResult = WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>`; the last item is the `FinalResponse` (or an `Err`). It runs under the span it was *built* in (whatever ambient span the builder saw, else a fresh `invoke_agent`). Hooks fire at every observable point, including streamed text and tool-call deltas.
 
-## The run stream: `MultiTurnStreamItem` (`rig_agent::agent`)
+## The run stream: `MultiTurnStreamItem` (`riglite::agent`)
 
 ```rust
 pub enum MultiTurnStreamItem {                 // #[non_exhaustive]
@@ -51,12 +51,12 @@ pub enum MultiTurnStreamItem {                 // #[non_exhaustive]
     StreamAssistantItem(Item<StreamEvent>),
     /// A tool call the model emitted, reported when the turn commits, for each
     /// call Rig routes to execution (a hook skip still reports it).
-    ToolCall { tool_call: rig_core::message::ToolCall },
+    ToolCall { tool_call: riglite::message::ToolCall },
     /// Rig executed and committed a call (with hook patches applied); surfaced
     /// together with its result only after the whole batch settles.
-    ToolExecutionCommitted { tool_call: rig_core::message::ToolCall },
+    ToolExecutionCommitted { tool_call: riglite::message::ToolCall },
     /// The result of an executed (or hook-skipped) tool call.
-    ToolResult { tool_result: rig_core::message::ToolResult },
+    ToolResult { tool_result: riglite::message::ToolResult },
     /// One finished completion request: `call_index`, `usage`, ids,
     /// `finish_reason`, `raw`.
     CompletionCall(CompletionCall),
@@ -74,7 +74,7 @@ pub enum MultiTurnStreamItem {                 // #[non_exhaustive]
 - `CompletionCall` carries per-request `usage` (the provider's final usage for that request, not per streamed token): forward these to a usage tracker as they arrive — they also let you anchor context-occupancy displays mid-run.
 - `FinalResponse` is the stream-side counterpart of the `on_run_settled` hook's success outcome; error termination surfaces as the stream's `Err` item instead. Both are terminal: no retry, further turn or tool execution follows.
 
-## Assistant part events (`rig_core::streaming`)
+## Assistant part events (`riglite::streaming`)
 
 `StreamAssistantItem` unfolds as `Item::Event(StreamEvent)`:
 
@@ -98,7 +98,7 @@ pub enum Item<E> { Event(E), Unknown(UnknownPayload) }  // Unknown: provider-nat
 
 ## Results and correlation
 
-A result is a plain `rig_core::message::ToolResult { call: CallId, name: ToolName, content: Vec<ToolResultContent>, is_error: bool }`. Correlate everything through **`CallId`**:
+A result is a plain `riglite::message::ToolResult { call: CallId, name: ToolName, content: Vec<ToolResultContent>, is_error: bool }`. Correlate everything through **`CallId`**:
 
 - `MultiTurnStreamItem::ToolCall { tool_call }` → `tool_call.id: CallId`
 - `MultiTurnStreamItem::ToolResult { tool_result }` → `tool_result.call: CallId` (the answered call's id)
@@ -124,12 +124,12 @@ pub enum PromptError {                        // #[non_exhaustive]
 }
 ```
 
-**`StreamingError` is gone**: awaited and streamed runs share one error type, `rig_agent::run::PromptError` (`MaxTurnsError` → `MaxTurns`, `PromptCancelled` → `Cancelled`, `CompletionError` → `Provider`). A memory-load failure is the stream's first (and only) item; a hook stop yields `PromptError::Cancelled { .. }` whose display carries the stop reason. Dropping the unpolled stream runs nothing (`#[must_use]`).
+**`StreamingError` is gone**: awaited and streamed runs share one error type, `riglite::run::PromptError` (`MaxTurnsError` → `MaxTurns`, `PromptCancelled` → `Cancelled`, `CompletionError` → `Provider`). A memory-load failure is the stream's first (and only) item; a hook stop yields `PromptError::Cancelled { .. }` whose display carries the stop reason. Dropping the unpolled stream runs nothing (`#[must_use]`).
 
 ## Streaming to stdout
 
 ```rust
-use rig_agent::agent::{stream_to_stdout, StreamToStdoutError};
+use riglite::agent::{stream_to_stdout, StreamToStdoutError};
 let mut stream = agent.prompt("Hello!").stream();
 let response = stream_to_stdout(&mut stream).await?;   // -> Result<PromptResponse, StreamToStdoutError>
 ```
@@ -142,14 +142,14 @@ let response = stream_to_stdout(&mut stream).await?;   // -> Result<PromptRespon
 |------|------|-------|
 | `AgentRunner::stream(self) -> StreamingResult` | `AgentRunner` | lazy, `Send` on native targets, `#[must_use]` |
 | `AgentRunner::run_channel(self)` | `AgentRunner` | `(impl Future<Output = Result<PromptResponse, PromptError>>, RunEvents)`, `#[must_use]` |
-| `RUN_EVENTS_CAPACITY: usize = 32` | `rig_agent::agent` | capacity of the feed's queue |
+| `RUN_EVENTS_CAPACITY: usize = 32` | `riglite::agent` | capacity of the feed's queue |
 | `RunEvents::try_next() -> Option<MultiTurnStreamItem>` | `RunEvents` | non-blocking; `None` means "nothing queued *or* drained" |
 | `RunEvents::is_done() -> bool` | `RunEvents` | tells those two apart |
 | `impl Stream<Item = MultiTurnStreamItem> for RunEvents` + `FusedStream` | `RunEvents` | note: the feed yields **plain items**, not `Result` — errors terminate the future |
 
 The feed is a bounded queue: a slow consumer applies **back-pressure** to the run instead of losing events. Dropping the feed does not cancel the run; the future still resolves with the final `PromptResponse`. The run belongs to the span `run_channel` was called in, so spawn the future wherever the feed is consumed.
 
-## Driver-level streams (`rig_core`)
+## Driver-level streams (`riglite`)
 
 `Model::stream(request) -> Result<Streamed<W::Op>, ProviderError>` opens a streamed reply for **any** operation (encoding errors return there; every later failure arrives in-band as the last item); `CompletionStream = Streamed<Completion>` is the streamed completion.
 
@@ -174,7 +174,7 @@ impl Streamed<Completion> {
 | `parse_partial_arguments(text)` | the best object a call's argument text states so far, repaired; display only |
 | `streaming::delivered(&items)` | the assistant content a run of items delivered |
 
-## Streamed-turn assembly (`rig_agent::run::streamed`)
+## Streamed-turn assembly (`riglite::run::streamed`)
 
 The accumulators for the streaming path are methods on **`StreamedTurnAssembler`** (the sans-IO assembler a driver feeds), not on `AgentRunner`:
 

@@ -37,7 +37,7 @@ pub(super) fn format_duration_ms(ms: u64) -> String {
 /// calls where timing is worth the extra row. Thinking blocks time themselves
 /// in the reasoning header.
 pub(super) fn shows_elapsed(name: &str) -> bool {
-    matches!(name, "run_shell" | "explore_workspace")
+    matches!(name, "run_shell" | "subagent")
 }
 
 /// Tool blocks whose successful output is not previewed when collapsed: file

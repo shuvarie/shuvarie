@@ -2,7 +2,7 @@
 
 `AgentRunner` is the driver behind Rig's high-level agent prompt APIs. `agent.prompt("...")` **is** the runner: it returns an explicit run value for one prompt — one set of per-run options, one call to `run()`, `stream()`, or `run_channel()`. Nothing happens until it is driven (a stream that is dropped unpolled has done nothing).
 
-Official docs: https://rig.rs/docs/concepts/agentrunner · API: https://docs.rs/rig-agent/latest/rig_agent/agent/struct.AgentRunner.html (pinned to **0.46**: `rig-agent-0.46.0/src/agent/{runner.rs,streaming.rs,typed.rs}` is authoritative).
+Official docs: https://rig.rs/docs/concepts/agentrunner · API: `vendor/riglite/src/agent/` (pinned to **0.46**: `vendor/riglite/src/agent/{runner.rs,streaming.rs,typed.rs}` is authoritative).
 
 > **Changed in 0.44** — `AgentRunner<O = ()>` is now generic over what `.await` recovers (`O = ()` for the raw `PromptResponse`; `TypedRun<T> = AgentRunner<TypedOutput<T>>`), and it grew the typed-options, telemetry-content, unknown-finish-reason and malformed-argument setters below. `StreamingError` is **gone**: a stream yields `Result<MultiTurnStreamItem, PromptError>`, and `StreamedUserContent`/`StreamUserItem` is now `MultiTurnStreamItem::ToolResult { tool_result }`. Error renames: `CompletionError` → `Provider`, `MaxTurnsError` → `MaxTurns`, `PromptCancelled` → `Cancelled`, plus the new `UnknownToolCall`.
 
@@ -21,15 +21,15 @@ Official docs: https://rig.rs/docs/concepts/agentrunner · API: https://docs.rs/
 | Hand-drive the driver / own executor | `agent.prompt("...").run_channel()` → `(future, RunEvents)` |
 | Print a stream to stdout | `stream_to_stdout(&mut stream).await` |
 | Resume a persisted run | `agent.resume(run)` (`AgentRun` deserialized) |
-| No Rig IO at all | `rig_agent::run` protocol: `AgentRun` + `prepare_request` + your own model call |
+| No Rig IO at all | `riglite::run` protocol: `AgentRun` + `prepare_request` + your own model call |
 
 ## Basic runner usage
 
 ```rust
-use rig_core::providers::openai::{self, OpenAI};
-use rig_core::Model;
+use riglite::providers::openai::{self, OpenAI};
+use riglite::Model;
 
-let agent = rig_agent::AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_5_2))
+let agent = riglite::AgentBuilder::new(OpenAI::from_env()?.completion(openai::GPT_5_2))
     .preamble("You are a helpful assistant.")
     .build();
 
@@ -162,9 +162,9 @@ The run is authoritative for what it persisted: its prompt, history, turn budget
 
 Pending tool calls re-execute on resume: a tool that ran before the suspension and answered nothing runs again. History is never *loaded* — the run carries it; when a session store and log name are configured, the run's messages are persisted once, at its end, by the session's `Writer`. Treat that append as the persisting driver's job rather than something to depend on (and in 0.45 there is no `memory_append` receipt to check). A run suspended by another rig version is refused (see `RUN_FORMAT` below).
 
-## Durable runs without the driver: `rig_agent::run`
+## Durable runs without the driver: `riglite::run`
 
-`rig_agent::run` is the protocol the runner is built on — plain, owned, serde-friendly data you can drive yourself with your own IO, hooks, tools and memory.
+`riglite::run` is the protocol the runner is built on — plain, owned, serde-friendly data you can drive yourself with your own IO, hooks, tools and memory.
 
 | Type | What it is |
 |------|-----------|
@@ -223,8 +223,8 @@ Hooks attached to an `AgentRunner` keep their state across a suspension through 
 **Pure preparation.**
 
 ```rust
-use rig_agent::run::{PrepareError, RunSpec, prepare_request};
-use rig_core::completion::{CompletionRequest, ProviderCapabilities};
+use riglite::run::{PrepareError, RunSpec, prepare_request};
+use riglite::completion::{CompletionRequest, ProviderCapabilities};
 
 fn prepare(
     spec: &RunSpec,

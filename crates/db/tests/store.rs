@@ -4,8 +4,8 @@ use shuvarie_db::{
     LockAcquire, ReasoningSegment, SESSION_LOCK_TTL_MS, Store, StoredScroll, StoredSession,
     WORKSPACE_DIR_NAME,
 };
-use shuvarie_llm::Role;
-use shuvarie_llm::TokenUsage;
+use shuvarie_types::Role;
+use shuvarie_types::TokenUsage;
 
 fn aux_file(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut os = path.as_os_str().to_owned();
@@ -159,7 +159,7 @@ async fn worker_sessions_are_hidden_from_list_and_most_recent() {
         .await
         .unwrap();
     store
-        .create_worker_session("explore_workspace", Some("ollama"), Some("model-x"), main)
+        .create_worker_session("subagent", Some("ollama"), Some("model-x"), main)
         .await
         .unwrap();
 

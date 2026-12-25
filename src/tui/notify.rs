@@ -146,62 +146,13 @@ pub fn candidates(configured: Option<&Path>, defaults: &[&str]) -> Vec<PathBuf> 
 fn resolve_sound(files: &[PathBuf]) -> Option<PathBuf> {
     files
         .iter()
-        .map(|path| expand_home(path))
+        .map(|path| shuvarie_core::expand_tilde(&path.to_string_lossy()))
         .find(|path| path.is_file())
-}
-
-/// Expand a leading `~` (bare, or followed by a separator) to the user's home
-/// directory, so config files can spell a sound path portably. Any other path
-/// — including `~user`, which needs the passwd database — is kept as written.
-fn expand_home(path: &Path) -> PathBuf {
-    expand_home_in(path, dirs::home_dir().as_deref())
-}
-
-/// [`expand_home`] with an explicit home directory, so tests can exercise the
-/// expansion without reading the environment.
-fn expand_home_in(path: &Path, home: Option<&Path>) -> PathBuf {
-    let Some(home) = home else {
-        return path.to_path_buf();
-    };
-    match path.strip_prefix("~") {
-        Ok(rest) => home.join(rest),
-        Err(_) => path.to_path_buf(),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn expand_home_only_rewrites_a_leading_tilde() {
-        let home = Path::new("/home/tester");
-        assert_eq!(
-            expand_home_in(Path::new("~/.local/share/sounds/complete.oga"), Some(home)),
-            PathBuf::from("/home/tester/.local/share/sounds/complete.oga")
-        );
-        assert_eq!(
-            expand_home_in(Path::new("~"), Some(home)),
-            PathBuf::from("/home/tester")
-        );
-        // Not a home reference: kept as written.
-        for path in [
-            "/usr/share/sounds/complete.oga",
-            "sounds/complete.oga",
-            "~tester/x",
-        ] {
-            assert_eq!(
-                expand_home_in(Path::new(path), Some(home)),
-                PathBuf::from(path),
-                "path: {path}"
-            );
-        }
-        // No home directory to expand into.
-        assert_eq!(
-            expand_home_in(Path::new("~/x.oga"), None),
-            PathBuf::from("~/x.oga")
-        );
-    }
 
     /// A configured file is played on its own; with none configured, the
     /// platform's list is played in the order it declares.
@@ -286,7 +237,7 @@ mod tests {
             Some(path.clone())
         );
         assert_eq!(
-            expand_home_in(Path::new("~/sounds/complete.oga"), Some(&dir)),
+            shuvarie_core::expand_tilde_in("~/sounds/complete.oga", Some(&dir)),
             path
         );
 

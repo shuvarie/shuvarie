@@ -1,7 +1,7 @@
 use shuvarie_db::{
     DbError, FileMessage, ReasoningSegment, SessionFile, Store, StoredScroll, TextSegment,
 };
-use shuvarie_llm::{Role, TokenUsage};
+use shuvarie_types::{Role, TokenUsage};
 
 async fn build_source_session(store: &mut Store) -> shuvarie_db::StoredSession {
     let id = store

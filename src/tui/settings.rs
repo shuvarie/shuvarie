@@ -18,8 +18,8 @@ use ratatui::prelude::*;
 use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use termina::event::{KeyCode, KeyEvent};
 
+use super::components::InputBuffer;
 use super::{popup, theme};
-use crate::tui::add_provider::centered_rect;
 use crate::tui::list::{render_list_item_line, scroll_offset_for_row};
 use crate::tui::utils::ctrl;
 use crate::tui::utils::text::truncate_spans;
@@ -27,6 +27,11 @@ use crate::tui::utils::text::truncate_spans;
 use shuvarie_core::{
     Config, SettingEdit, SettingId, SettingKind, SettingValue, SettingsScope, SettingsSnapshot,
 };
+
+/// The height of the settings list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, (POPUP_PERCENT_X, POPUP_PERCENT_Y), FIXED_ROWS)
+}
 
 /// Popup geometry, shared with `App`'s viewport mirror so scroll offsets track
 /// the painted list height.
@@ -66,68 +71,27 @@ pub enum SettingsEffect {
     },
 }
 
-#[derive(Clone)]
+/// One setting's value being edited: the setting and its single-line buffer.
 struct TextEdit {
     id: SettingId,
-    chars: Vec<char>,
-    cursor: usize,
+    buffer: InputBuffer,
 }
 
 impl TextEdit {
     fn new(id: SettingId, initial: &str) -> Self {
-        let chars: Vec<char> = initial.chars().collect();
-        let cursor = chars.len();
-        Self { id, chars, cursor }
+        let mut buffer = InputBuffer::new();
+        buffer.set(initial);
+        Self { id, buffer }
     }
 
     fn text(&self) -> String {
-        self.chars.iter().collect()
-    }
-
-    fn insert(&mut self, c: char) {
-        self.chars.insert(self.cursor, c);
-        self.cursor += 1;
-    }
-
-    fn backspace(&mut self) {
-        if self.cursor > 0 {
-            self.cursor -= 1;
-            self.chars.remove(self.cursor);
-        }
-    }
-
-    fn delete(&mut self) {
-        if self.cursor < self.chars.len() {
-            self.chars.remove(self.cursor);
-        }
-    }
-
-    fn left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
-    }
-
-    fn right(&mut self) {
-        self.cursor = (self.cursor + 1).min(self.chars.len());
-    }
-
-    fn home(&mut self) {
-        self.cursor = 0;
-    }
-
-    fn end(&mut self) {
-        self.cursor = self.chars.len();
-    }
-
-    fn clear(&mut self) {
-        self.chars.clear();
-        self.cursor = 0;
+        self.buffer.value.clone()
     }
 
     /// The buffer with a cursor marker inserted at the cursor.
     fn display(&self) -> String {
-        let mut out: String = self.chars[..self.cursor].iter().collect();
-        out.push('▏');
-        out.extend(&self.chars[self.cursor..]);
+        let mut out = self.buffer.value.clone();
+        out.insert(self.buffer.cursor, '▏');
         out
     }
 }
@@ -311,52 +275,53 @@ impl SettingsEditor {
             }
             SettingsMessage::Input(c) => {
                 if let Some(edit) = &mut self.editing {
-                    edit.insert(c);
+                    edit.buffer.insert_char(c);
                     self.error = None;
                 }
                 None
             }
             SettingsMessage::Backspace => {
                 if let Some(edit) = &mut self.editing {
-                    edit.backspace();
+                    edit.buffer.backspace();
                     self.error = None;
                 }
                 None
             }
             SettingsMessage::Delete => {
                 if let Some(edit) = &mut self.editing {
-                    edit.delete();
+                    edit.buffer.delete();
                     self.error = None;
                 }
                 None
             }
             SettingsMessage::Left => {
                 if let Some(edit) = &mut self.editing {
-                    edit.left();
+                    edit.buffer.left();
                 }
                 None
             }
             SettingsMessage::Right => {
                 if let Some(edit) = &mut self.editing {
-                    edit.right();
+                    edit.buffer.right();
                 }
                 None
             }
             SettingsMessage::Home => {
                 if let Some(edit) = &mut self.editing {
-                    edit.home();
+                    edit.buffer.place_cursor(0);
                 }
                 None
             }
             SettingsMessage::End => {
                 if let Some(edit) = &mut self.editing {
-                    edit.end();
+                    let end = edit.buffer.value.len();
+                    edit.buffer.place_cursor(end);
                 }
                 None
             }
             SettingsMessage::ClearLine => {
                 if let Some(edit) = &mut self.editing {
-                    edit.clear();
+                    edit.buffer.clear();
                     self.error = None;
                 }
                 None
@@ -507,7 +472,7 @@ impl SettingsEditor {
     }
 
     fn commit_edit(&mut self) {
-        let Some(edit) = self.editing.clone() else {
+        let Some(edit) = self.editing.take() else {
             return;
         };
         let raw = edit.text();
@@ -535,25 +500,23 @@ impl SettingsEditor {
                 ))
             }
             SettingKind::CellSize => parse_cell_size(raw.trim()).map(SettingValue::CellSize),
-            SettingKind::Bool | SettingKind::Choice { .. } => {
-                self.editing = None;
-                return;
-            }
+            SettingKind::Bool | SettingKind::Choice { .. } => return,
         };
         let value = match parsed {
             Ok(value) => value,
             Err(message) => {
                 self.error = Some(message);
+                self.editing = Some(edit);
                 return;
             }
         };
         let mut scratch = Config::default();
         if let Err(error) = edit.id.set(&mut scratch, &value) {
             self.error = Some(error.to_string());
+            self.editing = Some(edit);
             return;
         }
         self.stage(edit.id, value);
-        self.editing = None;
     }
 
     fn save(&mut self) -> Option<SettingsEffect> {
@@ -619,7 +582,7 @@ impl SettingsEditor {
         if !self.open {
             return;
         }
-        let popup_area = centered_rect(POPUP_PERCENT_X, POPUP_PERCENT_Y, area);
+        let popup_area = popup::centered_rect(POPUP_PERCENT_X, POPUP_PERCENT_Y, area);
         popup::dialog(frame, popup_area, "Settings", dimmed, |inner, buf| {
             let [tabs_area, path_area, list_area, note_area, hint_area] =
                 Layout::vertical([Length(1), Length(1), Min(1), Length(2), Length(1)]).areas(inner);

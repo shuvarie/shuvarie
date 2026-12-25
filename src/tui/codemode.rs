@@ -19,7 +19,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use termina::event::{KeyCode, KeyEvent};
 
 use super::{popup, theme};
-use crate::tui::add_provider::centered_rect;
+use crate::tui::popup::centered_rect;
 use crate::tui::utils::ctrl;
 
 use shuvarie_core::{CodemodeConfig, CodemodeEnabled, CodemodeMode};

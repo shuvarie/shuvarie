@@ -2,15 +2,15 @@
 
 A **provider client** is the entry point to any LLM vendor in Rig. It holds a provider's **configuration** (credentials, base URL, routing/dialect policy) on a **transport** (how payloads travel) and builds the **models** you call — completion, embedding, listing, rerank, transcription, image, audio models — depending on what the provider serves.
 
-Official docs: https://rig.rs/docs/concepts/provider_clients · API: https://docs.rs/rig-core/latest/rig_core/providers/index.html — for 0.46 read the crate sources under `~/.cargo/registry/src/*/rig-core-0.46.0/src/providers` as well; the modules are heavily documented.
+Official docs: https://rig.rs/docs/concepts/provider_clients · API: `vendor/riglite/src/providers/` — for 0.46 read the crate sources under `vendor/riglite/src/providers` as well; the modules are heavily documented.
 
 ## Vocabulary
 
-- **Provider module** — the vendor's module in `rig_core::providers` (e.g. `providers::openai`). Holds the client, its config, wire types, dialect constants, model ids, its `extension` (typed options + reply extras) and the request/response normalization.
-- **Config** — plain data describing the provider: `openai::wire::OpenAIConfig` (re-exported as `openai::OpenAIConfig`), `anthropic::wire::AnthropicConfig`, `gemini::GeminiConfig`, `ollama::wire::OllamaConfig`, `cohere::wire::CohereConfig`, `voyageai::wire::VoyageAiConfig`. Carries the credential (`rig_core::wire::Secret`, never serialized), the base URL, and dialect/policy fields. Serializable (`deny_unknown_fields`) and cheap to clone. **Copilot has no config of its own in 0.45** — it is `OpenAIConfig` on `copilot::DIALECT`.
+- **Provider module** — the vendor's module in `riglite::providers` (e.g. `providers::openai`). Holds the client, its config, wire types, dialect constants, model ids, its `extension` (typed options + reply extras) and the request/response normalization.
+- **Config** — plain data describing the provider: `openai::wire::OpenAIConfig` (re-exported as `openai::OpenAIConfig`), `anthropic::wire::AnthropicConfig`, `gemini::GeminiConfig`, `ollama::wire::OllamaConfig`, `cohere::wire::CohereConfig`, `voyageai::wire::VoyageAiConfig`. Carries the credential (`riglite::wire::Secret`, never serialized), the base URL, and dialect/policy fields. Serializable (`deny_unknown_fields`) and cheap to clone. **Copilot has no config of its own in 0.45** — it is `OpenAIConfig` on `copilot::DIALECT`.
 - **Client** — the config on a transport, e.g. `openai::OpenAI` (`Config::client()` / `Config::connect(http)` / `client.with_http(http)` / `client.config()`). Builds models.
 - **Wire** — what to send and how to read the reply: `openai::wire::{OpenAiWire, Chat, Embeddings, Rerank, Transcriptions, Models, Verify, …}`, `anthropic::wire::Messages`, `gemini::completion::GenerateContent`, `copilot::wire::CopilotWire`, `ollama::Chat` (native `/api/chat`), `cohere::{CohereChat, NativeChat}`. Each wire declares its `Operation` (`Chat::Op = Completion`).
-- **Model** — a `rig_core::driver::Model<W, T = rig_core::http_client::DynHttpClient>` (e.g. `Model<OpenAiWire>` from `openai.completion(id)`): `call(request)` (one whole reply, folded), `stream(request)` → `Streamed<W::Op>` (part events; `finish()`/`partial()` fold or read it), `erase()` → `DynModel<Op>`.
+- **Model** — a `riglite::driver::Model<W, T = riglite::http_client::DynHttpClient>` (e.g. `Model<OpenAiWire>` from `openai.completion(id)`): `call(request)` (one whole reply, folded), `stream(request)` → `Streamed<W::Op>` (part events; `finish()`/`partial()` fold or read it), `erase()` → `DynModel<Op>`.
 - **Dialect** — the request/response policy of one vendor that speaks another provider's format: one constant per vendor in `openai::wire` (`GROQ`, `TOGETHER`, `DEEPSEEK`, `OPENROUTER`, `AZURE`, `LLAMACPP`, … — plus `xai::DIALECT`, `chatgpt::DIALECT`, `copilot::DIALECT`) and in `anthropic::wire` (`ANTHROPIC`, `ZAI`, `MINIMAX`, `MOONSHOT`, `XIAOMIMIMO`). Built with `Dialect::gateway(name, base_url, api_key_env)` + `Quirks`; `by_name`/`all` resolve the registered set, and a dialect serializes as its registered name only. The vendor modules' `new`/`from_env` build the shared client on their dialect. `DialectHooks.default_endpoint` lets a dialect derive its API root from the credential (`copilot::DIALECT` reads `proxy-ep=`), and `model_route` picks the route per model id (Copilot sends `*codex*` to Responses, everything else to Chat).
 
 Flow is always: **config → client → model → agent/extractor/index**.
@@ -18,13 +18,13 @@ Flow is always: **config → client → model → agent/extractor/index**.
 ## Building clients
 
 ```rust
-use rig_core::providers::{openai, anthropic, ollama};
-use rig_core::providers::deepseek;
+use riglite::providers::{openai, anthropic, ollama};
+use riglite::providers::deepseek;
 
 // 1. From the provider's key env var (OPENAI_API_KEY, …) + its BASE_URL var
 let client = openai::OpenAI::from_env()?;
 
-// 2. From an explicit key, on the shared reqwest transport (needs rig-core/reqwest)
+// 2. From an explicit key, on the shared reqwest transport (needs riglite/reqwest)
 let client = openai::OpenAI::new("your-api-key");    // == OpenAIConfig::new(key).client()
 let client = anthropic::Anthropic::new("your-api-key");
 let client = ollama::Ollama::new();                  // local daemon, optional key
@@ -35,14 +35,14 @@ let client = openai::OpenAIConfig::new("key")
     .client();
 let vendor = openai::OpenAIConfig::with_key(&openai::wire::GROQ, "key").client();
 
-// 4. Bring your own transport (rig_core::http_client::HttpClientExt):
+// 4. Bring your own transport (riglite::http_client::HttpClientExt):
 let client = openai::OpenAIConfig::new("key").connect(my_http);
 
 // A vendor by name (returns the shared openai::OpenAI on its dialect):
 let client = deepseek::new("key");                // == with_key(&DEEPSEEK, key).client()
 ```
 
-The transport defaults to the shared `rig_reqwest::shared()` client (built once per process). `Config::…client()` is behind the `rig-core` `reqwest` feature — without it you must `.connect(http)`.
+The transport defaults to the shared `rig_reqwest::shared()` client (built once per process). `Config::…client()` is behind the `riglite` `reqwest` feature — without it you must `.connect(http)`.
 
 `with_key`/`new`/`from_env` read the credential the dialect's `api_key_env` names (a missing one is an `EnvError`; Azure accepts `AZURE_API_KEY` or, when only that is set, `AZURE_TOKEN`, each with its own header policy), then the base-URL override. The override lives in two places: `Dialect::base_url_env` and a second spelling in `Quirks::base_url_env_alias` (read when the first is unset).
 
@@ -72,7 +72,7 @@ Beyond credentials: `with_base_url(..)`, `with_dialect(..)` (same credential, an
 A sign-in resolves through a **`TokenStore`**, and a client is no longer what authenticates:
 
 ```rust
-use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore};
+use riglite::providers::chatgpt::auth::{AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore};
 
 let auth = Authenticator::new(
     AuthSource::OAuth,              // or ApiKey(token) / GitHubAccessToken(token) for Copilot
@@ -89,7 +89,7 @@ let provider = match context.account_id {
 let client = provider.client();
 ```
 
-- `Client::authenticate(&authenticator)` is **gone** (0.44 had it on `OpenAI` and `Copilot`). Resolve the context yourself, or reach for `rig_core::client::signed_in::SignedInModel::new(spec, auth, http)`, which re-resolves the credential on **every** request — the right tool when a run must outlive one access token, at the cost of reconnecting the model when the credential changes.
+- `Client::authenticate(&authenticator)` is **gone** (0.44 had it on `OpenAI` and `Copilot`). Resolve the context yourself, or reach for `riglite::client::signed_in::SignedInModel::new(spec, auth, http)`, which re-resolves the credential on **every** request — the right tool when a run must outlive one access token, at the cost of reconnecting the model when the credential changes.
 - `Authenticator::new`'s second argument was an `Option<PathBuf>` auth file in 0.44; it is now an `impl TokenStore + 'static`. `MemoryTokenStore` keeps credentials for the life of the process (what `shuvarie-llm` uses — its client is cached, so nothing needs to survive a restart); `FileTokenStore` persists `<dir>/<key>.json` with a `<key>.lock` cross-process lock. Both are `Arc`-able (`impl TokenStore for Arc<T>`).
 - Store keys are the providers' `PROVIDER_NAME` (`"chatgpt"`, `"copilot"`); `Authenticator::forget()` drops the in-memory copy so the next request rereads the store (a sign-out).
 - Copilot's `AuthContext.api_base` is the session endpoint the exchange names; a caller's explicit `with_base_url` still wins.
@@ -132,7 +132,7 @@ model.wire = model.wire.with_route(cohere::ChatRoute::Auto);
 let native = ollama::Ollama::new().native_completion(ollama::QWEN3_5);
 ```
 
-A model erases for storage/agent construction: `model.erase()` → `rig_core::driver::DynModel<Completion>` (`impl From<Model<W, T>>`), so agent builders take `impl Into<DynModel<Completion>>` and accept either form. Clone a model (or the client) to share its transport.
+A model erases for storage/agent construction: `model.erase()` → `riglite::driver::DynModel<Completion>` (`impl From<Model<W, T>>`), so agent builders take `impl Into<DynModel<Completion>>` and accept either form. Clone a model (or the client) to share its transport.
 
 ## Provider extensions (new in 0.44)
 
@@ -145,9 +145,9 @@ A provider that ships typed options has a `providers::<p>::extension` module wit
 - **Extras.** `CompletionResponse::extras::<P>() -> Option<Result<P::Extras, serde_json::Error>>` (`None` unless `P` produced the reply) and `extras_lossy::<P>() -> P::Extras` (the empty view on any failure) read the reply's `raw` document.
 
 ```rust
-use rig_core::completion::CompletionRequest;
-use rig_core::providers::anthropic::extension::{AnthropicOptions, Speed, TaskBudget};
-use rig_core::providers::ollama::extension::{KeepAlive, OllamaExt, OllamaOptions};
+use riglite::completion::CompletionRequest;
+use riglite::providers::anthropic::extension::{AnthropicOptions, Speed, TaskBudget};
+use riglite::providers::ollama::extension::{KeepAlive, OllamaExt, OllamaOptions};
 
 let request = CompletionRequest::new("hi")
     .provider_option(
@@ -179,7 +179,7 @@ Markers ship for `openai` (`openai::extension`), `anthropic`, `azure`, `chatgpt`
 
 ## Model catalog (new in 0.44)
 
-`rig_core::catalog::{Catalog, ModelSpec, Modalities, ReasoningSupport, CacheSupport, Pricing, Sampling, CatalogError}` — model facts by provider and id: context/output limits, input modalities, the reasoning and caching a model takes, tools/structured output, list prices, sampling policy and deprecation.
+`riglite::catalog::{Catalog, ModelSpec, Modalities, ReasoningSupport, CacheSupport, Pricing, Sampling, CatalogError}` — model facts by provider and id: context/output limits, input modalities, the reasoning and caching a model takes, tools/structured output, list prices, sampling policy and deprecation.
 
 | Call | What it does |
 |------|--------------|
@@ -209,7 +209,7 @@ Only the operation that names a field reads it: a completion reads `completion`,
 
 ## Data-driven clients
 
-For a provider chosen from configuration data, `rig_core::providers::registry` builds clients and models by name, credentials supplied at execution:
+For a provider chosen from configuration data, `riglite::providers::registry` builds clients and models by name, credentials supplied at execution:
 
 - **`ProviderConfig`** — a configuration tagged by family: `OpenAi(openai::wire::OpenAIConfig)` / `Anthropic(anthropic::wire::AnthropicConfig)` / `Gemini(GeminiConfig)`, serializable and self-describing. `id()`, `vendor()`, `format()`, `is_unauthenticated()` (a `Secret` serializes without its value), `with_credential(api_key)`, `base_url()`, `with_base_url(..)`, and `completion_handler(label, model, http) -> ErasedHandler` for a bus.
 - **`ProviderId`** — a validated `(vendor, Format)` pair: `Format::{OpenAi, Anthropic, Gemini}` (`as_str`, `named`, `ALL`); `ProviderId::{new, resolve("vendor[/format]"), all, vendor_selections, catalog(vendor), api_key_env, requires_credential}`. A bare vendor resolves only when this build registers one family for it; otherwise `SelectionError::{Unknown, Unregistered, Ambiguous, UnknownFormat, Malformed}`.
@@ -217,8 +217,8 @@ For a provider chosen from configuration data, `rig_core::providers::registry` b
 - **`ModelSelector<'a>` → `connect`** — `ModelSelector::{Spec(&ModelSpec), Reference(&str)}` with `From<&ModelSpec>`/`From<&str>`/`From<&ModelRef>`; `connect(selector, api_key)` → `DynModel<Completion>` on the shared reqwest client, or `connect_with(selector, api_key, http)`. A provider only the catalog knows (`aws_bedrock`, `vertexai`, `gemini-grpc`, `candle`, `voyageai`) fails with `ConnectError::CatalogOnly { vendor, served_by }`; a bad reference is `ConnectError::{Malformed, Reference}`.
 
 ```rust
-use rig_core::catalog::Catalog;
-use rig_core::providers::registry::{ProviderRef, connect};
+use riglite::catalog::Catalog;
+use riglite::providers::registry::{ProviderRef, connect};
 
 let model = connect("anthropic/claude-opus-5-5", "sk-ant-...")?;   // DynModel<Completion>
 let spec = Catalog::builtin().resolve("openai/gpt-5.5").ok_or("listed")?;
@@ -232,7 +232,7 @@ let reference = ProviderRef::parse("deepseek:deepseek-chat")?;    // "deepseek/o
 2. For a genuinely different API, implement `wire::Wire`: `type Op: Operation` (`Completion`, `Embedding`, `ImageEmbedding`, `Rerank`, `Transcription`, `ModelListing`, `Verify`, `ImageGeneration`, `AudioGeneration`), `type Payload`/`type Frame` (name `wire::Encoded` + `wire::WireFrame` to reuse the HTTP transport), `type Decoder<'id>` (`classify(frame) -> WireEvent`, `decode(event, out) -> Flow`, `eof`), `type Reassembler` (`wire::document::Reassemble<Frame> + Serves<Op>`, or `document::Unreassembled` when the decoders record `raw` themselves — which a completion wire cannot), and `describe()`/`encode()`. Then `Model::new(wire, transport)`.
 3. To make a new operation, implement `wire::Operation`: `Request`, `Event`, `End`, `Response`, `Fold` and `Emit` (`Free` for events the decoder writes, `Assembled` for a completion's part handles), plus `fold(request, &mut Call)` and the optional `prepare(request, &Descriptor)` rejection hook. A whole-reply operation can use `operation::Whole<Self>` and end with `out.end(end)`; the driver folds events, the end and the reply facts into the response.
 4. Any `HttpClientExt` is already a `Transport` for such a wire (`driver::http_transport` is crate-private in 0.44). Another runtime, proxy or mock implements `driver::Transport::{send(payload, Exchange) -> Opening<Frame>}` and answers with `Opened::new(frames)` plus `with_request_id`/`with_http`/`with_route`/`with_document`.
-5. Implement `Serve` handlers / use `rig_core::serve` adapters to attach the provider to an agent bus (see `agent-runner.md`).
+5. Implement `Serve` handlers / use `riglite::serve` adapters to attach the provider to an agent bus (see `agent-runner.md`).
 
 Guide: https://rig.rs/docs/guides/extension/write_your_own_provider
 
@@ -240,4 +240,4 @@ Guide: https://rig.rs/docs/guides/extension/write_your_own_provider
 
 `shuvarie-llm` collapses rig's client types into its own private `ListImpl` enum (7 client families — OpenAI/Anthropic/Gemini/Ollama/Copilot/Cohere/VoyageAi — plus a `Pending` arm gated by an OAuth sign-in) keyed by `shuvarie_llm::ProviderKind` (the `selune::ProviderType` plus an optional `selune::Dialect` — Selune 0.4 folds the OpenAI-compatible vendors under `openai-compat` + `dialect`), so the TUI never names a provider concretely and OpenAI-shaped vendors share one arm. Add new providers in `crates/llm/src/provider.rs`, not in the root binary; the root binary drives the core task which drives `shuvarie-llm`.
 
-`shuvarie-decision` (`crates/decision/Cargo.toml`) uses `rig-core` for errors/usage and `rig-typesafeai = { version = "0.46", features = ["reqwest"] }` for its own System One wire. Since 0.45 that crate reads only the usage counters the wire actually reports (`input_tokens`, `output_tokens`, and OpenRouter's `cost`), so `Usage::total_tokens` is `None` on a System One reply — derive a total from the counters (`shuvarie_llm::context_footprint` does). Rig's `rig` facade **is** published for 0.46 (`rig::…` re-exports `rig_core`, `rig::agent` re-exports `rig_agent`), but this workspace still depends on `rig-core`/`rig-agent` directly by choice — the workspace manifest says `Do NOT include rig. It has too many implicit dependencies.`
+`shuvarie-decision` (`crates/decision/Cargo.toml`) uses `riglite` for errors/usage and `riglite (the `typesafeai` feature) = { version = "0.46", features = ["reqwest"] }` for its own System One wire. Since 0.45 that crate reads only the usage counters the wire actually reports (`input_tokens`, `output_tokens`, and OpenRouter's `cost`), so `Usage::total_tokens` is `None` on a System One reply — derive a total from the counters (`shuvarie_llm::context_footprint` does). Rig's `rig` facade **is** published for 0.46 (`rig::…` re-exports `riglite`, `rig::agent` re-exports `riglite`), but this workspace still depends on `riglite`/`riglite` directly by choice — the workspace manifest says `Do NOT include rig. It has too many implicit dependencies.`

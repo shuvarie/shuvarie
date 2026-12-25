@@ -1510,9 +1510,16 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    /// Manual smoke test of the GPG loopback passphrase path end to end: it
+    /// needs a real `gpg` with an agent, generates a key, and signs a commit.
+    /// Behind the `smoke` feature so a normal test run neither builds nor
+    /// ignores it:
+    ///
+    /// ```sh
+    /// cargo test -p shuvarie-core --features smoke -- manual_gpg_loopback
+    /// ```
+    #[cfg(all(unix, feature = "smoke"))]
     #[tokio::test]
-    #[ignore]
     async fn manual_gpg_loopback_signed_commit_end_to_end() {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command as StdCommand;

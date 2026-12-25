@@ -70,6 +70,7 @@ shuvarie-core.workspace = true
 shuvarie-db.workspace = true
 shuvarie-highlight.workspace = true
 shuvarie-llm.workspace = true
+shuvarie-types.workspace = true
 # The scene's entrance is a shader-style effect over the finished buffer, which
 # is what `tachyonfx` is for. Only `std` and `std-duration` are wanted: the
 # default `dsl` feature pulls in `anpa` for a macro DSL nothing here uses, and
@@ -113,9 +114,7 @@ tokio = { workspace = true, features = ["test-util"] }
 resolver = "3"
 members = ["crates/*"]
 exclude = [
-    "vendor/frameplay",
     "vendor/riglite",
-    "vendor/selune",
     "vendor/turso",
 ]
 
@@ -173,6 +172,7 @@ shuvarie-highlight = { path = "crates/highlight", version = "=0.6.7" }
 shuvarie-llm = { path = "crates/llm",             version = "=0.6.7" }
 shuvarie-lsp = { path = "crates/lsp",             version = "=0.6.7" }
 shuvarie-mcp = { path = "crates/mcp",             version = "=0.6.7" }
+shuvarie-types = { path = "crates/types",         version = "=0.6.7" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
@@ -180,13 +180,14 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["fast-rng", "v7"] }
 yaml_serde = "0.10"
 
-# `riglite` 0.48.1 runs one reply's tool batch through a single
-# `tool_concurrency` bound, with no way for a tool to opt out, so a subagent
-# spawn (a long call that hands work to another agent) would hold — or wait on —
-# the batch's slots, and a tool cannot learn the id of the call it serves. The
-# `vendor/riglite` submodule (shuvarie/riglite) carries the two upstream
-# commits fixing both on branch `feat/tool-scheduling`; drop the `[patch]` line
-# and the submodule once a release carries them.
+# `riglite` is the vendored fork of Rig 0.48 (the package name keeps it from
+# colliding with the `rig` facade). Upstream's tool-batch scheduler runs one
+# reply's tool calls through a single `tool_concurrency` bound with no way for
+# a tool to opt out, so a subagent spawn (a long call that hands work to
+# another agent) would hold — or wait on — the batch's slots, and a tool cannot
+# learn the id of the call it serves. The `vendor/riglite` submodule
+# (shuvarie/riglite, `main` at v0.48.2) carries the two fixes merged into its
+# `main`; switch to a published release once upstream carries them.
 #
 # `turso_core` 0.8.4 (the engine under Toasty's Turso driver) does not compile
 # with the `fts` feature on a toolchain where `allocator_api` is stable: the

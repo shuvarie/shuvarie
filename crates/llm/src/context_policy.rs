@@ -2,7 +2,7 @@
 //!
 //! rig owns the mechanical part: [`riglite::context::ContextHook`] forecasts each
 //! request, trims old tool results and old turns to fit a
-//! [`Budget`](riglite::context::Budget), and stops a request nothing can trim. Two
+//! [`Budget`](riglite::context::Budget), and stops a request nothing can trim. Three
 //! policies stay here because they are this crate's, not a library's:
 //!
 //! - **Compaction trigger.** Shuvarie summarizes a conversation when it gets
@@ -14,6 +14,11 @@
 //! - **Output cap.** One tool result larger than the cap is truncated as it
 //!   lands, so it never enters the history at full size. rig's trim stubs old
 //!   results past the tail, which leaves a fresh oversized one untouched.
+//! - **Pruning old tool output.** [`tool_outputs`] replaces the body of stale
+//!   results in a request's history with a one-line skeleton that names what
+//!   ran and how much went, keeping the call in place so the model still knows
+//!   what it already tried. This is a view decision only: the stored session
+//!   keeps every output and the UI still shows it.
 //!
 //! The reserve a stop is measured against follows the model's window
 //! ([`reserve`](crate::reserve)) rather than a constant: a provider rejects a
@@ -32,6 +37,8 @@ use riglite::agent::{
 use riglite::completion::Usage;
 use riglite::context::Budget;
 use riglite::error::ErrorKind;
+use riglite::memory::ClearToolOutputs;
+use riglite::message::Message;
 use riglite::tool::ToolOutput;
 
 /// The stop reason for the measured overflow path, kept beside the typed kind
@@ -311,10 +318,49 @@ fn truncate(text: &str, cap: usize) -> Option<String> {
         return None;
     }
     let omitted = chars - cap;
-    let kept: String = text.chars().take(cap).collect();
+    let kept = shuvarie_types::text::char_prefix(text, cap);
     Some(format!(
         "{kept}\n… (tool output truncated: {omitted} chars omitted to fit the context budget)"
     ))
+}
+
+/// Tools whose output is not re-derivable and so is never pruned: an answer the
+/// user gave, and the task list the turn is tracked by. Everything else — a file
+/// read, a search, a command's output — can be had again by running the call.
+const PROTECTED_TOOLS: &[&str] = &["question", "todo"];
+
+/// Replace stale tool output in `history` with a skeleton, returning how many
+/// tokens that freed.
+///
+/// The policy is sized from the model's window: it does nothing until the
+/// transcript is most of what a request may read, keeps the recent turns intact,
+/// and advances in batches so an intermediate turn sends a byte-identical prefix
+/// and the provider's prompt cache survives.
+pub fn tool_outputs(history: &mut [Message], window: u64) -> u64 {
+    // An unknown window says nothing about how much room there is, so nothing is
+    // reclaimed: `for_window(0)` returns the plain policy, which clears at any
+    // size and protects no turn — the one behaviour a model with no known limit
+    // must never get.
+    if window == 0 {
+        return 0;
+    }
+    let mut policy = ClearToolOutputs::for_window(window);
+    policy.protected_tools = PROTECTED_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    // The clearing works on shared messages, which is how a history is held while
+    // a run borrows it; a request built here owns its own, so it is wrapped, pruned
+    // and unwrapped again, cloning only what actually changed.
+    let mut wrapped: Vec<Arc<Message>> = history.iter().cloned().map(Arc::new).collect();
+    let freed = policy.clear(&mut wrapped);
+    if freed.tokens == 0 {
+        return 0;
+    }
+    for (slot, message) in history.iter_mut().zip(wrapped) {
+        *slot = Arc::unwrap_or_clone(message);
+    }
+    u64::try_from(freed.tokens).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

@@ -179,7 +179,6 @@ fn paint(color: Rgb) -> Color {
     Color::Rgb(color.0, color.1, color.2)
 }
 
-#[allow(dead_code)]
 pub fn bg() -> Color {
     paint(active().bg)
 }
@@ -330,34 +329,6 @@ pub fn error() -> Color {
     paint(active().error)
 }
 
-#[allow(dead_code)]
-pub fn section_block<'a>(title: &str, focused: bool) -> Block<'a> {
-    let bg = if focused {
-        surface_focused()
-    } else {
-        surface()
-    };
-    let title_style = Style::new().fg(accent()).add_modifier(Modifier::BOLD);
-    Block::new()
-        .bg(bg)
-        .title_top(Line::from(format!(" {title} ")).style(title_style))
-        .padding(Padding::horizontal(1))
-}
-
-#[allow(dead_code)]
-pub fn panel_block<'a>(title: &str) -> Block<'a> {
-    let title_style = Style::new().fg(accent()).add_modifier(Modifier::BOLD);
-    Block::new()
-        .bg(surface())
-        .title_top(Line::from(format!(" {title} ")).style(title_style))
-        .padding(Padding::new(1, 1, 0, 0))
-}
-
-#[allow(dead_code)]
-pub fn transparent_block<'a>() -> Block<'a> {
-    Block::new().padding(Padding::horizontal(2))
-}
-
 pub fn title_header<'a>(text: &str) -> Line<'a> {
     Line::from(format!(" {text} "))
         .style(Style::new().fg(accent()).add_modifier(Modifier::BOLD))
@@ -372,7 +343,6 @@ pub fn overlay_block<'a>(title: &str) -> Block<'a> {
         .padding(Padding::uniform(1))
 }
 
-#[allow(dead_code)]
 pub fn active_marker(is_active: bool) -> &'static str {
     if is_active { "● " } else { "  " }
 }
@@ -385,29 +355,6 @@ pub fn help_line(bindings: &[(&str, &str)]) -> Line<'static> {
         }
         spans.push(Span::raw(hint_label(key).into_owned()).fg(accent()));
         spans.push(Span::raw(format!(" {label}")).fg(text_muted()));
-    }
-    Line::from(spans)
-}
-
-#[allow(dead_code)]
-pub fn title_bar(
-    app_name: &'static str,
-    route: &str,
-    provider: Option<&str>,
-    model: Option<&str>,
-) -> Line<'static> {
-    let mut spans = vec![
-        Span::raw(format!(" {app_name}")).fg(accent()).bold(),
-        Span::raw("  ").fg(text_muted()),
-        Span::raw(route.to_string()).fg(text_dim()),
-    ];
-    if let Some(p) = provider {
-        spans.push(Span::raw("  ").fg(text_muted()));
-        spans.push(Span::raw(p.to_string()).fg(text()));
-        if let Some(m) = model {
-            spans.push(Span::raw(":").fg(text_muted()));
-            spans.push(Span::raw(m.to_string()).fg(text()));
-        }
     }
     Line::from(spans)
 }

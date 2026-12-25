@@ -18,11 +18,21 @@ use ratatui::widgets::{List, ListItem, Paragraph, Widget};
 use std::path::{Component, Path, PathBuf};
 use termina::event::{KeyCode, KeyEvent};
 
-use super::add_provider::centered_rect;
 use super::components::{InputBuffer, flatten_newlines};
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
+use super::popup::centered_rect;
 use super::utils::{alt, ctrl};
 use super::{popup, theme};
+
+/// The finder dialog's share of the frame: `(x%, y%)`.
+const FINDER_POPUP_PERCENT: (u16, u16) = (64, 60);
+/// Rows outside the finder's list: the query row and the hint bar.
+const FINDER_FIXED_ROWS: u16 = 2;
+
+/// The height of the finder's list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, FINDER_POPUP_PERCENT, FINDER_FIXED_ROWS)
+}
 
 pub enum AttachMessage {
     Input(char),
@@ -84,14 +94,7 @@ impl Roots {
     pub fn root_for(&self, arg: Option<&str>) -> PathBuf {
         let path = match arg.map(str::trim).filter(|arg| !arg.is_empty()) {
             None => return self.workspace.clone(),
-            Some("~") => self.home.clone().unwrap_or_default(),
-            Some(arg) => match arg.strip_prefix("~/") {
-                Some(rest) => self
-                    .home
-                    .as_ref()
-                    .map_or_else(|| PathBuf::from(arg), |home| home.join(rest)),
-                None => PathBuf::from(arg),
-            },
+            Some(arg) => shuvarie_core::expand_tilde_in(arg, self.home.as_deref()),
         };
         if path.is_absolute() || self.workspace.as_os_str().is_empty() {
             path
@@ -351,7 +354,7 @@ impl AttachFinder {
         if !self.open {
             return;
         }
-        let popup = centered_rect(64, 60, area);
+        let popup = popup::centered_rect(FINDER_POPUP_PERCENT.0, FINDER_POPUP_PERCENT.1, area);
         let title = format!("Attach · {}", self.root_label());
         popup::dialog(frame, popup, &title, dimmed, |inner, buf| {
             let [query_area, list_area, hint_area] =
@@ -396,26 +399,16 @@ impl AttachFinder {
             Paragraph::new(text).fg(color).render(area, buf);
             return;
         }
-        let offset = scroll_offset_for(
+        list::render_window(
+            buf,
+            area,
+            &self.candidates,
             self.selected,
             self.offset,
-            area.height as usize,
-            self.candidates.len(),
+            |path, is_selected| {
+                render_list_item_line(Line::from(path.clone()).fg(theme::text()), is_selected)
+            },
         );
-        let visible: Vec<ListItem> = self
-            .candidates
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(area.height as usize)
-            .map(|(idx, path)| {
-                render_list_item_line(
-                    Line::from(path.clone()).fg(theme::text()),
-                    idx == self.selected,
-                )
-            })
-            .collect();
-        Widget::render(List::new(visible), area, buf);
     }
 }
 

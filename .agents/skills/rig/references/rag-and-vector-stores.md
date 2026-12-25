@@ -2,12 +2,12 @@
 
 Retrieval-Augmented Generation (RAG) retrieves relevant documents from a store based on a query and includes them in an LLM prompt, grounding responses in factual information. It reduces hallucinations and lets a model use data not in its training set. Rig provides RAG building blocks — embeddings, vector stores, and RAG-enabled agents — out of the box.
 
-Official docs: https://rig.rs/docs/concepts/rag · API: https://docs.rs/rig-core/latest/rig_core/vector_store/index.html · Guide: https://rig.rs/docs/guides/rag/rag_system
+Official docs: https://rig.rs/docs/concepts/rag · API: `vendor/riglite/src/vector_store/` · Guide: https://rig.rs/docs/guides/rag/rag_system
 
 ## How RAG works
 
-- **Embeddings** — numerical vectors carrying semantic meaning (see `embeddings.md`). One embedding is `rig_core::embeddings::Embedding { document: String, vec: Vec<f64> }`.
-- **Cosine similarity** — the default metric; higher score = more similar. Cheap and effective, hence the default for RAG/recommender/hybrid-search. The metrics live on `rig_core::embeddings::distance::VectorDistance`: `dot_product`, `cosine_similarity(other, normalized)`, `angular_distance`, `euclidean_distance`, `manhattan_distance`, `chebyshev_distance`.
+- **Embeddings** — numerical vectors carrying semantic meaning (see `embeddings.md`). One embedding is `riglite::embeddings::Embedding { document: String, vec: Vec<f64> }`.
+- **Cosine similarity** — the default metric; higher score = more similar. Cheap and effective, hence the default for RAG/recommender/hybrid-search. The metrics live on `riglite::embeddings::distance::VectorDistance`: `dot_product`, `cosine_similarity(other, normalized)`, `angular_distance`, `euclidean_distance`, `manhattan_distance`, `chebyshev_distance`.
 
 Two phases:
 
@@ -20,7 +20,7 @@ Essential for support bots / chatbots grounded in docs you own. Probably unneces
 
 ## RAG in Rig
 
-Two traits in `rig_core::vector_store`:
+Two traits in `riglite::vector_store`:
 
 | Trait | Item | Signature |
 |-------|------|-----------|
@@ -38,7 +38,7 @@ pub struct VectorSearchIdResult { pub score: f64, pub id: String }
 
 - `flatten_embedded<Doc: Serialize, R>(documents, f)` — serializes each document to JSON once and applies `f(&Value, Embedding) -> Result<R, VectorStoreError>` per embedding; the shared shape of most `InsertDocuments` implementations.
 - `InMemoryVectorStore` implements **neither** trait: documents enter through its constructors/builder and searching happens on `InMemoryVectorIndex` (see "In-memory store & LSH"). `vector_store::lsh` defines no index impl either — it is a candidate generator the in-memory store calls.
-- **Changed in 0.44 (#2645):** the in-memory types no longer require `D: Eq` (`impl<D: Serialize> InMemoryVectorStore<D>`) and the `…_with_id_f` id callbacks take `impl FnMut(&D) -> String`, not a bare `fn` pointer — the callback may capture and mutate state. 0.43 required `Eq` (`rig-core-0.43.0/src/vector_store/in_memory_store.rs:44,414`) and a `fn(&D) -> String` (`:104`).
+- **Changed in 0.44 (#2645):** the in-memory types no longer require `D: Eq` (`impl<D: Serialize> InMemoryVectorStore<D>`) and the `…_with_id_f` id callbacks take `impl FnMut(&D) -> String`, not a bare `fn` pointer — the callback may capture and mutate state. 0.43 required `Eq` (`vendor/riglite/src/vector_store/in_memory_store.rs:44,414`) and a `fn(&D) -> String` (`:104`).
 
 ### `VectorStoreError`
 
@@ -53,17 +53,17 @@ pub struct VectorSearchIdResult { pub score: f64, pub id: String }
 | `ExternalAPIError(StatusCode, String)` | the store's API answered an error code + message |
 | `SamplesOutOfRange { requested: u64, max: u64 }` | the requested sample count exceeds what the backend can express |
 
-**Changed in 0.44 (#2683):** `BuilderError(String)` is gone — the builder is typestate-checked, and a backend that refuses an oversized `samples` reports `SamplesOutOfRange` (`rig-core-0.43.0/src/vector_store/mod.rs:73-75`).
+**Changed in 0.44 (#2683):** `BuilderError(String)` is gone — the builder is typestate-checked, and a backend that refuses an oversized `samples` reports `SamplesOutOfRange` (`vendor/riglite/src/vector_store/mod.rs:73-75`).
 
-Rig primarily uses cosine similarity. An in-memory store ships by default (dev + small apps, no external deps), plus an approximate LSH index (`vector_store::lsh`). Durable stores (LanceDB, MongoDB, Neo4j, PostgreSQL, Qdrant, Milvus, SQLite, …) are companion crates — for 0.44 they are republished and feature-gated on the `rig` facade (see "Stores"). Their contracts (`VectorStoreIndex` / `InsertDocuments` / `SearchFilter` / `DynamicSearchFilter`) live in `rig-core`, so implement the traits over your own store when needed.
+Rig primarily uses cosine similarity. An in-memory store ships by default (dev + small apps, no external deps), plus an approximate LSH index (`vector_store::lsh`). Durable stores (LanceDB, MongoDB, Neo4j, PostgreSQL, Qdrant, Milvus, SQLite, …) are companion crates — for 0.44 they are republished and feature-gated on the `rig` facade (see "Stores"). Their contracts (`VectorStoreIndex` / `InsertDocuments` / `SearchFilter` / `DynamicSearchFilter`) live in `riglite`, so implement the traits over your own store when needed.
 
 ## Minimal RAG agent
 
 ```rust
-use rig_agent::AgentBuilder;
-use rig_core::embeddings::EmbeddingsBuilder;
-use rig_core::providers::openai::{self, OpenAI};
-use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
+use riglite::AgentBuilder;
+use riglite::embeddings::EmbeddingsBuilder;
+use riglite::providers::openai::{self, OpenAI};
+use riglite::vector_store::in_memory_store::InMemoryVectorStore;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -112,8 +112,8 @@ Retrieval through the bus:
 
 | Item | Type / shape |
 |------|--------------|
-| `rig_agent::handlers::IndexHandle` | `Handle<family::Retrieve>` (**0.45**: the module is `handlers`, not `bus`): `top_n<T>(req) -> Result<Vec<VectorSearchResult<T>>, ErrorReport>`, `top_n_ids(req) -> Result<Vec<VectorSearchIdResult>, ErrorReport>`, plus `key()`, `descriptor()`, `is_closed()` |
-| `VectorSearchResult<T>` / `VectorSearchIdResult` | `rig_core::vector_store::{VectorSearchResult, VectorSearchIdResult}` — `{ score, id, document }` / `{ score, id }` (the `Typed<family::Retrieve, …>` wrapper is no longer how a retrieval comes back from a handle) |
+| `riglite::handlers::IndexHandle` | `Handle<family::Retrieve>` (**0.45**: the module is `handlers`, not `bus`): `top_n<T>(req) -> Result<Vec<VectorSearchResult<T>>, ErrorReport>`, `top_n_ids(req) -> Result<Vec<VectorSearchIdResult>, ErrorReport>`, plus `key()`, `descriptor()`, `is_closed()` |
+| `VectorSearchResult<T>` / `VectorSearchIdResult` | `riglite::vector_store::{VectorSearchResult, VectorSearchIdResult}` — `{ score, id, document }` / `{ score, id }` (the `Typed<family::Retrieve, …>` wrapper is no longer how a retrieval comes back from a handle) |
 | `Typed<F, T>` | `Future<Output = Result<T, ErrorReport>>`; dropping it cancels the dispatch |
 | `HookContext::bind(&Key<family::Retrieve>)`, `HookContext::index(&HandlerKey)` | a `RunHandle<'_, family::Retrieve>` borrowing the hook context, with `top_n::<T>(req) -> Retrieval<T>` — a hook retrieving for itself |
 
@@ -124,8 +124,8 @@ On the wire the family still carries tuples: `EffectKind::Retrieve { query }` wi
 Query the index with a `VectorSearchRequest` when you want the docs yourself rather than letting an agent inject them:
 
 ```rust
-use rig_core::vector_store::request::{Filter, VectorSearchRequest};
-use rig_core::vector_store::VectorStoreIndex;
+use riglite::vector_store::request::{Filter, VectorSearchRequest};
+use riglite::vector_store::VectorStoreIndex;
 
 let request: VectorSearchRequest = VectorSearchRequest::builder()
     .query("What is Rig?")
@@ -167,7 +167,7 @@ Private fields, read through accessors (`Clone + Debug + Serialize + Deserialize
 
 ### `VectorSearchRequestBuilder<F = Filter<serde_json::Value>, Q = Missing, S = Missing>`
 
-Typestate over `rig_core::markers::{Missing, Provided<T>}`:
+Typestate over `riglite::markers::{Missing, Provided<T>}`:
 
 | Method | Type change | Notes |
 |--------|-------------|-------|
@@ -187,7 +187,7 @@ Typestate over `rig_core::markers::{Missing, Provided<T>}`:
 | `Filter::<serde_json::Value>::satisfies(&Value) -> bool` | in-process match for the in-memory store: top-level object fields only, missing fields fail every leaf; `Eq` compares numerically (`5` matches `5.0`) or structurally; `Gt`/`Lt` compare number/string/bool/null pairs of the same kind; `And`/`Or` short-circuit |
 | `Filter::interpret::<F: SearchFilter<Value = V>>()`, `interpret_with(conv)`, `try_interpret(conv)` | convert the canonical filter into a backend's filter type, optionally mapping each leaf value (fails on the first value that does not convert) |
 | `DynamicSearchFilter: SearchFilter + Sized` | what a *backend* filter type implements so the bus can hand it the canonical filter: `from_dynamic_filter(Filter<serde_json::Value>) -> Result<Self, FilterError>` and `normalize_dynamic_document(Value) -> Value`. The blanket impl for `SearchFilter<Value = Value>` interprets the filter and prunes arrays longer than 400 elements from returned documents (a removed root array becomes `null`) |
-| `SqlCondition<P>` | a rendered SQL condition plus positional bind parameters, for the SQL backends (sqlite renders through it; `rig_core::vector_store::request::SqlCondition`) |
+| `SqlCondition<P>` | a rendered SQL condition plus positional bind parameters, for the SQL backends (sqlite renders through it; `riglite::vector_store::request::SqlCondition`) |
 
 `SqlCondition<P>` (`Clone + Debug + Serialize + Deserialize`, `Default` = empty condition): `binary(key, op, placeholder, value)`, `list(key, op, placeholder, values)`, `range(key, placeholder, lo, hi)`, `between(key, placeholder, lo, hi)`, `raw(condition)`, `and`/`or`/`not`, `condition() -> &str`, `params() -> &[P]`, `render_placeholders(|i| format!("${}", i + 1)) -> String`, `into_parts() -> (String, Vec<P>)`. Keys, operators and placeholder text are interpolated verbatim (callers must quote or validate them for the target backend); values stay separated as bind parameters.
 
@@ -210,7 +210,7 @@ Typestate over `rig_core::markers::{Missing, Provided<T>}`:
 `InMemoryVectorStoreBuilder<D>` (declared in `vector_store::builder`, re-exported from `in_memory_store`): `new()`, `index_strategy(IndexStrategy)`, `documents(docs)`, `documents_with_ids(docs)`, `build()`. There is **no** `documents_with_id_f` on the builder — use a store constructor or `add_documents_with_id_f`.
 
 ```rust
-use rig_core::vector_store::{IndexStrategy, builder::InMemoryVectorStoreBuilder};
+use riglite::vector_store::{IndexStrategy, builder::InMemoryVectorStoreBuilder};
 
 let store = InMemoryVectorStoreBuilder::<String>::new()
     .index_strategy(IndexStrategy::LSH { num_tables: 5, num_hyperplanes: 10 })
@@ -251,9 +251,9 @@ Modern agents can carry large tool lists, which wastes context and degrades outp
 Tools that should be retrievable implement `ToolEmbedding` (in addition to `Tool`) and are registered as retrievable tools in a `ToolSet`:
 
 ```rust
-use rig_agent::tool::{ToolSet, ToolEmbedding};
-use rig_core::embeddings::EmbeddingsBuilder;
-use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
+use riglite::tool::{ToolSet, ToolEmbedding};
+use riglite::embeddings::EmbeddingsBuilder;
+use riglite::vector_store::in_memory_store::InMemoryVectorStore;
 
 let mut toolset = ToolSet::default();
 let _ = toolset.add_retrieved_tool(Adder);
@@ -266,7 +266,7 @@ let vector_store =
     InMemoryVectorStore::from_documents_with_id_f(embeddings, |tool| tool.name.clone());
 let index = vector_store.index(embed_model);
 
-let agent = rig_agent::AgentBuilder::new(completion_model)
+let agent = riglite::AgentBuilder::new(completion_model)
     .preamble("You are a calculator. Use the tools provided.")
     .retrieved_tools(2, index, toolset)
     .build();
@@ -277,7 +277,7 @@ let agent = rig_agent::AgentBuilder::new(completion_model)
 | Item | Shape |
 |------|-------|
 | `ToolEmbedding: Tool` | `type InitError: Error + WasmCompatSend + WasmCompatSync`, `type Context: DeserializeOwned + Serialize`, `type State: WasmCompatSend`; `embedding_docs(&self) -> Vec<String>`, `context(&self) -> Self::Context`, `init(state, context) -> Result<Self, Self::InitError>` |
-| `PortableToolEmbedding: PortableTool` | the context-free twin (`rig_core::tool`, not re-exported from `rig_agent::tool`) |
+| `PortableToolEmbedding: PortableTool` | the context-free twin (`riglite::tool`, not re-exported from `riglite::tool`) |
 | `ToolSchema { name: String, context: serde_json::Value, embedding_docs: Vec<String> }` | `Embed`, so `EmbeddingsBuilder::documents(toolset.schemas()?)` works; `ToolSchema::try_from(&impl PortableToolEmbedding)` |
 | `ToolSet::add_retrieved_tool<T: ToolEmbedding>(&mut self, tool) -> Result<String, serde_json::Error>` | registers the tool plus its embedding descriptor; a context that does not serialize registers nothing |
 | `ToolSet::schemas(&self) -> Result<Vec<ToolSchema>, EmbedError>` | the embeddable forms of the retrievable registrations |
@@ -287,7 +287,7 @@ let agent = rig_agent::AgentBuilder::new(completion_model)
 
 ### Vector stores are tools
 
-Any `VectorStoreIndex` whose `Filter` is a `SearchFilter<Value = serde_json::Value>` that is also `DeserializeOwned + WasmCompatSend + WasmCompatSync` blanket-implements `rig_core::tool::PortableTool`:
+Any `VectorStoreIndex` whose `Filter` is a `SearchFilter<Value = serde_json::Value>` that is also `DeserializeOwned + WasmCompatSend + WasmCompatSync` blanket-implements `riglite::tool::PortableTool`:
 
 | `PortableTool` item | Value |
 |---------------------|-------|
@@ -309,7 +309,7 @@ So an index can be handed to a model as a tool without a wrapper: `AgentBuilder:
 
 ### Re-ranking
 
-Re-rank initial search results for better relevance. Dedicated re-ranking models score results more deeply than vector search alone, and rig models them as an operation (`rig_core::rerank`): `RerankRequest { query, documents }` → `RerankResponse { results: Vec<RerankResult { index, document, relevance_score }>, model, usage, provider, response_id, provider_request_id, raw }` on a `DynModel<operation::Rerank>`. An OpenAI-shaped client builds one with `client.rerank(model)`, and a model handler serves the family under `rerank:<label>`. Scores are response-local (the range is provider-specific; do not read them as probabilities or compare across responses).
+Re-rank initial search results for better relevance. Dedicated re-ranking models score results more deeply than vector search alone, and rig models them as an operation (`riglite::rerank`): `RerankRequest { query, documents }` → `RerankResponse { results: Vec<RerankResult { index, document, relevance_score }>, model, usage, provider, response_id, provider_request_id, raw }` on a `DynModel<operation::Rerank>`. An OpenAI-shaped client builds one with `client.rerank(model)`, and a model handler serves the family under `rerank:<label>`. Scores are response-local (the range is provider-specific; do not read them as probabilities or compare across responses).
 
 ### Hybrid search
 
@@ -329,10 +329,10 @@ RAG is a useful basis for agentic memory — store conversation summaries, user/
 
 | Module | Store | 0.44 status |
 |--------|-------|-------------|
-| `rig_core::vector_store::in_memory_store` | `InMemoryVectorStore` / `InMemoryVectorIndex` | ships in core, no external deps |
-| `rig_core::vector_store::lsh` | `LSH` / `LSHIndex` approximate candidates | ships in core |
-| `rig_core::vector_store::builder` | `InMemoryVectorStoreBuilder` | ships in core |
-| companions (`rig-lancedb`, `rig-qdrant`, `rig-mongodb`, `rig-neo4j`, `rig-postgres`, `rig-sqlite`, `rig-milvus`, `rig-scylladb`, `rig-s3vectors`, `rig-vectorize`, `rig-helixdb`) | LanceDB, Qdrant, MongoDB, Neo4j, PostgreSQL (pgvector), SQLite, Milvus, ScyllaDB, S3 Vectors, Cloudflare Vectorize, HelixDB | **republished for 0.44** (unlike 0.43), feature-gated on the `rig` facade; they are not vendored here, so take each crate's concrete API from its own docs — their contracts (`VectorStoreIndex` / `InsertDocuments` / `SearchFilter` / `DynamicSearchFilter`) live in `rig-core` |
+| `riglite::vector_store::in_memory_store` | `InMemoryVectorStore` / `InMemoryVectorIndex` | ships in core, no external deps |
+| `riglite::vector_store::lsh` | `LSH` / `LSHIndex` approximate candidates | ships in core |
+| `riglite::vector_store::builder` | `InMemoryVectorStoreBuilder` | ships in core |
+| companions (`rig-lancedb`, `rig-qdrant`, `rig-mongodb`, `rig-neo4j`, `rig-postgres`, `rig-sqlite`, `rig-milvus`, `rig-scylladb`, `rig-s3vectors`, `rig-vectorize`, `rig-helixdb`) | LanceDB, Qdrant, MongoDB, Neo4j, PostgreSQL (pgvector), SQLite, Milvus, ScyllaDB, S3 Vectors, Cloudflare Vectorize, HelixDB | **republished for 0.44** (unlike 0.43), feature-gated on the `rig` facade; they are not vendored here, so take each crate's concrete API from its own docs — their contracts (`VectorStoreIndex` / `InsertDocuments` / `SearchFilter` / `DynamicSearchFilter`) live in `riglite` |
 | `rig-fastembed` | fastembed text/image embedding models (embeddings, not a store) | republished for 0.44 |
 
 Setup per store: https://rig.rs/docs/integrations/vector_stores

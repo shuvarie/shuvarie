@@ -5,7 +5,7 @@ use ratatui::widgets::Paragraph;
 use termina::event::{KeyCode, KeyEvent};
 
 use super::utils::ctrl;
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, popup::centered_rect, theme};
 
 pub enum ConfirmQuitMessage {
     Confirm,

@@ -3,22 +3,16 @@ use ratatui::layout::Rect;
 use ratatui::prelude::*;
 use ratatui::style::Modifier;
 use ratatui::widgets::Paragraph;
-use termina::event::{KeyCode, KeyEvent};
-
-use crate::tui::utils::ctrl;
 
 use super::theme;
 
 #[derive(Debug, PartialEq)]
 pub enum SearchMessage {
     Input(char),
+    /// Bracketed-paste text, flattened to a single line and appended to the
+    /// query as one edit.
+    Paste(String),
     Backspace,
-    #[allow(dead_code)]
-    Clear,
-    #[allow(dead_code)]
-    Activate,
-    #[allow(dead_code)]
-    Deactivate,
 }
 
 pub fn filter_indices<F>(query: &str, count: usize, key: F) -> Vec<usize>
@@ -57,31 +51,17 @@ impl Search {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn map_event(&self, key: &KeyEvent) -> Option<SearchMessage> {
-        match key.code {
-            KeyCode::Backspace => Some(SearchMessage::Backspace),
-            KeyCode::Char(c) if !ctrl(key) => Some(SearchMessage::Input(c)),
-            _ => None,
-        }
-    }
-
     pub fn update(&mut self, msg: SearchMessage) {
         match msg {
             SearchMessage::Input(c) => {
                 self.query.push(c);
             }
+            SearchMessage::Paste(text) => {
+                self.query
+                    .push_str(&super::components::flatten_newlines(&text));
+            }
             SearchMessage::Backspace => {
                 self.query.pop();
-            }
-            SearchMessage::Clear => {
-                self.query.clear();
-            }
-            SearchMessage::Activate => {
-                self.active = true;
-            }
-            SearchMessage::Deactivate => {
-                self.active = false;
             }
         }
     }
@@ -213,7 +193,19 @@ mod tests {
     fn clear_resets_query() {
         let mut search = Search::new();
         search.query = "abc".into();
-        search.update(SearchMessage::Clear);
+        search.clear();
         assert_eq!(search.query, "");
+    }
+
+    #[test]
+    fn paste_appends_the_whole_text_as_one_edit() {
+        let mut search = Search::new();
+        search.update(SearchMessage::Paste("gpt-4o".to_string()));
+        assert_eq!(search.query, "gpt-4o");
+
+        // A multi-line paste keeps every character, flattened onto the query
+        // row instead of dropping all but the last one.
+        search.update(SearchMessage::Paste("\nclaude\r\n3".to_string()));
+        assert_eq!(search.query, "gpt-4o claude 3");
     }
 }

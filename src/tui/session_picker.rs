@@ -1,14 +1,24 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use shuvarie_core::SessionSummary;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
 
-use super::list::{render_list_item, render_list_item_dim, scroll_offset_for};
+use super::list::{self, render_list_item, render_list_item_dim, scroll_offset_for};
 use super::search::{Search, SearchMessage};
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, theme};
+
+/// The dialog's share of the frame: `(x%, y%)`.
+const POPUP_PERCENT: (u16, u16) = (64, 36);
+/// Rows outside the list: the query row and the hint bar.
+const FIXED_ROWS: u16 = 2;
+
+/// The height of the session list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, POPUP_PERCENT, FIXED_ROWS)
+}
 
 pub enum SessionPickerMessage {
     Search(SearchMessage),
@@ -246,7 +256,7 @@ impl SessionPicker {
         if !self.open {
             return;
         }
-        let popup = centered_rect(64, 36, area);
+        let popup = popup::centered_rect(POPUP_PERCENT.0, POPUP_PERCENT.1, area);
         popup::dialog(frame, popup, "Sessions", dimmed, |inner, buf| {
             let [query_area, list_area, hint_area] =
                 Layout::vertical([Length(1), Min(0), Length(1)]).areas(inner);
@@ -263,19 +273,13 @@ impl SessionPicker {
                 Paragraph::new(Span::raw("  no matching session").fg(theme::text_muted()))
                     .render(list_area, buf);
             } else {
-                let offset = scroll_offset_for(
+                list::render_window(
+                    buf,
+                    list_area,
+                    &self.matches,
                     self.selected,
                     self.offset,
-                    list_area.height as usize,
-                    self.matches.len(),
-                );
-                let visible: Vec<ListItem> = self
-                    .matches
-                    .iter()
-                    .enumerate()
-                    .skip(offset)
-                    .take(list_area.height as usize)
-                    .map(|(idx, session)| {
+                    |session, is_selected| {
                         let s = &self.sessions[*session];
                         let marker = theme::active_marker(Some(s.id) == self.active_id);
                         if s.in_use {
@@ -284,17 +288,16 @@ impl SessionPicker {
                                     "{marker}{} · {} msgs · used elsewhere",
                                     s.title, s.message_count
                                 ),
-                                idx == self.selected,
+                                is_selected,
                             )
                         } else {
                             render_list_item(
                                 format!("{marker}{} · {} msgs", s.title, s.message_count),
-                                idx == self.selected,
+                                is_selected,
                             )
                         }
-                    })
-                    .collect();
-                Widget::render(List::new(visible), list_area, buf);
+                    },
+                );
             }
 
             let locked_selected = self.selected_session().is_some_and(|s| s.in_use);
@@ -417,7 +420,7 @@ mod tests {
         );
 
         // A query that drops it falls back to the best match.
-        picker.update(SessionPickerMessage::Search(SearchMessage::Clear));
+        picker.search.clear();
         type_query(&mut picker, "b");
         assert_eq!(visible_titles(&picker), vec!["beta"]);
         assert_eq!(

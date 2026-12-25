@@ -256,7 +256,11 @@ async fn duplicate_decision_names_in_one_request_are_refused() {
 #[test]
 fn a_long_provider_body_is_truncated_on_a_character_boundary() {
     let text = "é".repeat(600);
-    let cut = truncate(&text, 512);
+    let cut = shuvarie_types::text::truncate_bytes(&text, 512);
     assert!(cut.ends_with('…'));
-    assert_eq!(cut.chars().count(), 512 / 2 + 1);
+    assert!(
+        cut.len() <= 512,
+        "the cut fits its byte budget: {}",
+        cut.len()
+    );
 }

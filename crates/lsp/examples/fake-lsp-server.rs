@@ -7,7 +7,7 @@
 //! `--wait-for PATH` blocks the publish until `PATH` exists (lets a test hold
 //! a server's diagnostics open while it exercises the edit tool around it).
 //!
-//! Run standalone: `cargo run -p shuvarie-lsp --example fake-lsp-server`.
+//! Run standalone: `cargo run -p shuvarie-lsp --features test-util --bin fake-lsp-server`.
 
 use std::io::{self, BufRead, BufReader, Write};
 

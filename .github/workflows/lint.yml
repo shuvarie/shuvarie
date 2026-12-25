@@ -20,8 +20,13 @@ jobs:
       with:
         submodules: true
     - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt
+    - name: Check format
+      run: cargo fmt --all --check
+
     - name: Lint
-      run: cargo clippy --workspace
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
     - name: Run tests
-      run: cargo test --workspace -q
+      run: cargo test --workspace --locked -q

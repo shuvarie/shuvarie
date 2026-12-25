@@ -665,13 +665,23 @@ impl Tool for ApplyPatch {
             }
 
             let mut changed: Vec<(std::path::PathBuf, String)> = Vec::new();
+            // The files this patch removes or moves away from: the LSP
+            // servers have to be told to close them too, or their diagnostics
+            // would linger.
+            let mut removed: Vec<std::path::PathBuf> = Vec::new();
             for planned in &planned {
                 let (notify_path, notify_content) = match planned {
                     Planned::Add { path, content } | Planned::Update { path, content } => {
                         (path.clone(), Some(content.clone()))
                     }
-                    Planned::Move { to, content, .. } => (to.clone(), Some(content.clone())),
-                    Planned::Delete { .. } => continue,
+                    Planned::Move { from, to, content } => {
+                        removed.push(std::path::PathBuf::from(from));
+                        (to.clone(), Some(content.clone()))
+                    }
+                    Planned::Delete { path } => {
+                        removed.push(std::path::PathBuf::from(path));
+                        continue;
+                    }
                 };
                 changed.push((
                     std::path::PathBuf::from(&notify_path),
@@ -700,6 +710,11 @@ impl Tool for ApplyPatch {
                     crate::lsp_manager::diagnostics_after_changes(lsp, &files, on_wait).await
                 {
                     output.push_str(&diagnostics);
+                }
+                if !removed.is_empty() {
+                    let paths: Vec<&std::path::Path> =
+                        removed.iter().map(|p| p.as_path()).collect();
+                    crate::lsp_manager::close_files(lsp, &paths).await;
                 }
             }
             let _ = ctx.insert_result(file_change);

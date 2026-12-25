@@ -1,5 +1,8 @@
 # Context stability across interruption, resume, and retry
 
+> File references in this document are module-level. Line numbers drift
+> and were dropped; grep the module for the symbol named beside them.
+
 A turn is only as good as the conversation the model is shown when it is
 re-issued. Today that conversation is **reconstructed** from storage after every
 cut: `Session::from_stored` rebuilds the active path, `replay_tool_activity`
@@ -45,14 +48,14 @@ core turn ──► ProviderClient::stream ──► AgentBuilder + hooks ──
 - `crates/llm/src/provider.rs` builds the request (`stream`, `stream_via`,
   `agent_with_tools`), installs `ContextHook` + `FileChangeHook`, and maps Rig's
   items (`map_agent_stream`).
-- `crates/core/src/core_task.rs` consumes `StreamItem`s in
+- `crates/core/src/core_task/` consumes `StreamItem`s in
   `stream_stream_to_events`, keeping a `TurnState` as the de-facto checkpoint and
   persisting at four points: `Done` (commit), `Error`
   (`persist_stream_error`), `Overflow` (`persist_stream_error` + compaction),
   and a cut (`persist_interrupted_turn`).
 - `crates/core/src/session.rs` reconstructs the request from the stored tree:
   `last_turn_resume`, `resume_continuation`, `replay_tool_activity`.
-- `crates/core/src/core_task.rs::resume_last_turn` reloads from the store and
+- `crates/core/src/core_task/ctx.rs` (`resume_last_turn`) reloads from the store and
   re-sends.
 
 The reconstruction is the stability mechanism. The gaps below are where the
@@ -66,13 +69,13 @@ inconsistent but recoverable; **S3** = cosmetic or deliberate trade-off.
 
 | # | Failure | Evidence | Severity |
 | --- | --- | --- | --- |
-| 1 | **Quit mid-turn loses the partial.** `cmd_rx` closing breaks the run loop without cutting the stream; the TUI drops `cmd_tx` and exits. The spawned task is dropped, no `persist_interrupted_turn` runs. | `core_task.rs:520-525`, `src/main.rs:124-126` | S1 |
-| 2 | **Cancel can abort the commit.** `Done` sets `done`, the loop keeps draining stragglers, then the commit (`store.update_message` / `append_assistant_message`) runs inside the abortable task. `CancelStream` in that window calls `abort()` and the finished reply is discarded. | `core_task.rs:4409-4540`, `cut_running_stream` `3588-3619` | S1 |
-| 3 | **Cancel can abort compaction mid-splice.** The overflow branch appends the summary, reparents the first tail message, then points the leaf back — three awaits inside the abortable task. An abort between them leaves the tail detached from the active path (recent messages vanish from every later request). | `core_task.rs:4351-4374`, `compact_active_path` `2573-2587` | S1 |
-| 4 | **Retryable failure used to drop in-flight tool calls.** The persisted half is fixed (`persist_stream_error` now writes a killed record, like `persist_interrupted_turn`), so the reloaded transcript and the retried model keep the call. The live TUI still drops the block on `AttemptCut` while a reload shows it — a view divergence, not a context one. | `persist_stream_error` vs `persist_interrupted_turn` `4712-4867`; TUI intent in `chat.rs:5438-5482` | S3 |
+| 1 | **Quit mid-turn loses the partial.** `cmd_rx` closing breaks the run loop without cutting the stream; the TUI drops `cmd_tx` and exits. The spawned task is dropped, no `persist_interrupted_turn` runs. | `core_task/`, `src/main.rs` | S1 |
+| 2 | **Cancel can abort the commit.** `Done` sets `done`, the loop keeps draining stragglers, then the commit (`store.update_message` / `append_assistant_message`) runs inside the abortable task. `CancelStream` in that window calls `abort()` and the finished reply is discarded. | `core_task/`, `cut_running_stream` `3588-3619` | S1 |
+| 3 | **Cancel can abort compaction mid-splice.** The overflow branch appends the summary, reparents the first tail message, then points the leaf back — three awaits inside the abortable task. An abort between them leaves the tail detached from the active path (recent messages vanish from every later request). | `core_task/`, `compact_active_path` `2573-2587` | S1 |
+| 4 | **Retryable failure used to drop in-flight tool calls.** The persisted half is fixed (`persist_stream_error` now writes a killed record, like `persist_interrupted_turn`), so the reloaded transcript and the retried model keep the call. The live TUI still drops the block on `AttemptCut` while a reload shows it — a view divergence, not a context one. | `persist_stream_error` vs `persist_interrupted_turn` `4712-4867`; TUI intent in `chat.rs` | S3 |
 | 5 | **Overflow prefill used to be persisted as a second row.** `resume_request` set `continuation` only for `TurnRetry`, so an `Overflow` auto-continue re-sent the partial as an assistant prefill but wrote a fresh assistant row — two consecutive assistant messages and a sentence split across them. Fixed: `ResumePlan::of` derives the continuation for every resume, and the mode only decides whether the pane reloads. | `ResumePlan::of` in `session.rs`, `resume_last_turn` | closed |
 | 6 | **Abort-based cancel raced persistence.** `cut_running_stream` called `abort()` and immediately read `TurnState`, while the aborted task could still be between awaits mutating the store. Fixed twice over: a user cancel now asks the run to stop at a hook boundary (`FlowControl::cancel`) and only falls back to `abort()` after a grace, and `TurnState::finishing` keeps even that fallback away from a terminal sequence. | `flow.rs`, `cut_running_stream`, `TurnState::finishing` | closed |
-| 7 | **Interrupted worker calls used to be unrecorded.** `WorkerStart` never entered `TurnState.pending_tools` and never created the reply row, so a cut mid-worker wrote no killed record; the live TUI showed it killed, a reload did not. Fixed: `WorkerStart` mirrors `ToolStart` (row + pending call), and `WorkerResult` clears it. | `core_task.rs` `WorkerStart`/`WorkerResult` | closed |
+| 7 | **Interrupted worker calls used to be unrecorded.** `WorkerStart` never entered `TurnState.pending_tools` and never created the reply row, so a cut mid-worker wrote no killed record; the live TUI showed it killed, a reload did not. Fixed: `WorkerStart` mirrors `ToolStart` (row + pending call), and `WorkerResult` clears it. | `core_task/` `WorkerStart`/`WorkerResult` | closed |
 | 8 | **Hard crash loses the un-checkpointed tail.** Text and reasoning are written only at `Done`/`Error`/cut; a tool-start creates an empty row. SIGKILL or power loss loses every delta since the last of those. | `ensure_assistant_row` `4599-4640`, delta arms `3886-3948` | S2 |
 | 9 | **Resume replaces the in-memory session wholesale.** `resume_last_turn` does `*s.lock() = loaded`, discarding live `last_usage`, `announced_scene` changes, and any state written after the load. Mostly benign because the DB should be ahead, but it is nondeterministic when it is not. | `resume_last_turn` `3458` | S3 |
 | 10 | **A "progressed" failure resets the retry chain.** An attempt that streams one token then dies starts a fresh budget every time; a provider that dies just after first byte retries forever. | `RetryableFailure` `1784-1824`, `shows_progress` `198-212` | S3 |
@@ -283,12 +286,12 @@ turns three S1 windows into impossible states, and it gives Phase 1 a clean
 ## Open questions
 
 - **Does a retry show a killed tool block, or drop it?** The TUI currently drops
-  it (`chat.rs:5438-5482`); the model needs to know a side-effecting call may
+  it (`chat.rs`); the model needs to know a side-effecting call may
   have run. Recommendation: keep the TUI's drop for the *live* attempt, but
   persist the call as killed so a reload and the retried model both see it.
 - **Should a user cancel during a retry wait resurrect the error?** Today
   `CancelStream` while `pending_retry` re-emits the original `StreamError`
-  (`core_task.rs:946-952`). With a ledger, the cancelled retry is a normal
+  (`core_task/`). With a ledger, the cancelled retry is a normal
   interrupted turn and need not surface an error.
 - **Does the ledger replace `Session.messages`, or project onto it?** Start by
   projecting (one-way ledger → `Session` and the store) so the TUI and the tree

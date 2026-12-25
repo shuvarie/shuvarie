@@ -1072,7 +1072,7 @@ impl AddProviderForm {
     }
 
     fn view_select(&self, frame: &mut Frame<'_>, area: Rect, dimmed: bool, fullscreen: bool) {
-        let popup = dialog_rect(area, fullscreen, 50, 55);
+        let popup = super::popup::dialog_rect(area, fullscreen, POPUP_PERCENT.0, POPUP_PERCENT.1);
         let title = if fullscreen {
             "Add your first provider"
         } else {
@@ -1155,7 +1155,7 @@ impl AddProviderForm {
     }
 
     fn view_kind_list(&self, frame: &mut Frame<'_>, area: Rect, dimmed: bool, fullscreen: bool) {
-        let popup = dialog_rect(area, fullscreen, 50, 55);
+        let popup = super::popup::dialog_rect(area, fullscreen, POPUP_PERCENT.0, POPUP_PERCENT.1);
         popup::dialog(frame, popup, "Provider Type", dimmed, |inner, buf| {
             let [list_area, hint_area] = Layout::vertical([Min(0), Length(1)]).areas(inner);
 
@@ -1190,7 +1190,8 @@ impl AddProviderForm {
     }
 
     fn view_details(&self, frame: &mut Frame<'_>, area: Rect, dimmed: bool, fullscreen: bool) {
-        let popup = dialog_rect(area, fullscreen, 60, 55);
+        let popup =
+            super::popup::dialog_rect(area, fullscreen, DETAILS_PERCENT.0, DETAILS_PERCENT.1);
         let title = match &self.origin {
             Some(provider) => format!("Configure Provider — {}", provider.name),
             None => "Add Custom Provider".to_string(),
@@ -1279,33 +1280,22 @@ impl AddProviderForm {
     }
 }
 
-/// The rect a dialog paints into: `centered_rect` for the ordinary popup, the
-/// viewport inset by a small margin when the dialog is one fullscreen page of
-/// the onboarding flow.
-pub fn dialog_rect(area: Rect, fullscreen: bool, percent_x: u16, percent_y: u16) -> Rect {
-    if fullscreen {
-        fullscreen_rect(area)
-    } else {
-        centered_rect(percent_x, percent_y, area)
-    }
-}
+/// The add-provider dialog's rect share of the frame (the select and
+/// transport-picker stages).
+const POPUP_PERCENT: (u16, u16) = (50, 55);
+/// The details form's rect share: wider, to hold the field values.
+const DETAILS_PERCENT: (u16, u16) = (60, 55);
 
-/// The rect an onboarding page fills: the whole viewport, inset by a small
-/// margin so a fullscreen dialog keeps a border's worth of room from the
-/// terminal's edges.
-pub fn fullscreen_rect(area: Rect) -> Rect {
-    area.inner(Margin {
-        vertical: 1,
-        horizontal: 2,
-    })
-}
-
-pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let pop_w = area.width * percent_x / 100;
-    let pop_h = area.height * percent_y / 100;
-    let x = area.x + (area.width.saturating_sub(pop_w)) / 2;
-    let y = area.y + (area.height.saturating_sub(pop_h)) / 2;
-    Rect::new(x, y, pop_w, pop_h)
+/// How many rows the dialog spends outside its list, per stage: the select
+/// stage a search input and a hint bar, the transport picker only the hint
+/// bar, and the details form paints no list at all.
+pub fn list_height(area: Rect, stage: AddProviderStage, fullscreen: bool) -> Option<u16> {
+    let fixed_rows = match stage {
+        AddProviderStage::Select => 2,
+        AddProviderStage::KindList => 1,
+        AddProviderStage::Details => return None,
+    };
+    super::popup::list_height(area, fullscreen, POPUP_PERCENT, fixed_rows)
 }
 
 #[cfg(test)]

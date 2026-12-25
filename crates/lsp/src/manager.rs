@@ -399,6 +399,10 @@ impl LspManager {
         }
     }
 
+    /// Tell the server serving `path` that the file is gone: close the
+    /// document (only when the server was shown it) and drop whatever
+    /// diagnostics were published for it, queueing an empty update so the
+    /// consumers clear the path too.
     pub async fn on_file_close(&mut self, path: &Path) {
         if !self.enabled {
             return;
@@ -411,6 +415,19 @@ impl LspManager {
         };
         if let Some(uri) = self.file_url(path) {
             server.did_close(&uri).await;
+        }
+        let key = self.diagnostics_key(path);
+        let mut dropped = false;
+        for published in self.diagnostics.values_mut() {
+            if published.remove(&key).is_some() {
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.pending_updates.push(DiagnosticUpdate {
+                path: key,
+                diagnostics: Vec::new(),
+            });
         }
     }
 
@@ -632,91 +649,6 @@ mod tests {
         // Pumping with nothing queued leaves the queue empty.
         manager.pump_diagnostics().await;
         assert!(manager.take_updates().is_empty());
-    }
-
-    /// The fake server example built by `cargo test --all-targets`; a missing
-    /// path (unusual profile or target layout) skips the test instead of
-    /// failing it.
-    fn fake_server() -> Option<String> {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/debug/examples/fake-lsp-server"
-        );
-        std::path::Path::new(path)
-            .exists()
-            .then(|| path.to_string())
-    }
-
-    async fn wait_for_epoch(manager: &mut LspManager, key: &str, after: u64) {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            manager.pump_diagnostics().await;
-            if manager.publish_epoch(key) > after {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "no diagnostics published for {key}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-
-    /// An edited file is opened with the server (a server says nothing about
-    /// a document it has never been shown) and the publish comes back through
-    /// the manager's pump, moving the epoch a waiting edit polls.
-    #[tokio::test]
-    async fn on_file_change_opens_the_document_and_publishes_diagnostics() {
-        let Some(bin) = fake_server() else {
-            // The example binary is built by `cargo test --all-targets`;
-            // without it there is nothing to spawn.
-            return;
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().canonicalize().expect("canonical root");
-        let mut specs = BTreeMap::new();
-        specs.insert(
-            "fake".to_string(),
-            LspServerSpec {
-                command: vec![bin],
-                extensions: vec![".fake".into()],
-                auto_start: true,
-                root_markers: Vec::new(),
-            },
-        );
-        let mut manager = LspManager::new(root.clone(), true, specs);
-        std::fs::write(root.join("a.fake"), "BROKEN\n").expect("write file");
-
-        // The server is auto-started by the first change, so it is not warm
-        // yet: a publish may be a whole workspace indexing away.
-        assert!(
-            matches!(
-                manager
-                    .on_file_change(Path::new("a.fake"), "clean\nBROKEN\n")
-                    .await,
-                FileChangeOutcome::Warming
-            ),
-            "a freshly started server is still warming"
-        );
-        let key = manager.diagnostics_key(Path::new("a.fake"));
-        assert_eq!(key, "a.fake", "keyed relative to the workspace root");
-        wait_for_epoch(&mut manager, &key, 0).await;
-        let diags = manager.diagnostics_for(&key);
-        assert_eq!(diags.len(), 1, "{diags:?}");
-        assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
-        assert_eq!(diags[0].line, 2, "one-based line of the BROKEN line");
-        assert_eq!(diags[0].message, "found BROKEN");
-
-        // A clean rewrite republishes an empty set: the epoch moves and the
-        // file drops out of the map. The server has published, so it is warm
-        // and the next edit can expect its own publish promptly.
-        assert_eq!(
-            manager.on_file_change(Path::new("a.fake"), "clean\n").await,
-            FileChangeOutcome::Notified,
-            "a server that has published is warm"
-        );
-        wait_for_epoch(&mut manager, &key, 1).await;
-        assert!(manager.diagnostics_for(&key).is_empty());
     }
 
     /// No server serves the file when LSP is off: `on_file_change` reports it

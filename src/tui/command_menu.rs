@@ -1,14 +1,24 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{ListItem, Paragraph};
+use ratatui::widgets::Paragraph;
 use termina::event::{KeyCode, KeyEvent};
 
 use crate::tui::utils::ctrl;
 
 use super::commands::{CommandAction, CommandEntry, CommandRef, default_commands};
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
 use super::search::{Search, SearchMessage};
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, theme};
+
+/// The dialog's share of the frame: `(x%, y%)`.
+const POPUP_PERCENT: (u16, u16) = (60, 40);
+/// Rows outside the list: the search input and the hint bar.
+const FIXED_ROWS: u16 = 2;
+
+/// The height of the command list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, POPUP_PERCENT, FIXED_ROWS)
+}
 
 pub enum CommandMenuMessage {
     Search(SearchMessage),
@@ -180,35 +190,28 @@ impl CommandMenu {
         if !self.open {
             return;
         }
-        let popup = centered_rect(60, 40, area);
+        let popup = popup::centered_rect(POPUP_PERCENT.0, POPUP_PERCENT.1, area);
         popup::dialog(frame, popup, "Command Menu", dimmed, |inner, buf| {
             let [input_area, list_area, hint_area] =
                 Layout::vertical([Length(1), Min(0), Length(1)]).areas(inner);
 
             self.search.view(buf, input_area, "Type to search commands");
 
-            let offset = scroll_offset_for(
+            list::render_window(
+                buf,
+                list_area,
+                &self.filtered,
                 self.selected,
                 self.offset,
-                list_area.height as usize,
-                self.filtered.len(),
-            );
-            let visible: Vec<ListItem> = self
-                .filtered
-                .iter()
-                .enumerate()
-                .skip(offset)
-                .take(list_area.height as usize)
-                .map(|(idx, &i)| {
+                |&i, is_selected| {
                     let cmd = &self.commands[i];
                     let line = Line::from(vec![
                         Span::raw(format!("{:<20} ", cmd.name)).fg(theme::text()),
                         Span::raw(cmd.description.to_string()).fg(theme::text_muted()),
                     ]);
-                    render_list_item_line(line, idx == self.selected)
-                })
-                .collect();
-            Widget::render(ratatui::widgets::List::new(visible), list_area, buf);
+                    render_list_item_line(line, is_selected)
+                },
+            );
 
             Paragraph::new(theme::help_line(&[
                 ("Enter", "run"),

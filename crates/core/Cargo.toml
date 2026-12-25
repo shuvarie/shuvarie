@@ -18,7 +18,6 @@ globset.workspace = true
 html-to-markdown-rs = { version = "4", default-features = false }
 ignore.workspace = true
 image.workspace = true
-sha2.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["brotli", "deflate", "gzip", "zstd"] }
 serde.workspace = true
@@ -31,25 +30,26 @@ shuvarie-decision.workspace = true
 shuvarie-doc.workspace = true
 shuvarie-llm.workspace = true
 shuvarie-lsp.workspace = true
+shuvarie-types.workspace = true
 shuvarie-mcp.workspace = true
 similar = { version = "3", features = ["inline", "unicode"] }
 tempfile.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "process", "time"] }
 uuid.workspace = true
 yaml_serde.workspace = true
 base64.workspace = true
 chrono.workspace = true
 
+[features]
+# Compiles the manual harnesses that need a real external tool (the GPG
+# loopback smoke test); off so a normal test run does not carry them.
+smoke = []
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-base64.workspace = true
 http.workspace = true
 httpmock = "0.9"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 jiff.workspace = true
-shuvarie-lsp.workspace = true
 shuvarie-mcp = { workspace = true, features = ["test-util"] }
-tokio.workspace = true

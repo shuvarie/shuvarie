@@ -161,6 +161,23 @@ mod tests {
         script.to_string_lossy().into_owned()
     }
 
+    /// Runs `convert_container_with` for a legacy document, retrying while the
+    /// freshly written script is refused with `ETXTBSY`: this thread holds no
+    /// write fd by then, but a sibling test's `fork()` can still have inherited
+    /// one for the moment it takes that child to `exec`. The race is with other
+    /// tests' forks, so only the test needs the retry.
+    fn convert(program: &str, bytes: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        for _ in 0..100 {
+            match convert_container_with(program, SourceFormat::LegacyDoc, bytes, timeout) {
+                Err(error) if error.contains("Text file busy") => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+        convert_container_with(program, SourceFormat::LegacyDoc, bytes, timeout)
+    }
+
     /// A fake `${program} --headless --convert-to docx --outdir OUT IN`
     /// invocation: our converter passes the outdir as the 6th argument; the
     /// fake copies a real docx fixture there as `document.docx`.
@@ -175,13 +192,8 @@ mod tests {
     fn legacy_doc_converts_through_a_program() {
         let dir = tempfile::tempdir().unwrap();
         let program = fake_converter(dir.path());
-        let converted = convert_container_with(
-            &program,
-            SourceFormat::LegacyDoc,
-            b"raw legacy bytes",
-            TIMEOUT,
-        )
-        .expect("conversion succeeds");
+        let converted =
+            convert(&program, b"raw legacy bytes", TIMEOUT).expect("conversion succeeds");
         assert_eq!(
             &converted,
             include_bytes!("../tests/fixtures/report.docx").as_slice()
@@ -195,8 +207,7 @@ mod tests {
             dir.path(),
             "echo 'Error: source file is invalid' >&2\nexit 1\n",
         );
-        let error = convert_container_with(&program, SourceFormat::LegacyDoc, b"bytes", TIMEOUT)
-            .expect_err("conversion fails");
+        let error = convert(&program, b"bytes", TIMEOUT).expect_err("conversion fails");
         assert!(error.contains("source file is invalid"), "error: {error}");
     }
 
@@ -204,8 +215,7 @@ mod tests {
     fn a_missing_output_file_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "exit 0");
-        let error = convert_container_with(&program, SourceFormat::LegacyDoc, b"bytes", TIMEOUT)
-            .expect_err("no output");
+        let error = convert(&program, b"bytes", TIMEOUT).expect_err("no output");
         assert!(error.contains("produced no docx"), "error: {error}");
     }
 
@@ -213,13 +223,7 @@ mod tests {
     fn a_slow_program_hits_the_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "sleep 10");
-        let error = convert_container_with(
-            &program,
-            SourceFormat::LegacyDoc,
-            b"bytes",
-            Duration::from_millis(300),
-        )
-        .expect_err("times out");
+        let error = convert(&program, b"bytes", Duration::from_millis(300)).expect_err("times out");
         assert!(error.contains("timed out after 0s"), "error: {error}");
     }
 

@@ -29,6 +29,7 @@ use shuvarie_llm::file_change::PatchFileKind;
 use std::path::Path;
 
 use crate::tool_record::ToolRecord;
+use shuvarie_types::text::char_prefix;
 
 mod transcript;
 
@@ -788,7 +789,7 @@ fn serialize_head_with(
             continue;
         }
         out.push_str(&format!("### {role}\n"));
-        let content = truncate(&m.content, body_cap);
+        let content = char_prefix(&m.content, body_cap);
         out.push_str(content);
         if !content.ends_with('\n') {
             out.push('\n');
@@ -820,11 +821,11 @@ fn push_tool_activity(out: &mut String, record: &ToolRecord, body_cap: usize) {
         None => record.name.clone(),
     };
     let status = if record.ok { "ok" } else { "failed" };
-    let args = truncate(&record.args_json, TOOL_ARGS_MAX_CHARS);
+    let args = char_prefix(&record.args_json, TOOL_ARGS_MAX_CHARS);
     out.push_str(&format!("[{name} {status}] {args}\n"));
     let output = record.output.trim();
     if !output.is_empty() {
-        out.push_str(truncate(output, body_cap));
+        out.push_str(char_prefix(output, body_cap));
         out.push('\n');
     }
 }
@@ -899,19 +900,6 @@ fn push_unique(list: &mut Vec<String>, path: String) {
     if !list.contains(&path) {
         list.push(path);
     }
-}
-
-fn truncate(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let boundary = s
-        .char_indices()
-        .take(max)
-        .last()
-        .map(|(i, c)| i + c.len_utf8())
-        .unwrap_or(max);
-    &s[..boundary]
 }
 
 /// The transcript a summarizer is asked to read, cut to the window's region

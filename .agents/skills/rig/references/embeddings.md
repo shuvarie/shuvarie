@@ -2,17 +2,17 @@
 
 An embedding is a vector representation of data — usually text — where semantically similar items map to nearby points. Rig's embeddings system turns your data into vectors so you can power semantic search, similarity comparison, and RAG.
 
-Official docs: https://rig.rs/docs/concepts/embeddings · API: https://docs.rs/rig-core/latest/rig_core/embeddings/index.html
+Official docs: https://rig.rs/docs/concepts/embeddings · API: `vendor/riglite/src/embeddings/`
 
 An `Embedding` is an input identifier plus its vector: `document: String` and `vec: Vec<f64>` (still `f64` — not `f32`). Its `PartialEq` compares **only** `document`, so two vectors compare equal whenever they name the same input.
 
 ## Minimal example
 
-An embedding model is a **`Model<Embeddings>`** — a client builds one with `.embedding(id, ndims)`. `Embeddings` is the OpenAI-shaped wire; behind it the driver runs the operation `rig_core::operation::Embedding`. Embed text (`String`, which implements `Embed`) values with `EmbeddingsBuilder`:
+An embedding model is a **`Model<Embeddings>`** — a client builds one with `.embedding(id, ndims)`. `Embeddings` is the OpenAI-shaped wire; behind it the driver runs the operation `riglite::operation::Embedding`. Embed text (`String`, which implements `Embed`) values with `EmbeddingsBuilder`:
 
 ```rust
-use rig_core::embeddings::EmbeddingsBuilder;
-use rig_core::providers::openai::OpenAI;
+use riglite::embeddings::EmbeddingsBuilder;
+use riglite::providers::openai::OpenAI;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -49,7 +49,7 @@ A type implements `Embed` to be embedded. Derive it (the `derive` feature, defau
 **Derive macro** — mark each field to embed with the bare `#[embed]` attribute:
 
 ```rust
-use rig_core::Embed;
+use riglite::Embed;
 
 #[derive(Embed)]
 struct Foo {
@@ -67,7 +67,7 @@ struct Foo {
 **Manual impl** — push each text fragment through a `TextEmbedder`:
 
 ```rust
-use rig_core::embeddings::{Embed, EmbedError, TextEmbedder};
+use riglite::embeddings::{Embed, EmbedError, TextEmbedder};
 
 struct WordDefinition { id: i32, word: String, definition: String }
 
@@ -92,8 +92,8 @@ impl Embed for WordDefinition {
 `.documents(iter)` batches `Embed` values — the builder chunks by the model's `capabilities().max_documents` and runs up to `1024 / max_documents` batches concurrently, then re-assembles slots so both document order and each document's text order survive out-of-order completion:
 
 ```rust
-use rig_core::embeddings::EmbeddingsBuilder;
-use rig_core::providers::openai::OpenAI;
+use riglite::embeddings::EmbeddingsBuilder;
+use riglite::providers::openai::OpenAI;
 
 let documents = vec![
     Foo { id: 1, name: "Rig".to_string() },
@@ -112,7 +112,7 @@ let embeddings = EmbeddingsBuilder::new(model)
 
 ## Normalized replies
 
-Every embedding wire — text or image — decodes into the *same* type, `rig_core::embeddings::EmbeddingResponse`:
+Every embedding wire — text or image — decodes into the *same* type, `riglite::embeddings::EmbeddingResponse`:
 
 | Field | Type | Notes |
 |-------|------|-------|
@@ -137,7 +137,7 @@ How a reply gets there:
 `build()` hands back exactly what a store's `InsertDocuments` wants — `Vec<(Doc, Vec<Embedding>)>`:
 
 ```rust
-use rig_core::vector_store::InsertDocuments;
+use riglite::vector_store::InsertDocuments;
 
 qdrant.insert_documents(embeddings).await?;
 ```
@@ -146,7 +146,7 @@ qdrant.insert_documents(embeddings).await?;
 
 ## Tool RAG: `ToolSchema`
 
-`rig_core::embeddings::ToolSchema` is what makes a tool retrievable by embedding: `{ name: String, context: serde_json::Value, embedding_docs: Vec<String> }`, built with `ToolSchema::try_from(tool)` from any `&T where T: PortableToolEmbedding` (which supplies `embedding_docs()`, `context()` and `init()`). `ToolSchema` implements `Embed` by appending every `embedding_docs` entry, so a `Vec<ToolSchema>` embeds straight through `EmbeddingsBuilder`; the serialized `context` is what reconstructs the tool afterwards. A tool handler's descriptor carries the same data as `FamilyDescriptor::Tool { embedding: Some(ToolEmbeddingDescriptor { context, embedding_docs }) }`, which is what an agent's own retrieval query is answered from. See `tools.md` for tool authoring/dispatch and `rag-and-vector-stores.md` for the index side.
+`riglite::embeddings::ToolSchema` is what makes a tool retrievable by embedding: `{ name: String, context: serde_json::Value, embedding_docs: Vec<String> }`, built with `ToolSchema::try_from(tool)` from any `&T where T: PortableToolEmbedding` (which supplies `embedding_docs()`, `context()` and `init()`). `ToolSchema` implements `Embed` by appending every `embedding_docs` entry, so a `Vec<ToolSchema>` embeds straight through `EmbeddingsBuilder`; the serialized `context` is what reconstructs the tool afterwards. A tool handler's descriptor carries the same data as `FamilyDescriptor::Tool { embedding: Some(ToolEmbeddingDescriptor { context, embedding_docs }) }`, which is what an agent's own retrieval query is answered from. See `tools.md` for tool authoring/dispatch and `rag-and-vector-stores.md` for the index side.
 
 ## Best practices
 

@@ -77,16 +77,16 @@ impl InputBuffer {
         }
     }
 
+    fn clear_anchor(&self) {
+        self.sel_anchor.set(None);
+    }
+
     pub fn clear(&mut self) {
         self.value.clear();
         self.cursor = 0;
         self.scroll_offset.set(0);
         self.sel_anchor.set(None);
         self.pastes.clear();
-    }
-
-    fn clear_anchor(&self) {
-        self.sel_anchor.set(None);
     }
 
     /// Anchor a selection at the current cursor unless one is already
@@ -398,11 +398,6 @@ impl InputBuffer {
         self.cursor_row_col(width).0 == self.rows(width).len() - 1
     }
 
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.value.is_empty()
-    }
-
     pub fn set(&mut self, s: &str) {
         self.value = s.to_string();
         self.cursor = self.value.len();
@@ -707,11 +702,6 @@ pub struct TextArea {
 }
 
 impl TextArea {
-    #[allow(dead_code)]
-    pub fn new(placeholder: &'static str) -> Self {
-        Self::with_max_height(placeholder, 8)
-    }
-
     pub fn with_max_height(placeholder: &'static str, max_height: u16) -> Self {
         Self {
             buffer: InputBuffer::new(),
@@ -1038,21 +1028,6 @@ impl TextArea {
         self.buffer.value.is_empty()
     }
 
-    #[allow(dead_code)]
-    pub fn value(&self) -> &str {
-        &self.buffer.value
-    }
-
-    #[allow(dead_code)]
-    pub fn clear(&mut self) {
-        self.buffer.clear();
-    }
-
-    #[allow(dead_code)]
-    pub fn set(&mut self, s: &str) {
-        self.buffer.set(s);
-    }
-
     /// Paints from the state [`TextAreaMessage::SetFocused`] and
     /// [`TextAreaMessage::SetBashMode`] push in. Bash mode recolors the buffer
     /// text, since a submit runs the prompt as a local shell command; unfocused,
@@ -1376,7 +1351,7 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
 
         let mut area = TextArea::with_max_height("p", 8);
-        area.set("hi");
+        area.buffer.set("hi");
         area.update(TextAreaMessage::SetFocused(true));
         for (bash_mode, text_color) in [(false, theme::text()), (true, theme::accent())] {
             area.update(TextAreaMessage::SetBashMode(bash_mode));
@@ -1404,7 +1379,7 @@ mod tests {
         };
 
         let mut area = TextArea::with_max_height("Type a message", 8);
-        area.set("hi");
+        area.buffer.set("hi");
         area.update(TextAreaMessage::SetFocused(true));
         let focused = draw(&area);
         area.update(TextAreaMessage::SetFocused(false));

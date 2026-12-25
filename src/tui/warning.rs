@@ -3,7 +3,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Paragraph, Wrap};
 use termina::event::{KeyCode, KeyEvent, KeyEventKind};
 
-use super::{add_provider::centered_rect, popup, theme};
+use super::{popup, popup::centered_rect, theme};
 
 pub enum WarningMessage {
     Dismiss,

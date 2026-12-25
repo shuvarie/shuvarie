@@ -2,29 +2,31 @@
 
 Tools let an agent do more than generate text: they expose your Rust functions to the model so it can fetch data, run computations, or reach external systems. When the model decides a tool is needed, Rig parses the call, runs your code, feeds the result back, and continues the loop.
 
-Official docs: https://rig.rs/docs/concepts/tools · API: https://docs.rs/rig-core/latest/rig_core/tool/index.html (0.46: the contracts live in `rig-core-0.46.0/src/tool/`, the runtime registration in `rig-agent-0.46.0/src/tool/`)
+Official docs: https://rig.rs/docs/concepts/tools · API: `vendor/riglite/src/tool/` (0.46: the contracts live in `vendor/riglite/src/tool/`, the runtime registration in `vendor/riglite/src/tool/`)
+
+> **In this repo (`shuvarie`)**: the vendored `riglite` ships no proc-macro, so `#[rig_tool]` does not exist. Tools implement `riglite::tool::Tool` by hand (`crates/core/src/tools/read_file.rs` is a complete example, `crates/llm/src/tool.rs` the `shuvarie-llm` re-exports and `into_dynamic` wrapper). The macro sections below describe upstream Rig.
 
 ## Complete example (0.44)
 
 Two authoring surfaces, both erased into `ErasedTool` handlers:
 
-- **`PortableTool`** (`rig_core::tool::portable`) — context-free: `call(&self, args)`. What `#[rig_tool]` generates for a function with no context argument.
-- **`Tool`** (`rig_core::tool::contextual`) — contextual: `call(&self, context: &mut ToolContext, args)`. Every `PortableTool` gets a `Tool` impl by blanket (`contextual.rs:79`), so a portable tool works everywhere the runtime needs a contextual one.
+- **`PortableTool`** (`riglite::tool::portable`) — context-free: `call(&self, args)`. What `#[rig_tool]` generates for a function with no context argument.
+- **`Tool`** (`riglite::tool::contextual`) — contextual: `call(&self, context: &mut ToolContext, args)`. Every `PortableTool` gets a `Tool` impl by blanket (`contextual.rs:79`), so a portable tool works everywhere the runtime needs a contextual one.
 
-`#[rig_tool]` (the attribute macro, re-exported by both `rig_core` and `rig_agent` under the default `derive` feature) derives the impl from a function:
+`#[rig_tool]` (the attribute macro, re-exported by `riglite` under the default `derive` feature) derives the impl from a function:
 
 ```rust
-use rig_agent::AgentBuilder;
-use rig_core::providers::openai::{self, OpenAI};
+use riglite::AgentBuilder;
+use riglite::providers::openai::{self, OpenAI};
 
 // The macro generates a PascalCase type (`subtract` -> `Subtract`) plus an
 // uppercase static of that type (`SUBTRACT`) beside the function.
-#[rig_agent::rig_tool(
+#[riglite::rig_tool(
     description = "Subtract y from x",
     params(x = "the first operand", y = "the second operand"),
     required(x, y)
 )]
-async fn subtract(x: i32, y: i32) -> Result<i32, rig_core::tool::ToolExecutionError> {
+async fn subtract(x: i32, y: i32) -> Result<i32, riglite::tool::ToolExecutionError> {
     Ok(x - y)
 }
 
@@ -47,7 +49,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## The `Tool` / `PortableTool` traits
 
 ```rust
-// Contextual — rig_core::tool::Tool
+// Contextual — riglite::tool::Tool
 pub trait Tool: Sized + Send + Sync {
     const NAME: &'static str;
     type Args: for<'de> Deserialize<'de> + Send + Sync;
@@ -60,7 +62,7 @@ pub trait Tool: Sized + Send + Sync {
         -> impl Future<Output = Result<Self::Output, Self::Error>> + Send;
 }
 
-// Context-free — rig_core::tool::PortableTool
+// Context-free — riglite::tool::PortableTool
 pub trait PortableTool: Sized + Send + Sync {
     const NAME: &'static str;
     type Args: for<'de> Deserialize<'de> + Send + Sync;
@@ -96,7 +98,7 @@ impl Tool for Adder {
             "required": ["x", "y"]
         })
     }
-    async fn call(&self, _ctx: &mut rig_core::tool::ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
+    async fn call(&self, _ctx: &mut riglite::tool::ToolContext, args: Self::Args) -> Result<Self::Output, Self::Error> {
         Ok(args.x + args.y)
     }
 }
@@ -116,10 +118,10 @@ impl Tool for Adder {
 `ToolContext` is a mutable, run-scoped value store (inbound values + published result metadata + live driver scopes) passed to every contextual `Tool::call`. Values are **`ContextValue`s**: serde-backed types with a stable slot `KEY`.
 
 ```rust
-use rig_core::tool::{ContextValue, ToolContext};
+use riglite::tool::{ContextValue, ToolContext};
 
 // A typed context value (KEY defaults to the type name; a bare String/int cannot be stored):
-#[derive(serde::Serialize, serde::Deserialize, rig_core::ContextValue)]
+#[derive(serde::Serialize, serde::Deserialize, riglite::ContextValue)]
 #[context(key = "api.token")]   // optional override
 struct ApiToken(String);
 
@@ -149,14 +151,14 @@ async fn call(&self, ctx: &mut ToolContext, args: Self::Args) -> Result<Self::Ou
 - **Live scopes**: `with_scope(Arc<dyn Any + Send + Sync>)` / `with_scopes(Vec<_>)` attach the driver's per-call state, `scope::<T>() -> Option<Arc<T>>` reads it, `clear_scope()` drops it. Scopes are excluded from serialization and equality: they belong to the call, not to the data.
 - **`ToolResultContext`** — the durable, explicitly published subset, `get::<T>() -> Result<Option<T>, ToolContextError>` with no inbound credentials and no scopes. Effect logs record only this; applications own their schema versions.
 - **`ToolContextError`** — `Missing(&'static str)` / `Encode { key, source }` / `Decode { key, source }` (absence and a shape mismatch are different facts). `From<ToolContextError> for ToolExecutionError` maps it to `Other` with the error as source.
-- **`PublishedContext`** (`rig_core::tool::PublishedContext`) — the per-dispatch recorder the runtime threads between driver and sink: `PublishedContext::new() -> Arc<Self>`, `publish(ToolContext)` (clears scopes), `result_context() -> Option<ToolResultContext>`, `take() -> Option<ToolContext>`. Publication must finish before the sink resolves.
-- **`TypeMap`** (`rig_core::tool::context::TypeMap`) — a clone-on-dispatch `TypeId`-keyed map (`insert`/`get`/`get_mut`/`remove`/`contains`/`len`/`is_empty`) for in-process per-run state that never crosses a wire. It is **not** `ToolContext`'s storage (which is serde data); rig-agent's hook `Scratchpad` wraps one.
+- **`PublishedContext`** (`riglite::tool::PublishedContext`) — the per-dispatch recorder the runtime threads between driver and sink: `PublishedContext::new() -> Arc<Self>`, `publish(ToolContext)` (clears scopes), `result_context() -> Option<ToolResultContext>`, `take() -> Option<ToolContext>`. Publication must finish before the sink resolves.
+- **`TypeMap`** (`riglite::tool::context::TypeMap`) — a clone-on-dispatch `TypeId`-keyed map (`insert`/`get`/`get_mut`/`remove`/`contains`/`len`/`is_empty`) for in-process per-run state that never crosses a wire. It is **not** `ToolContext`'s storage (which is serde data); riglite's hook `Scratchpad` wraps one.
 
 > OpenAI Responses API requires every input parameter under `required`. Include a `"required"` array, or use `schemars::JsonSchema` (non-`Option` fields are required), or the macro's `required(...)`.
 
 ## Deriving the schema with `schemars`
 
-**v1.0 required.** `rig-core` re-exports it as `rig_core::schemars` (with `rig_core::serde` and `rig_core::serde_json`) so generated code resolves them without a direct dependency. Derive `schemars::JsonSchema` and describe each field with a `///` doc comment:
+**v1.0 required.** `riglite` re-exports it as `riglite::schemars` (with `riglite::serde` and `riglite::serde_json`) so generated code resolves them without a direct dependency. Derive `schemars::JsonSchema` and describe each field with a `///` doc comment:
 
 ```rust
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
@@ -173,7 +175,7 @@ fn parameters(&self) -> serde_json::Value {
 ```
 
 - Field descriptions come from `///` doc comments; `#[schemars(description = "...")]` also works and is what the `rig_tool` macro emits for `params(...)`.
-- **`ToolDefinition`** (`rig_core::completion`) is `{ name: ToolName, description: String, parameters: serde_json::Value }`, with `ToolDefinition::new(name, description, parameters)`. **`ProviderToolDefinition { kind, config }`** is the provider-hosted form (e.g. `web_search`) that wires forward from `additional_params.tools`.
+- **`ToolDefinition`** (`riglite::completion`) is `{ name: ToolName, description: String, parameters: serde_json::Value }`, with `ToolDefinition::new(name, description, parameters)`. **`ProviderToolDefinition { kind, config }`** is the provider-hosted form (e.g. `web_search`) that wires forward from `additional_params.tools`.
 - **Names are typed**: `ToolName(String)` rejects the empty name (`EmptyToolName`) and derefs to `str`; `ToolChoice::Specific { function_names: Vec<ToolName> }` (`message.rs:1299`) is how a caller pins a named subset. Build one with `ToolName::new(..)?`, or `tool_name::<T>()` for a `Tool` impl's `NAME`.
 
 ## The `rig_tool` macro
@@ -181,27 +183,27 @@ fn parameters(&self) -> serde_json::Value {
 For simple tools, `#[rig_tool(...)]` turns a plain function into a tool: it derives a `{PascalCase}Parameters` argument struct (`Deserialize` + `schemars::JsonSchema`), keeps the function, and emits a PascalCase unit struct plus an uppercase static of that type. A function with no context parameter implements `PortableTool`; one that takes `&mut ToolContext` implements `Tool` with the context as the first `call` argument.
 
 ```rust
-#[rig_agent::rig_tool(
+#[riglite::rig_tool(
     description = "Basic arithmetic",
     params(x = "the first operand", y = "the second operand", operation = "add|subtract|divide"),
     required(x, y, operation)
 )]
-async fn calculator(x: i32, y: i32, operation: String) -> Result<i32, rig_core::tool::ToolExecutionError> {
+async fn calculator(x: i32, y: i32, operation: String) -> Result<i32, riglite::tool::ToolExecutionError> {
     match operation.as_str() {
         "add" => Ok(x + y),
         "subtract" => Ok(x - y),
-        "divide" if y == 0 => Err(rig_core::tool::ToolExecutionError::invalid_args("Division by zero")),
+        "divide" if y == 0 => Err(riglite::tool::ToolExecutionError::invalid_args("Division by zero")),
         "divide" => Ok(x / y),
-        _ => Err(rig_core::tool::ToolExecutionError::other(format!("Unknown op: {operation}"))),
+        _ => Err(riglite::tool::ToolExecutionError::other(format!("Unknown op: {operation}"))),
     }
 }
 ```
 
-- `#[rig_tool(...)]` is available on both `rig_core` and `rig_agent` (feature `derive`, on by default); `rig`-qualified paths are recognized directly.
+- `#[rig_tool(...)]` is available on `riglite` (feature `derive`, on by default); `rig`-qualified paths are recognized directly.
 - **`name`** overrides the tool name — 1..=64 bytes, first char an ASCII letter or `_`, the rest ASCII letters/digits/`_`/`-`. **`description`** overrides the doc comment (otherwise the function's `///` docs, else `Function to {name}`). **`params(name = "description")`** describes individual fields. Unknown or duplicate options are rejected, as are names matching no parameter of the function.
 - **Requiredness**: non-`Option` arguments are required by default. Passing `required(...)` makes every unlisted argument optional in both the schema and the deserializer (`#[serde(default)]`, so those types must implement `Default`), and listing an `Option` argument is rejected. Either way `parameters()` inserts a `required` array, empty when nothing is required.
 - **The context argument** is detected as the last-qualified `ToolContext` type or marked by hand: an *imported* alias needs `#[rig(context)] context: &mut MyContext`, since a macro cannot resolve imported names. The parameter is host-only: it is excluded from the generated argument struct and the JSON schema, cannot be listed in `params(...)`/`required(...)`, must be `&mut`, and at most one is allowed.
-- The macro's error type is whatever the function returns: `rig_core::tool::ToolExecutionError` above (the `InvalidArgs` constructor keeps "Division by zero" model-visible).
+- The macro's error type is whatever the function returns: `riglite::tool::ToolExecutionError` above (the `InvalidArgs` constructor keeps "Division by zero" model-visible).
 
 ## When a tool call fails
 
@@ -242,7 +244,7 @@ async fn calculator(x: i32, y: i32, operation: String) -> Result<i32, rig_core::
 **Static tools** — always available:
 
 ```rust
-let agent = rig_agent::AgentBuilder::new(model)
+let agent = riglite::AgentBuilder::new(model)
     .preamble("You are a calculator.")
     .tool(Adder)
     .tool(Subtract)
@@ -262,7 +264,7 @@ The builder is typestate over the tool source: `NoToolConfig` → `WithBuilderTo
 Implement `PortableToolEmbedding` (context-free) or `ToolEmbedding` (contextual) in addition to the tool trait to make a tool retrievable. Each provides the text to embed (`embedding_docs`) plus the state/context to reconstruct the tool:
 
 ```rust
-use rig_core::tool::PortableToolEmbedding;
+use riglite::tool::PortableToolEmbedding;
 
 impl PortableToolEmbedding for Adder {
     type InitError = InitError;
@@ -281,9 +283,9 @@ impl PortableToolEmbedding for Adder {
 Embed the tool definitions into a `VectorStoreIndex`, attach the toolset, and the agent fetches the `sample` most relevant tools per turn:
 
 ```rust
-use rig_agent::tool::ToolSet;
-use rig_core::embeddings::EmbeddingsBuilder;
-use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
+use riglite::tool::ToolSet;
+use riglite::embeddings::EmbeddingsBuilder;
+use riglite::vector_store::in_memory_store::InMemoryVectorStore;
 
 let mut toolset = ToolSet::default();
 toolset.add_retrieved_tool(Adder)?;        // Result<String, serde_json::Error>: registers as retrievable
@@ -303,7 +305,7 @@ let agent = AgentBuilder::new(model)
     .build();
 ```
 
-- **`ToolSchema`** (`rig_core::embeddings::tool::ToolSchema`, re-exported at `rig_core::embeddings::ToolSchema`) is the embeddable form of a tool definition: `{ name: String, context: serde_json::Value, embedding_docs: Vec<String> }`, implementing `Embed` over `embedding_docs`. `ToolSet::schemas()` (`registry.rs:499`) collects it for the retrievable registrations; `ToolSet::documents()` is the whole-set alternative.
+- **`ToolSchema`** (`riglite::embeddings::tool::ToolSchema`, re-exported at `riglite::embeddings::ToolSchema`) is the embeddable form of a tool definition: `{ name: String, context: serde_json::Value, embedding_docs: Vec<String> }`, implementing `Embed` over `embedding_docs`. `ToolSet::schemas()` (`registry.rs:499`) collects it for the retrievable registrations; `ToolSet::documents()` is the whole-set alternative.
 - `.retrieved_tools(sample, index, toolset)` needs `I: VectorStoreIndex<Filter = F>` with `F: DynamicSearchFilter + Send + Sync`; the engine dispatches the index's `TopNIds` query per tool-selection turn and executes the called tools from the registrations that turn pinned. `retrieved_tools_handler(sample, handler, toolset)` is the same with any retrieval-family handler (a replayer answering a recorded index).
 - **`AgentBuilder::dynamic_context(samples, index)`** is the sibling for *document* RAG: it retrieves `samples` documents for every prompt and patches them into the request as extra context (`dynamic_context_handler(..)` for a handler). Tools and context are independent — both are ordinary builder methods.
 
@@ -314,9 +316,9 @@ For a tool whose name/description/callback is only known at runtime, build a `Dy
 ```rust
 use std::sync::Arc;
 
-use rig_agent::tool::DynamicTool;
-use rig_core::message::ToolName;
-use rig_core::tool::{Tool, tool_definition};
+use riglite::tool::DynamicTool;
+use riglite::message::ToolName;
+use riglite::tool::{Tool, tool_definition};
 use serde_json::json;
 
 // Context-free callback:
@@ -329,7 +331,7 @@ let tool = DynamicTool::new(
         "required": ["text"]
     }),
     |args| Box::pin(async move {
-        Ok(rig_core::tool::ToolOutput::text(args["text"].as_str().unwrap_or_default()))
+        Ok(riglite::tool::ToolOutput::text(args["text"].as_str().unwrap_or_default()))
     }),
 );
 
@@ -357,7 +359,7 @@ let tool = DynamicTool::new_with_context(
 Sharing a mutable tool set across async tasks usually means `Arc<Mutex<T>>` (lock contention/deadlocks). Rig's tool server runs the registrations behind a handle and communicates over message passing. As long as one handle copy lives, the server keeps serving; a replaced registration keeps its old key alive until the catalogs pinning it are dropped (a generation lease):
 
 ```rust
-use rig_agent::tool::server::{ToolServer, ToolServerHandle};
+use riglite::tool::server::{ToolServer, ToolServerHandle};
 
 let tool_server: ToolServerHandle = ToolServer::new()
     .owner("assistant")          // optional: the owner segment of every key it mints
@@ -374,32 +376,32 @@ Attach the handle with `AgentBuilder::tool_server_handle(..)`; handing several a
 - **Retrieval-aware reads**: `tool_defs(prompt) -> Result<Vec<ToolDefinition>, ToolServerError>` answers the registered retrieval indexes inline on the registry's own handlers, while a run instead dispatches `retrieval_effects(prompt)` and then pins the returned ids with `snapshot_with_dynamic(&ids)`.
 - **Direct execution**: `execute(name, args, &mut ToolContext) -> ToolResult`, publishing the dispatch's result metadata into the context. A run's engine does the same through the bus.
 - `attach(&Registrar)` publishes every registration onto a bus, now and as they change.
-- **Managed sources**: `ManagedToolSink { add_managed_tools(Vec<DynamicTool>) -> HashMap<String, ManagedToolToken>, reconcile_managed_tools(expected: HashMap<String, ManagedToolToken>, Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> }` (`rig_core::tool::managed`) is the refresh contract an external, reconnectable tool source implements against. Tools reporting `!is_live()` are skipped; a newer same-name local or peer registration is left intact; names the source still owns and no longer lists are removed. `ManagedToolToken` is an opaque per-generation identity (equal only to itself).
+- **Managed sources**: `ManagedToolSink { add_managed_tools(Vec<DynamicTool>) -> HashMap<String, ManagedToolToken>, reconcile_managed_tools(expected: HashMap<String, ManagedToolToken>, Vec<DynamicTool>) -> HashMap<String, ManagedToolToken> }` (`riglite::tool::managed`) is the refresh contract an external, reconnectable tool source implements against. Tools reporting `!is_live()` are skipped; a newer same-name local or peer registration is left intact; names the source still owns and no longer lists are removed. `ManagedToolToken` is an opaque per-generation identity (equal only to itself).
 
 ## Tool output & errors
 
-- **`ToolOutput`** (`rig_core::tool`) — the canonical model-visible output: one or more typed `ToolResultContent` blocks. `ToolOutput::text(...)`, `ToolOutput::json(...)`, `ToolOutput::content(vec)?` / `ToolOutput::one(..)`, `.as_text()`, `.as_json()`, `.as_content()`, `.into_content()`, `.render()` (stable text for telemetry). Return it directly as `type Output = ToolOutput`, or let any owned serializable value flow through `IntoToolOutput`. Rig never reparses text as JSON to guess whether it is rich content.
+- **`ToolOutput`** (`riglite::tool`) — the canonical model-visible output: one or more typed `ToolResultContent` blocks. `ToolOutput::text(...)`, `ToolOutput::json(...)`, `ToolOutput::content(vec)?` / `ToolOutput::one(..)`, `.as_text()`, `.as_json()`, `.as_content()`, `.into_content()`, `.render()` (stable text for telemetry). Return it directly as `type Output = ToolOutput`, or let any owned serializable value flow through `IntoToolOutput`. Rig never reparses text as JSON to guess whether it is rich content.
 - **`IntoToolOutput`** — blanket-implemented for every `Serialize + 'static` value: a value that serializes to a JSON string becomes a literal text block, everything else becomes a structured JSON block; `ToolOutput`, `ToolResultContent` and `Vec<ToolResultContent>` are detected first and preserved as rich content (an empty `Vec` is an error). Implement the trait directly only for output types that do not implement `Serialize`.
 - **`ToolResultContent`** — `Text(Text)` / `Image(Image)` / `Json { value }` (`message.rs:373`), with normalized per-kind constructors `ToolResultContent::{text, json, image_base64, image_raw, image_url}` and `as_text()` / `as_json()` / `deserialize_json::<T>()`. The same spelling is used across the media constructors (`UserContent::{image_*, audio_*, video_*, document_*}`, `AssistantContent::{text, image_base64, tool_call, reasoning}`).
-- **`ToolResult`** (`rig_core::tool`) — the runtime execution record: `ToolResult::success(output)` / `failed(error)` / `skipped(reason)`, `.with_output(..)`, `.output()`, `.error()` / `.refusal()`, `.is_success()` / `.is_error()` / `.is_skipped()` / `.is_refused()` / `.is_error_kind(kind)`, `.into_result()`, `.status_name()` (`success` / `error` / `denied` / `skipped`). This is what the bus dispatches and what hooks observe; the *message-layer* `rig_core::message::ToolResult { call, name, content, is_error }` (the model-visible reply, built from the call with `ToolCall::result` / `ToolCall::error_result`) is separate — see `completions.md`.
-- **`ToolExecutionError`** (`rig_core::tool`) — the normalized runtime error: `ToolExecutionError::new(kind, message)`, the per-kind constructors, `from_error(e)`, or `refused(msg)`; enrich with `.with_model_feedback(..)` / `.with_model_output(..)` / `.with_retryable(..)` / `.with_code(..)` / `.with_http_status(..)` / `.with_source(..)`; inspect with `.kind()`, `.message()`, `.model_feedback()`, `.model_output()`, `.retryable()`, `.code()`, `.http_status()`, `.is_refusal()`, `.downcast_ref::<E>()`. It is `Send + Sync + Serialize` and crosses the bus (a deserialized error carries no source).
+- **`ToolResult`** (`riglite::tool`) — the runtime execution record: `ToolResult::success(output)` / `failed(error)` / `skipped(reason)`, `.with_output(..)`, `.output()`, `.error()` / `.refusal()`, `.is_success()` / `.is_error()` / `.is_skipped()` / `.is_refused()` / `.is_error_kind(kind)`, `.into_result()`, `.status_name()` (`success` / `error` / `denied` / `skipped`). This is what the bus dispatches and what hooks observe; the *message-layer* `riglite::message::ToolResult { call, name, content, is_error }` (the model-visible reply, built from the call with `ToolCall::result` / `ToolCall::error_result`) is separate — see `completions.md`.
+- **`ToolExecutionError`** (`riglite::tool`) — the normalized runtime error: `ToolExecutionError::new(kind, message)`, the per-kind constructors, `from_error(e)`, or `refused(msg)`; enrich with `.with_model_feedback(..)` / `.with_model_output(..)` / `.with_retryable(..)` / `.with_code(..)` / `.with_http_status(..)` / `.with_source(..)`; inspect with `.kind()`, `.message()`, `.model_feedback()`, `.model_output()`, `.retryable()`, `.code()`, `.http_status()`, `.is_refusal()`, `.downcast_ref::<E>()`. It is `Send + Sync + Serialize` and crosses the bus (a deserialized error carries no source).
 - **`ToolErrorKind`** — see the kind table above for `as_str()`, `default_retryable()` and default model feedback.
 
 ## MCP tools
 
-Tools don't have to live in your crate. The [Model Context Protocol](https://modelcontextprotocol.io) lets an agent consume tools served by external processes (filesystem, browsers, databases, SaaS). MCP support is **not** part of `rig-agent`: it ships as the separate, native-only **`rig-rmcp`** companion crate (see https://rig.rs/docs/integrations/model_context_protocol). Wire its tools through the surfaces above: an MCP client handler registers and refreshes tools on `agent.tool_server_handle()`, using `DynamicTool::with_liveness(..)` so a disconnected server's tools report `!is_live()` (skipped on registration, retired on the next registry read) and the `ManagedToolSink` / `ManagedToolToken` pair for generation-safe refreshes.
+Tools don't have to live in your crate. The [Model Context Protocol](https://modelcontextprotocol.io) lets an agent consume tools served by external processes (filesystem, browsers, databases, SaaS). MCP support is **not** part of `riglite`: it ships as the separate, native-only **`riglite (the `rmcp` feature)`** companion crate (see https://rig.rs/docs/integrations/model_context_protocol). Wire its tools through the surfaces above: an MCP client handler registers and refreshes tools on `agent.tool_server_handle()`, using `DynamicTool::with_liveness(..)` so a disconnected server's tools report `!is_live()` (skipped on registration, retired on the next registry read) and the `ManagedToolSink` / `ManagedToolToken` pair for generation-safe refreshes.
 
 ## Tool organization
 
-Tools are collected in a `ToolSet` (`rig_agent::tool::ToolSet`), an insertion-ordered registry: `add_tool` / `add_dynamic_tool` / `add_retrieved_tool` / `add_registered_tool` (`from_tools`, `add_tools`, `add_retrievable_tools`, `remove_tool` — **`from_dynamic_tools` is gone in 0.45**: loop `add_dynamic_tool` over a `ToolSet::default()`), reads by name (`get`, `contains`, `iter`, `names`, `len`, `is_empty`, `always_exposed_names`), `tool_definitions()` (**returns `Vec<Arc<ToolDefinition>>` in 0.45**), `catalog()`, `documents()`, `schemas()`, and inline `execute(name, args, &mut ToolContext)`. Each entry is a `RegisteredTool` — definition, optional embedding descriptor, handler `key`, erased handler, optional liveness probe — with `name()`, `key()`, `descriptor()`, `embedding()`, `is_live()`, `with_key(..)` and `execute(args, &mut ToolContext)`. `execute_tool(name, args, Option<RegisteredTool>, &ToolContext) -> ToolDispatch { result, context }` is the free dispatch function, and `ToolDispatch::publish_to(&mut ToolContext)` folds a dispatch's published metadata back into the caller's context. Malformed-argument feedback lives in `rig_core::tool::feedback` in 0.45 (`invalid_arguments_feedback(name, raw)`, 0.44's `rig_core::transcript`).
+Tools are collected in a `ToolSet` (`riglite::tool::ToolSet`), an insertion-ordered registry: `add_tool` / `add_dynamic_tool` / `add_retrieved_tool` / `add_registered_tool` (`from_tools`, `add_tools`, `add_retrievable_tools`, `remove_tool` — **`from_dynamic_tools` is gone in 0.45**: loop `add_dynamic_tool` over a `ToolSet::default()`), reads by name (`get`, `contains`, `iter`, `names`, `len`, `is_empty`, `always_exposed_names`), `tool_definitions()` (**returns `Vec<Arc<ToolDefinition>>` in 0.45**), `catalog()`, `documents()`, `schemas()`, and inline `execute(name, args, &mut ToolContext)`. Each entry is a `RegisteredTool` — definition, optional embedding descriptor, handler `key`, erased handler, optional liveness probe — with `name()`, `key()`, `descriptor()`, `embedding()`, `is_live()`, `with_key(..)` and `execute(args, &mut ToolContext)`. `execute_tool(name, args, Option<RegisteredTool>, &ToolContext) -> ToolDispatch { result, context }` is the free dispatch function, and `ToolDispatch::publish_to(&mut ToolContext)` folds a dispatch's published metadata back into the caller's context. Malformed-argument feedback lives in `riglite::tool::feedback` in 0.45 (`invalid_arguments_feedback(name, raw)`, 0.44's `riglite::transcript`).
 
-On the runtime side, `ToolCatalog` (`rig_agent::tool::ToolCatalog`) pins the registrations one request advertises — `definitions()`, `names()`, `iter()`, `get()`, `contains()`, `key()`, `take_definitions()`, inline `execute` / `execute_scoped` — and holds a `ToolLease` (an opaque `Arc`) per generation so a registry cannot retire a handler a pinned request may still need. When you attach tools to an agent, Rig converts each `ToolDefinition` into the provider's format, parses model output into tool calls, executes them from that turn's catalog, and returns the typed results to the model.
+On the runtime side, `ToolCatalog` (`riglite::tool::ToolCatalog`) pins the registrations one request advertises — `definitions()`, `names()`, `iter()`, `get()`, `contains()`, `key()`, `take_definitions()`, inline `execute` / `execute_scoped` — and holds a `ToolLease` (an opaque `Arc`) per generation so a registry cannot retire a handler a pinned request may still need. When you attach tools to an agent, Rig converts each `ToolDefinition` into the provider's format, parses model output into tool calls, executes them from that turn's catalog, and returns the typed results to the model.
 
 ## Project boundary (shuvarie)
 
-- `shuvarie-llm` (`crates/llm`) is the only place that names rig's tool surface. `crates/llm/src/tool.rs` re-exports `rig_agent::tool::{DynamicTool, Tool, ToolContext, ToolSet}`, `rig_core::completion::ToolDefinition`, `rig_core::message::ToolName` and `rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult}`; `crates/llm/src/lib.rs` re-exports that module plus `tool_image::ToolResultContentAlias as ToolResultContent`.
+- `shuvarie-llm` (`crates/llm`) is the only place that names rig's tool surface. `crates/llm/src/tool.rs` re-exports `riglite::tool::{DynamicTool, Tool, ToolContext, ToolSet}`, `riglite::completion::ToolDefinition`, `riglite::message::ToolName` and `riglite::tool::{ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult}`; `crates/llm/src/lib.rs` re-exports that module plus `tool_image::ToolResultContentAlias as ToolResultContent`.
 - `crates/llm/src/tool.rs::tool_name(..)` builds a `ToolName` from a roster, worker or MCP tool name, and `into_dynamic(name, tool)` wraps a typed `Tool` (Args `serde_json::Value`, Output `ToolOutput`, Error `ToolExecutionError`) with `DynamicTool::new_with_context`, so every dynamic tool here keeps the typed context path.
-- Host-only result metadata goes through `ToolContext::insert_result`: `FileChange` and `ShellStreams` (`crates/llm/src/file_change.rs`) and `SpawnTag` (`crates/llm/src/agent.rs`) all derive `rig_core::ContextValue` keyed by type name. `FileChangeHook` reads them at `on_outcome` with `event.tool_context()` + `context.result::<T>()`, and uses `ToolResult::is_error()` for its `ok` verdict instead of sniffing result text.
+- Host-only result metadata goes through `ToolContext::insert_result`: `FileChange` and `ShellStreams` (`crates/llm/src/file_change.rs`) and `SpawnTag` (`crates/llm/src/agent.rs`) all derive `riglite::ContextValue` keyed by type name. `FileChangeHook` reads them at `on_outcome` with `event.tool_context()` + `context.result::<T>()`, and uses `ToolResult::is_error()` for its `ok` verdict instead of sniffing result text.
 - Multimodal tool output is built in `crates/llm/src/tool_image.rs` from `ToolResultContent::Text(Text::new(..))` plus `ToolResultContent::Image { data, media_type, detail, native }`; rig forwards those blocks into the provider's tool-result rendering.
 - `crates/llm/src/agent.rs` implements `Tool` for `WorkerAgent` (`async fn call(&self, ctx: &mut ToolContext, args)`) and answers with `ToolOutput::text(..)`, minting its run's spawn id into `ctx.insert_result(SpawnTag(..))`.
-- The workspace depends on `rig-agent` + `rig-core` directly, never the `rig` facade (`Cargo.toml`: "Do NOT include `rig`. It has too many implicit dependencies."), and MCP is not rig's: `shuvarie-mcp` (`crates/mcp`) is built on the `rmcp` client crate (a workspace dependency), and its tool names enter this layer only through `tool_name(..)`.
+- The workspace depends on `riglite` + `riglite` directly, never the `rig` facade (`Cargo.toml`: "Do NOT include `rig`. It has too many implicit dependencies."), and MCP is not rig's: `shuvarie-mcp` (`crates/mcp`) is built on the `rmcp` client crate (a workspace dependency), and its tool names enter this layer only through `tool_name(..)`.

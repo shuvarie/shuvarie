@@ -149,6 +149,20 @@ pub(crate) async fn diagnostics_after_changes(
     Some(report)
 }
 
+/// Tell the LSP servers serving `paths` that those files no longer exist:
+/// close their documents and drop whatever diagnostics were published for
+/// them, so a deleted or moved-away file does not keep showing stale
+/// diagnostics.
+pub(crate) async fn close_files(lsp: &SharedManager, paths: &[&Path]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut manager = lsp.lock().await;
+    for path in paths {
+        manager.on_file_close(path).await;
+    }
+}
+
 /// One file's part of the diagnostics section: its diagnostics when the
 /// server republished for the change, `none` when it published an empty set
 /// (the file is clean), or a note that nothing arrived before the wait ran

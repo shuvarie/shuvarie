@@ -12,14 +12,23 @@
 
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph, Widget};
+use ratatui::widgets::{Paragraph, Widget};
 use termina::event::{KeyCode, KeyEvent};
 
-use super::add_provider::centered_rect;
-use super::list::{render_list_item_line, scroll_offset_for};
+use super::list::{self, render_list_item_line, scroll_offset_for};
 use super::session::PendingAttachment;
 use super::utils::{alt, ctrl};
 use super::{popup, theme};
+
+/// The dialog's share of the frame: `(x%, y%)`.
+const POPUP_PERCENT: (u16, u16) = (70, 60);
+/// Rows outside the list: the hint bar.
+const FIXED_ROWS: u16 = 1;
+
+/// The height of the attachment list painted into `area`.
+pub fn list_height(area: Rect) -> Option<u16> {
+    popup::list_height(area, false, POPUP_PERCENT, FIXED_ROWS)
+}
 
 /// A message from this dialog: a cursor step, an edit to the strip, or the
 /// core's resize notice.
@@ -242,7 +251,7 @@ impl ManageAttachments {
         }
         // Wider than the finder it hands off to: the hint bar carries four
         // bindings and must not clip on an 80-column terminal.
-        let popup = centered_rect(70, 60, area);
+        let popup = popup::centered_rect(POPUP_PERCENT.0, POPUP_PERCENT.1, area);
         let title = format!("Attachments ({})", items.len());
         popup::dialog(frame, popup, &title, dimmed, |inner, buf| {
             if inner.width == 0 || inner.height == 0 {
@@ -278,15 +287,14 @@ impl ManageAttachments {
                 .render(area, buf);
             return;
         };
-        let offset = scroll_offset_for(selected, self.offset, area.height as usize, items.len());
-        let rows: Vec<ListItem> = items
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(area.height as usize)
-            .map(|(idx, attachment)| render_list_item_line(attachment.line(), idx == selected))
-            .collect();
-        Widget::render(List::new(rows), area, buf);
+        list::render_window(
+            buf,
+            area,
+            items,
+            selected,
+            self.offset,
+            |attachment, is_selected| render_list_item_line(attachment.line(), is_selected),
+        );
     }
 }
 

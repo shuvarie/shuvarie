@@ -15,7 +15,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Padding, Paragraph};
 use termina::event::{KeyCode, KeyEvent};
 
-use super::components::flatten_newlines;
+use super::components::{InputBuffer, flatten_newlines};
 use super::theme;
 use super::utils::text::wrap_text;
 use super::utils::{alt, ctrl};
@@ -63,8 +63,8 @@ pub struct PassphraseUI {
     pub open: bool,
     current: Option<Prompt>,
     pending: VecDeque<Prompt>,
-    chars: Vec<char>,
-    cursor: usize,
+    /// The typed passphrase. Never painted; only its length and cursor are.
+    buffer: InputBuffer,
 }
 
 impl PassphraseUI {
@@ -73,8 +73,7 @@ impl PassphraseUI {
             open: false,
             current: None,
             pending: VecDeque::new(),
-            chars: Vec::new(),
-            cursor: 0,
+            buffer: InputBuffer::new(),
         }
     }
 
@@ -103,14 +102,12 @@ impl PassphraseUI {
     fn begin(&mut self, prompt: Prompt) {
         self.current = Some(prompt);
         self.open = true;
-        self.chars.clear();
-        self.cursor = 0;
+        self.buffer.clear();
     }
 
     /// Finish the current prompt and show the next queued one, if any.
     fn advance(&mut self) {
-        self.chars.clear();
-        self.cursor = 0;
+        self.buffer.clear();
         match self.pending.pop_front() {
             Some(next) => self.begin(next),
             None => {
@@ -126,8 +123,7 @@ impl PassphraseUI {
         self.open = false;
         self.current = None;
         self.pending.clear();
-        self.chars.clear();
-        self.cursor = 0;
+        self.buffer.clear();
     }
 
     pub fn map_event(&self, key: &KeyEvent) -> Option<PassphraseMessage> {
@@ -168,49 +164,41 @@ impl PassphraseUI {
         }
         match msg {
             PassphraseMessage::Input(c) => {
-                self.chars.insert(self.cursor, c);
-                self.cursor += 1;
+                self.buffer.insert_char(c);
                 None
             }
             PassphraseMessage::Paste(text) => {
-                for c in flatten_newlines(&text).chars() {
-                    self.chars.insert(self.cursor, c);
-                    self.cursor += 1;
-                }
+                self.buffer.insert_str(&flatten_newlines(&text));
                 None
             }
             PassphraseMessage::Backspace => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                    self.chars.remove(self.cursor);
-                }
+                self.buffer.backspace();
                 None
             }
             PassphraseMessage::Delete => {
-                if self.cursor < self.chars.len() {
-                    self.chars.remove(self.cursor);
-                }
+                self.buffer.delete();
                 None
             }
             PassphraseMessage::Left => {
-                self.cursor = self.cursor.saturating_sub(1);
+                self.buffer.left();
                 None
             }
             PassphraseMessage::Right => {
-                self.cursor = (self.cursor + 1).min(self.chars.len());
+                self.buffer.right();
                 None
             }
             PassphraseMessage::Home => {
-                self.cursor = 0;
+                self.buffer.place_cursor(0);
                 None
             }
             PassphraseMessage::End => {
-                self.cursor = self.chars.len();
+                let end = self.buffer.value.len();
+                self.buffer.place_cursor(end);
                 None
             }
             PassphraseMessage::Submit => {
                 let id = self.current.as_ref()?.id;
-                let passphrase: String = self.chars.iter().collect();
+                let passphrase = self.buffer.value.clone();
                 self.advance();
                 Some(PassphraseEffect::Answer {
                     id,
@@ -313,8 +301,10 @@ impl PassphraseUI {
     /// painted, only one bullet per typed character.
     fn input_line(&self) -> Line<'static> {
         let mut spans = vec![Span::raw("▸ ").fg(theme::accent())];
-        for (i, _) in self.chars.iter().enumerate() {
-            if i == self.cursor {
+        let len = self.buffer.value.chars().count();
+        let cursor = self.buffer.cursor_char_index();
+        for i in 0..len {
+            if i == cursor {
                 spans.push(Span::styled(
                     "•",
                     Style::new().fg(theme::surface()).bg(theme::accent()),
@@ -323,7 +313,7 @@ impl PassphraseUI {
                 spans.push(Span::raw("•").fg(theme::text()));
             }
         }
-        if self.cursor >= self.chars.len() {
+        if cursor >= len {
             spans.push(Span::styled(" ", Style::new().bg(theme::accent())));
         }
         Line::from(spans)
@@ -400,6 +390,26 @@ mod tests {
         assert_eq!(id, 1);
         assert_eq!(passphrase, None);
         assert!(!ui.open);
+    }
+
+    #[test]
+    fn editing_moves_the_cursor_within_the_passphrase() {
+        let mut ui = opened();
+        for c in "abcd".chars() {
+            ui.update(PassphraseMessage::Input(c));
+        }
+        // Home then Delete removes the first char; End then Backspace the
+        // last. A mid-string insert and a delete at the cursor finish it.
+        ui.update(PassphraseMessage::Home);
+        ui.update(PassphraseMessage::Delete);
+        ui.update(PassphraseMessage::End);
+        ui.update(PassphraseMessage::Backspace);
+        ui.update(PassphraseMessage::Left);
+        ui.update(PassphraseMessage::Input('X'));
+        ui.update(PassphraseMessage::Delete);
+        let effect = ui.update(PassphraseMessage::Submit).unwrap();
+        let PassphraseEffect::Answer { passphrase, .. } = effect;
+        assert_eq!(passphrase.as_deref(), Some("bX"));
     }
 
     #[test]
@@ -489,6 +499,9 @@ mod tests {
             rendered.contains("Wrong passphrase, try again"),
             "{rendered:?}"
         );
-        assert!(ui.chars.is_empty(), "the retry starts with an empty input");
+        assert!(
+            ui.buffer.value.is_empty(),
+            "the retry starts with an empty input"
+        );
     }
 }

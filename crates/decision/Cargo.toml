@@ -11,10 +11,10 @@ categories = ["artificial-intelligence", "api-bindings"]
 [dependencies]
 http.workspace = true
 riglite.workspace = true
-# The System One decision wire (also served by Ollama and Cloudflare's Clef).
-# `reqwest` is not in its default features and gates the shared-client `Jev`
-# constructors used by `client::DecisionClient`.
+# `riglite`'s `typesafeai` provider carries the System One wire's `Jev`
+# query/evaluate types (the same wire Ollama and Cloudflare's Clef serve).
 serde_json.workspace = true
+shuvarie-types.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

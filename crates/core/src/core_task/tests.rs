@@ -4189,15 +4189,15 @@ async fn turn_retry_resume_keeps_the_turn_after_an_empty_retry_tip() {
 
 #[test]
 fn headless_preamble_note_is_appended() {
-    let base = preamble_notes("Base".to_string(), false, false, None, 1);
+    let base = preamble_notes("Base".to_string(), false, false, false, None, 1);
     assert_eq!(base, "Base");
 
-    let headless = preamble_notes("Base".to_string(), false, true, None, 1);
+    let headless = preamble_notes("Base".to_string(), false, false, true, None, 1);
     assert!(headless.starts_with("Base\n\n"), "{headless}");
     assert!(headless.contains(HEADLESS_NOTE), "{headless}");
 
     // Both notes can coexist (web search available and headless).
-    let both = preamble_notes("Base".to_string(), true, true, None, 1);
+    let both = preamble_notes("Base".to_string(), true, false, true, None, 1);
     assert!(both.contains("Web search is available"), "{both}");
     assert!(both.contains(HEADLESS_NOTE), "{both}");
 }
@@ -4207,11 +4207,12 @@ fn headless_preamble_note_is_appended() {
 /// script-only work, a direct call for the straightforward case.
 #[test]
 fn codemode_preamble_note_is_appended() {
-    let off = preamble_notes("Base".to_string(), false, false, None, 1);
+    let off = preamble_notes("Base".to_string(), false, false, false, None, 1);
     assert!(!off.contains(CODEMODE_NOTE), "{off}");
 
     let on = preamble_notes(
         "Base".to_string(),
+        false,
         false,
         false,
         Some(Mode::DeclareBuiltin),
@@ -4230,7 +4231,7 @@ fn codemode_preamble_note_is_appended() {
 
     // `only` mode leaves a script as the only route, so the direct-call escape
     // hatch is replaced rather than repeated.
-    let only = preamble_notes("Base".to_string(), false, false, Some(Mode::Only), 1);
+    let only = preamble_notes("Base".to_string(), false, false, false, Some(Mode::Only), 1);
     assert!(only.contains(CODEMODE_ONLY_NOTE), "{only}");
     assert!(
         only.contains("reachable only from inside a script"),
@@ -4245,16 +4246,37 @@ fn codemode_preamble_note_is_appended() {
 /// leaves that note off.
 #[test]
 fn concurrency_preamble_note_is_appended() {
-    let sequential = preamble_notes("Base".to_string(), false, false, None, 1);
+    let sequential = preamble_notes("Base".to_string(), false, false, false, None, 1);
     assert_eq!(sequential, "Base", "no note when the batch is sequential");
 
-    let parallel = preamble_notes("Base".to_string(), false, false, None, 5);
+    let parallel = preamble_notes("Base".to_string(), false, false, false, None, 5);
     assert!(parallel.starts_with("Base\n\n"), "{parallel}");
     assert!(parallel.contains(CONCURRENCY_NOTE), "{parallel}");
     assert!(
         parallel.contains("not guaranteed to run sequentially"),
         "{parallel}"
     );
+}
+
+/// The subagent note rides only the turns that offer delegation, and names the
+/// one generic `subagent` tool. The base preamble must not advertise tools the
+/// roster no longer has.
+#[test]
+fn subagent_preamble_note_is_appended() {
+    let off = preamble_notes("Base".to_string(), false, false, false, None, 1);
+    assert_eq!(off, "Base", "no note when the scene disables subagents");
+
+    let on = preamble_notes("Base".to_string(), false, true, false, None, 1);
+    assert!(on.starts_with("Base\n\n"), "{on}");
+    assert!(on.contains(SUBAGENT_NOTE), "{on}");
+    assert!(on.contains("`subagent` tool"), "{on}");
+
+    for retired in ["explore_workspace", "run_tests", "edit_files"] {
+        assert!(
+            !AGENT_PREAMBLE.contains(retired),
+            "retired tool {retired} still named in the preamble"
+        );
+    }
 }
 
 /// A config save writes the target file's own layer, never the chain merge the

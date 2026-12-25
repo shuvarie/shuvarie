@@ -1,7 +1,7 @@
 //! A tiny MCP stdio server used by `tests/stdio.rs` to exercise the real
 //! child-process transport end to end. Exposes `echo` and `fail`.
 //!
-//! Run standalone: `cargo run -p shuvarie-mcp --example mcp-test-server`.
+//! Run standalone: `cargo run -p shuvarie-mcp --features test-util --bin mcp-test-server`.
 
 use std::sync::Arc;
 

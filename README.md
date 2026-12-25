@@ -161,7 +161,8 @@ Actions left out keep their defaults:
 `quit`, `copy`, `clear-input`, `cut`, `command-menu`, `history-search`,
 `cycle-variant`, `scene-prev`, `scene-next`, `tab-prev`, `tab-next`,
 `tab-1` … `tab-9`, `attach-clipboard`, `toggle-drawer`, `sidebar-toggle`,
-`recall-steered`, `recall-steered-stack`.
+`recall-steered`, `recall-steered-stack`, `scroll-up`, `scroll-down`,
+`scroll-half-up`, `scroll-half-down`, `scroll-page-up`, `scroll-page-down`.
 
 `copy`, `clear-input`, and `quit` may share a chord because they act
 contextually (selection, draft, empty composer). Footer hints reflect the

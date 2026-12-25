@@ -544,6 +544,25 @@ pub(crate) fn write_media_write<W: io::Write>(
     }
 }
 
+/// A long-lived empty media store for tests that build `ChatEnv`s and never
+/// touch media. One leaked store per test thread; tests that mutate a store
+/// build their own.
+#[cfg(test)]
+pub(crate) fn shared_test_store() -> &'static MediaStore {
+    thread_local! {
+        static STORE: std::cell::Cell<Option<&'static MediaStore>> = const { std::cell::Cell::new(None) };
+    }
+    STORE.with(|cell| {
+        cell.get().unwrap_or_else(|| {
+            #[allow(deprecated)]
+            let leaked: &'static MediaStore =
+                Box::leak(Box::new(MediaStore::new(FontSize::new(8, 16))));
+            cell.set(Some(leaked));
+            leaked
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,25 +735,6 @@ mod tests {
         assert!(render.payload.is_none(), "halfblocks has no payload");
         assert!(has_halfblocks(&render.lines));
     }
-}
-
-/// A long-lived empty media store for tests that build `ChatEnv`s and never
-/// touch media. One leaked store per test thread; tests that mutate a store
-/// build their own.
-#[cfg(test)]
-pub(crate) fn shared_test_store() -> &'static MediaStore {
-    thread_local! {
-        static STORE: std::cell::Cell<Option<&'static MediaStore>> = const { std::cell::Cell::new(None) };
-    }
-    STORE.with(|cell| {
-        cell.get().unwrap_or_else(|| {
-            #[allow(deprecated)]
-            let leaked: &'static MediaStore =
-                Box::leak(Box::new(MediaStore::new(FontSize::new(8, 16))));
-            cell.set(Some(leaked));
-            leaked
-        })
-    })
 }
 
 /// The escape-passthrough spike: the full rendering chain ratatui-image's

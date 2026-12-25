@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use kdl::{KdlDocument, KdlEntry, KdlEntryFormat, KdlNode, KdlValue};
 
-use super::kdl_util::{at, autoformat, child_nodes, node_error, parse_document};
+use super::kdl_util::{autoformat, child_nodes, node_error, parse_document};
 use super::*;
 use crate::{Result, theme_key_label};
 
@@ -159,16 +160,9 @@ fn scalar_bool(input: &str, node: &KdlNode) -> Result<Option<bool>> {
     }
 }
 
-/// A toggle node (`disabled`/`enabled`): no properties, no children, and at
-/// most one boolean argument that defaults to `#false`. The argument is the
-/// verb's truth value, folded into the block's disabled flag —
-/// `disabled <b>` sets it to `b`, `enabled <b>` to `!b` — so `disabled
-/// #true` turns a feature off and `enabled #true` turns it back on. The
-/// bare form is inert (`None`): plain flags keep their default (blocks that
-/// spell the toggle `disabled` are enabled by default, blocks spelling it
-/// `enabled` are disabled by default) and three-valued fields (`tool`
-/// overrides) stay unspecified.
-fn toggle_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
+/// The argument of a flag node (`disabled`/`enabled`, `auto-gen`, `sound`):
+/// no properties, no children, and at most one boolean argument.
+fn flag_node_arg(input: &str, node: &KdlNode) -> Result<Option<bool>> {
     if node.entries().iter().any(|entry| entry.name().is_some()) {
         return Err(node_error(
             input,
@@ -185,11 +179,24 @@ fn toggle_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
             None,
         ));
     }
-    let arg = match scalar_value(input, node)? {
-        None => None,
-        Some(KdlValue::Bool(value)) => Some(*value),
-        Some(_) => return Err(type_error(input, node, "a boolean")),
-    };
+    match scalar_value(input, node)? {
+        None => Ok(None),
+        Some(KdlValue::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(type_error(input, node, "a boolean")),
+    }
+}
+
+/// A toggle node (`disabled`/`enabled`): no properties, no children, and at
+/// most one boolean argument that defaults to `#false`. The argument is the
+/// verb's truth value, folded into the block's disabled flag —
+/// `disabled <b>` sets it to `b`, `enabled <b>` to `!b` — so `disabled
+/// #true` turns a feature off and `enabled #true` turns it back on. The
+/// bare form is inert (`None`): plain flags keep their default (blocks that
+/// spell the toggle `disabled` are enabled by default, blocks spelling it
+/// `enabled` are disabled by default) and three-valued fields (`tool`
+/// overrides) stay unspecified.
+fn toggle_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
+    let arg = flag_node_arg(input, node)?;
     match node.name().value() {
         "disabled" => Ok(arg),
         "enabled" => Ok(arg.map(|value| !value)),
@@ -205,27 +212,7 @@ fn toggle_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
 /// explicit `#false` turns off a switch whose default is on (`sound`), which
 /// has no other off spelling. Any other argument is an error.
 fn switch_flag(input: &str, node: &KdlNode) -> Result<Option<bool>> {
-    if node.entries().iter().any(|entry| entry.name().is_some()) {
-        return Err(node_error(
-            input,
-            node,
-            format!("`{}` takes no properties", node.name().value()),
-            None,
-        ));
-    }
-    if node.children().is_some() {
-        return Err(node_error(
-            input,
-            node,
-            format!("`{}` takes no children", node.name().value()),
-            None,
-        ));
-    }
-    Ok(Some(match scalar_value(input, node)? {
-        None => true,
-        Some(KdlValue::Bool(value)) => *value,
-        Some(_) => return Err(type_error(input, node, "a boolean")),
-    }))
+    Ok(Some(flag_node_arg(input, node)?.unwrap_or(true)))
 }
 
 fn scalar_string(input: &str, node: &KdlNode) -> Result<Option<String>> {
@@ -1166,7 +1153,7 @@ fn parse_registry_entry(node: &KdlNode, input: &str) -> Result<RegistryEntry> {
 /// initiated or, with `remote-first`, at startup.
 fn parse_custom_registry(node: &KdlNode, input: &str) -> Result<CustomRegistry> {
     reject_positionals(input, node)?;
-    reject_unknown_props(input, node, &[])?;
+    check_props(input, node, &[])?;
     let mut name = None;
     let mut url = None;
     let mut path = None;
@@ -1187,7 +1174,7 @@ fn parse_custom_registry(node: &KdlNode, input: &str) -> Result<CustomRegistry> 
                 input,
                 child,
                 &mut headers,
-                parse_registry_headers(child, input).map(Some),
+                parse_headers(child, input).map(Some),
             )?,
             "disabled" | "enabled" => {
                 set_once(input, child, &mut disabled, toggle_flag(input, child))?
@@ -1246,9 +1233,9 @@ fn parse_custom_registry(node: &KdlNode, input: &str) -> Result<CustomRegistry> 
     })
 }
 
-/// The `headers { … }` block of a `registry`: one string-valued node per
-/// header, kept in file order.
-fn parse_registry_headers(node: &KdlNode, input: &str) -> Result<Vec<(String, String)>> {
+/// The named string-valued children of a `headers { … }` block, in file order;
+/// a header given twice is an error.
+fn parse_headers(node: &KdlNode, input: &str) -> Result<Vec<(String, String)>> {
     let mut headers: Vec<(String, String)> = Vec::new();
     for child in child_nodes(node) {
         let name = child.name().value().to_string();
@@ -1403,7 +1390,7 @@ fn parse_tools(node: &KdlNode, input: &str) -> Result<ToolsConfig> {
 /// `cmd` with the `{{param}}` placeholders replaced by the call's arguments.
 fn parse_tool(node: &KdlNode, input: &str) -> Result<(String, StdioToolConfig)> {
     reject_positionals(input, node)?;
-    reject_unknown_props(input, node, &["name"])?;
+    check_props(input, node, &["name"])?;
     let name = name_prop(input, node, "tool")?;
     if name.starts_with("mcp__") {
         return Err(node_error(
@@ -1545,7 +1532,7 @@ fn parse_tool_param(node: &KdlNode, input: &str) -> Result<(String, ToolParam)> 
             ));
         }
     };
-    reject_unknown_props(input, node, &["type", "required", "description"])?;
+    check_props(input, node, &["type", "required", "description"])?;
     let required = property_bool(input, node, "required")?.unwrap_or(false);
     let description = property_string(input, node, "description")?;
     Ok((
@@ -1562,7 +1549,7 @@ fn parse_tool_param(node: &KdlNode, input: &str) -> Result<(String, ToolParam)> 
 /// process. Values may carry `$VAR` / `${VAR}` placeholders.
 fn parse_envs(node: &KdlNode, input: &str) -> Result<Option<EnvsConfig>> {
     reject_positionals(input, node)?;
-    reject_unknown_props(input, node, &["inherit"])?;
+    check_props(input, node, &["inherit"])?;
     let inherit = property_bool(input, node, "inherit")?;
     let mut entries = BTreeMap::new();
     for child in child_nodes(node) {
@@ -1658,7 +1645,7 @@ fn parse_mcp(node: &KdlNode, input: &str) -> Result<McpConfig> {
 /// as a child process.
 fn parse_mcp_stdio(node: &KdlNode, input: &str) -> Result<(String, McpStdioConfig)> {
     reject_positionals(input, node)?;
-    reject_unknown_props(input, node, &["name"])?;
+    check_props(input, node, &["name"])?;
     let name = name_prop(input, node, "mcp stdio server")?;
     let mut command = None;
     let mut args = None;
@@ -1693,7 +1680,7 @@ fn parse_mcp_stdio(node: &KdlNode, input: &str) -> Result<(String, McpStdioConfi
 /// streamable HTTP.
 fn parse_mcp_http(node: &KdlNode, input: &str) -> Result<(String, McpHttpConfig)> {
     reject_positionals(input, node)?;
-    reject_unknown_props(input, node, &["name"])?;
+    check_props(input, node, &["name"])?;
     let name = name_prop(input, node, "mcp http server")?;
     let mut url = None;
     let mut headers = None;
@@ -1704,7 +1691,7 @@ fn parse_mcp_http(node: &KdlNode, input: &str) -> Result<(String, McpHttpConfig)
                 input,
                 child,
                 &mut headers,
-                parse_web_search_headers(child, input),
+                parse_headers_block(child, input),
             )?,
             _ => {}
         }
@@ -1834,60 +1821,16 @@ fn reject_positionals(input: &str, node: &KdlNode) -> Result<()> {
     Ok(())
 }
 
-fn reject_unknown_props(input: &str, node: &KdlNode, allowed: &[&str]) -> Result<()> {
-    for entry in node.entries() {
-        let Some(name) = entry.name() else {
-            continue;
-        };
-        if !allowed.contains(&name.value()) {
-            return Err(entry_error(
-                input,
-                entry,
-                format!("unknown property `{}`", name.value()),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn entry_error(input: &str, entry: &KdlEntry, message: impl Into<String>) -> ConfigError {
-    at(
-        input,
-        entry.span().offset(),
-        entry.span().len(),
-        message,
-        None,
-    )
-}
-
 /// The single required positional string argument of a node (`param "url"`).
 fn single_positional_string(input: &str, node: &KdlNode, what: &str) -> Result<String> {
-    let mut positionals = node.entries().iter().filter(|entry| entry.name().is_none());
-    let Some(first) = positionals.next() else {
-        return Err(node_error(
+    scalar_string(input, node)?.ok_or_else(|| {
+        node_error(
             input,
             node,
             format!("`{what}` takes a single string argument"),
             None,
-        ));
-    };
-    if positionals.next().is_some() {
-        return Err(node_error(
-            input,
-            node,
-            format!("`{what}` takes a single argument"),
-            None,
-        ));
-    }
-    match first.value() {
-        KdlValue::String(value) => Ok(value.clone()),
-        _ => Err(node_error(
-            input,
-            node,
-            format!("`{what}` must be a string"),
-            None,
-        )),
-    }
+        )
+    })
 }
 
 fn parse_web_search(node: &KdlNode, input: &str) -> Result<WebSearchConfig> {
@@ -1908,7 +1851,7 @@ fn parse_web_search(node: &KdlNode, input: &str) -> Result<WebSearchConfig> {
                     input,
                     child,
                     &mut headers,
-                    parse_web_search_headers(child, input),
+                    parse_headers_block(child, input),
                 )?;
             }
             "params" => set_once(
@@ -1984,33 +1927,10 @@ fn parse_web_search_kind(input: &str, node: &KdlNode) -> Result<Option<WebSearch
     }
 }
 
-fn parse_web_search_headers(
-    node: &KdlNode,
-    input: &str,
-) -> Result<Option<BTreeMap<String, String>>> {
-    let mut headers = BTreeMap::new();
-    for child in child_nodes(node) {
-        let name = child.name().value().to_string();
-        if !is_header_token(&name) {
-            return Err(node_error(
-                input,
-                child,
-                format!("`{name}` is not a valid header name"),
-                None,
-            ));
-        }
-        let Some(value) = scalar_string(input, child)? else {
-            return Err(node_error(
-                input,
-                child,
-                format!("header `{name}` takes a single string value"),
-                None,
-            ));
-        };
-        if headers.insert(name.clone(), value).is_some() {
-            return Err(duplicate(input, child, &name));
-        }
-    }
+/// The `headers { … }` block as a map: one string-valued node per header (an
+/// empty block yields `None`).
+fn parse_headers_block(node: &KdlNode, input: &str) -> Result<Option<BTreeMap<String, String>>> {
+    let headers: BTreeMap<String, String> = parse_headers(node, input)?.into_iter().collect();
     Ok((!headers.is_empty()).then_some(headers))
 }
 
@@ -2123,76 +2043,91 @@ fn parse_param_remote(input: &str, child: &KdlNode) -> Result<String> {
     Ok(remote)
 }
 
-/// The value of a single named property entry, when present.
-fn property_string(input: &str, node: &KdlNode, name: &str) -> Result<Option<String>> {
+/// The value of a single named property entry, when present. A property given
+/// twice is an error, and the value must parse as the expected type.
+fn property<T: KdlProp>(input: &str, node: &KdlNode, name: &str) -> Result<Option<T>> {
     let mut found = None;
     for entry in node.entries() {
         if entry.name().is_some_and(|n| n.value() == name) {
             if found.is_some() {
                 return Err(duplicate(input, node, name));
             }
-            match entry.value() {
-                KdlValue::String(value) => found = Some(value.clone()),
-                _ => return Err(type_error(input, node, "a string")),
-            }
+            found = Some(T::from_kdl(input, node, entry.value())?);
         }
     }
     Ok(found)
+}
+
+/// One named property's KDL value, converted to `T` or rejected with the
+/// node's type error.
+trait KdlProp: Sized {
+    const EXPECTED: &'static str;
+    fn from_kdl(input: &str, node: &KdlNode, value: &KdlValue) -> Result<Self>;
+}
+
+impl KdlProp for String {
+    const EXPECTED: &'static str = "a string";
+    fn from_kdl(input: &str, node: &KdlNode, value: &KdlValue) -> Result<Self> {
+        match value {
+            KdlValue::String(value) => Ok(value.clone()),
+            _ => Err(type_error(input, node, Self::EXPECTED)),
+        }
+    }
+}
+
+impl KdlProp for bool {
+    const EXPECTED: &'static str = "a boolean";
+    fn from_kdl(input: &str, node: &KdlNode, value: &KdlValue) -> Result<Self> {
+        match value {
+            KdlValue::Bool(value) => Ok(*value),
+            _ => Err(type_error(input, node, Self::EXPECTED)),
+        }
+    }
+}
+
+impl KdlProp for usize {
+    const EXPECTED: &'static str = "an integer";
+    fn from_kdl(input: &str, node: &KdlNode, value: &KdlValue) -> Result<Self> {
+        match value {
+            KdlValue::Integer(value) => {
+                usize::try_from(*value).map_err(|_| range_error(input, node))
+            }
+            _ => Err(type_error(input, node, Self::EXPECTED)),
+        }
+    }
+}
+
+impl KdlProp for f64 {
+    const EXPECTED: &'static str = "a number";
+    fn from_kdl(input: &str, node: &KdlNode, value: &KdlValue) -> Result<Self> {
+        match value {
+            KdlValue::Float(value) => Ok(*value),
+            // Integers are accepted for a float property so `threshold 1` reads
+            // naturally.
+            KdlValue::Integer(value) => Ok(*value as f64),
+            _ => Err(type_error(input, node, Self::EXPECTED)),
+        }
+    }
+}
+
+/// The value of a single named string property entry, when present.
+fn property_string(input: &str, node: &KdlNode, name: &str) -> Result<Option<String>> {
+    property(input, node, name)
 }
 
 /// The value of a single named integer property entry, when present.
 fn property_usize(input: &str, node: &KdlNode, name: &str) -> Result<Option<usize>> {
-    let mut found = None;
-    for entry in node.entries() {
-        if entry.name().is_some_and(|n| n.value() == name) {
-            if found.is_some() {
-                return Err(duplicate(input, node, name));
-            }
-            match entry.value() {
-                KdlValue::Integer(value) => {
-                    found = Some(usize::try_from(*value).map_err(|_| range_error(input, node))?);
-                }
-                _ => return Err(type_error(input, node, "an integer")),
-            }
-        }
-    }
-    Ok(found)
+    property(input, node, name)
 }
 
 /// The value of a single named boolean property entry, when present.
 fn property_bool(input: &str, node: &KdlNode, name: &str) -> Result<Option<bool>> {
-    let mut found = None;
-    for entry in node.entries() {
-        if entry.name().is_some_and(|n| n.value() == name) {
-            if found.is_some() {
-                return Err(duplicate(input, node, name));
-            }
-            match entry.value() {
-                KdlValue::Bool(value) => found = Some(*value),
-                _ => return Err(type_error(input, node, "a boolean")),
-            }
-        }
-    }
-    Ok(found)
+    property(input, node, name)
 }
 
-/// The value of a single named number property entry, when present. Integers
-/// are accepted for a float property so `threshold 1` reads naturally.
+/// The value of a single named number property entry, when present.
 fn property_float(input: &str, node: &KdlNode, name: &str) -> Result<Option<f64>> {
-    let mut found = None;
-    for entry in node.entries() {
-        if entry.name().is_some_and(|n| n.value() == name) {
-            if found.is_some() {
-                return Err(duplicate(input, node, name));
-            }
-            match entry.value() {
-                KdlValue::Float(value) => found = Some(*value),
-                KdlValue::Integer(value) => found = Some(*value as f64),
-                _ => return Err(type_error(input, node, "a number")),
-            }
-        }
-    }
-    Ok(found)
+    property(input, node, name)
 }
 
 fn parse_permissions(node: &KdlNode, input: &str) -> Result<PermissionsConfig> {
@@ -3012,8 +2947,8 @@ fn check_props(input: &str, node: &KdlNode, known: &[&str]) -> Result<()> {
 fn parse_path_rules(node: &KdlNode, input: &str) -> Result<Vec<PathRule>> {
     check_props(input, node, &["except-hidden", "exact", "mode"])?;
     let verb = rule_verb(input, node)?;
-    let except_hidden = prop_bool(input, node, "except-hidden")?;
-    let exact = prop_bool(input, node, "exact")?;
+    let except_hidden = property_bool(input, node, "except-hidden")?;
+    let exact = property_bool(input, node, "exact")?;
     let mode_raw = property_string(input, node, "mode")?;
     if mode_raw.is_some() && verb != Verb::Allow {
         return Err(node_error(
@@ -3101,30 +3036,6 @@ fn rule_patterns(input: &str, node: &KdlNode, what: &str) -> Result<Vec<String>>
             None,
         )
     })
-}
-
-/// The value of a single named boolean property entry, when present.
-fn prop_bool(input: &str, node: &KdlNode, name: &str) -> Result<Option<bool>> {
-    let mut found = None;
-    for entry in node.entries() {
-        if entry.name().is_some_and(|n| n.value() == name) {
-            if found.is_some() {
-                return Err(duplicate(input, node, name));
-            }
-            match entry.value() {
-                KdlValue::Bool(value) => found = Some(*value),
-                _ => {
-                    return Err(node_error(
-                        input,
-                        node,
-                        format!("`{name}` must be a boolean"),
-                        None,
-                    ));
-                }
-            }
-        }
-    }
-    Ok(found)
 }
 
 fn parse_scenes(node: &KdlNode, input: &str) -> Result<ScenesConfig> {

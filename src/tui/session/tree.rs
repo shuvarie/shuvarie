@@ -1,15 +1,15 @@
 use ratatui::layout::Constraint::{Length, Min};
 use ratatui::prelude::*;
-use ratatui::widgets::{List, ListItem, Paragraph};
+use ratatui::widgets::{ListItem, Paragraph};
 use shuvarie_core::Role;
 use shuvarie_core::session::TreeNodeTool;
 use termina::event::{KeyCode, KeyEvent};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::theme;
-use crate::tui::add_provider::centered_rect;
-use crate::tui::list::scroll_offset_for;
+use crate::tui::list::{self, scroll_offset_for};
 use crate::tui::popup;
+use crate::tui::popup::centered_rect;
 use crate::tui::utils::ctrl;
 
 pub enum TreeMessage {
@@ -272,21 +272,14 @@ impl TreePopup {
                     .fg(theme::text_muted())
                     .render(list_area, buf);
             } else {
-                let offset = scroll_offset_for(
+                list::render_window(
+                    buf,
+                    list_area,
+                    &self.rows,
                     self.selected,
                     self.offset,
-                    list_area.height as usize,
-                    self.rows.len(),
+                    |row, is_selected| self.render_row(row, is_selected),
                 );
-                let items: Vec<ListItem> = self
-                    .rows
-                    .iter()
-                    .enumerate()
-                    .skip(offset)
-                    .take(list_area.height as usize)
-                    .map(|(idx, row)| self.render_row(row, idx == self.selected))
-                    .collect();
-                Widget::render(List::new(items), list_area, buf);
             }
 
             let hint = if self.confirm_delete {

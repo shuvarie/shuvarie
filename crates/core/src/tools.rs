@@ -406,7 +406,7 @@ pub fn all_tools(
             .with_progress(progress.clone())
     }));
     tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
-        DeleteFile::new(locks.clone(), access)
+        DeleteFile::new(Some(lsp.clone()), locks.clone(), access)
     }));
     tools.extend(scene_tool("run_shell", scene, &access, true, |access| {
         RunShell::new(
@@ -561,7 +561,7 @@ pub fn subagent_tools(
             .with_progress(progress.clone())
     }));
     tools.extend(scene_tool("delete_file", scene, &access, true, |access| {
-        DeleteFile::new(locks.clone(), access)
+        DeleteFile::new(Some(lsp.clone()), locks.clone(), access)
     }));
     tools.extend(scene_tool("run_shell", scene, &access, true, |access| {
         RunShell::new(

@@ -1,33 +1,22 @@
 //! End-to-end test through the real child-process transport: the manager
-//! spawns the `mcp-test-server` example binary (built by `cargo test`),
-//! lists its tools, calls one, and disconnects.
+//! spawns the `mcp-test-server` helper binary, lists its tools, calls one,
+//! and disconnects.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use shuvarie_mcp::{EnvSpec, McpManager, McpServerSpec};
 
-/// The built example binary; `cargo test` compiles examples, but a missing
-/// path (unusual profile or target layout) skips the test instead of
-/// failing it.
-fn example_binary() -> Option<String> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/debug/examples/mcp-test-server"
-    );
-    Path::new(path).exists().then(|| path.to_string())
-}
+/// The helper server, built and located by cargo for this test (it is a
+/// `[[bin]]` of the package, so `cargo test` cannot run this test without
+/// having built it).
+const TEST_SERVER: &str = env!("CARGO_BIN_EXE_mcp-test-server");
 
 #[tokio::test]
 async fn stdio_end_to_end_through_child_process() {
-    let Some(bin) = example_binary() else {
-        eprintln!("skipping: mcp-test-server example binary not found");
-        return;
-    };
     let mut manager = McpManager::new(BTreeMap::from([(
         "test".to_string(),
         McpServerSpec::Stdio {
-            command: bin,
+            command: TEST_SERVER.to_string(),
             args: Vec::new(),
             envs: EnvSpec::default(),
         },

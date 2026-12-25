@@ -8,7 +8,7 @@
 use ratatui::{
     Frame,
     buffer::Buffer,
-    layout::Rect,
+    layout::{Margin, Rect},
     style::{Modifier, Style},
     symbols::border,
     text::Line,
@@ -17,6 +17,64 @@ use ratatui::{
 use tui_popup::{KnownSize, Popup};
 
 use super::theme;
+
+/// A centred dialog rect: `percent_x`% of `area`'s width and `percent_y`% of
+/// its height, centred within it. Every ordinary dialog paints through this,
+/// so the resize hook measures the same rect the view paints.
+pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let pop_w = area.width * percent_x / 100;
+    let pop_h = area.height * percent_y / 100;
+    let x = area.x + (area.width.saturating_sub(pop_w)) / 2;
+    let y = area.y + (area.height.saturating_sub(pop_h)) / 2;
+    Rect::new(x, y, pop_w, pop_h)
+}
+
+/// The rect an onboarding page fills: the whole viewport, inset by a small
+/// margin so a fullscreen dialog keeps a border's worth of room from the
+/// terminal's edges.
+pub fn fullscreen_rect(area: Rect) -> Rect {
+    area.inner(Margin {
+        vertical: 1,
+        horizontal: 2,
+    })
+}
+
+/// The rect a dialog paints into: [`centered_rect`] for the ordinary popup,
+/// [`fullscreen_rect`] when the dialog is one fullscreen page of the
+/// onboarding flow.
+pub fn dialog_rect(area: Rect, fullscreen: bool, percent_x: u16, percent_y: u16) -> Rect {
+    if fullscreen {
+        fullscreen_rect(area)
+    } else {
+        centered_rect(percent_x, percent_y, area)
+    }
+}
+
+/// The height of the list inside `popup`'s border ring once `fixed_rows` are
+/// spent on everything but the list (a search input, a status line, the hint
+/// bar); `None` when nothing is left to paint.
+pub fn inner_list_height(popup: Rect, fixed_rows: u16) -> Option<u16> {
+    if popup.width < 2 || popup.height < 2 {
+        return None;
+    }
+    let inner_height = popup.height - 2;
+    (inner_height > fixed_rows).then(|| inner_height - fixed_rows)
+}
+
+/// The scrollable list height of a dialog popup: [`inner_list_height`] of the
+/// rect the dialog paints at. `percent` is the dialog's `(x, y)` share of the
+/// frame.
+pub fn list_height(
+    area: Rect,
+    fullscreen: bool,
+    percent: (u16, u16),
+    fixed_rows: u16,
+) -> Option<u16> {
+    inner_list_height(
+        dialog_rect(area, fullscreen, percent.0, percent.1),
+        fixed_rows,
+    )
+}
 
 /// Paints a themed popup dialog across exactly `rect` — the outer area
 /// including the border ring (the same `centered_rect` geometry the dialog

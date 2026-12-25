@@ -15,9 +15,20 @@ use crate::tui::utils::num::fmt_scaled_number;
 use super::list::{render_list_item_line, scroll_offset_for};
 use super::registry::{RegistryManager, SyncSource};
 use super::search::{Search, SearchMessage, filter_indices};
-use super::{add_provider::dialog_rect, popup, theme};
+use super::{popup, theme};
 
 use shuvarie_core::{Connections, Model};
+
+/// The dialog's share of the frame: `(x%, y%)`.
+const POPUP_PERCENT: (u16, u16) = (60, 60);
+/// Rows outside the list: the search input and the hint bar.
+const FIXED_ROWS: u16 = 2;
+
+/// The height of the model list painted into `area` (the onboarding page
+/// fills the viewport instead of centring).
+pub fn list_height(area: Rect, fullscreen: bool) -> Option<u16> {
+    popup::list_height(area, fullscreen, POPUP_PERCENT, FIXED_ROWS)
+}
 
 pub enum ModelPickerMessage {
     Search(SearchMessage),
@@ -507,7 +518,7 @@ impl ModelPicker {
         if !self.open {
             return;
         }
-        let popup = dialog_rect(area, fullscreen, 60, 60);
+        let popup = popup::dialog_rect(area, fullscreen, POPUP_PERCENT.0, POPUP_PERCENT.1);
         let title = if fullscreen {
             "Choose a model"
         } else {
@@ -806,6 +817,16 @@ mod tests {
         assert!(matches!(p.rows[0], Row::Custom));
         p.update(ModelPickerMessage::Search(SearchMessage::Backspace));
         assert!(!matches!(p.rows[0], Row::Custom));
+    }
+
+    #[test]
+    fn pasting_a_model_id_keeps_every_character() {
+        let mut p = picker();
+        p.update(ModelPickerMessage::Search(SearchMessage::Paste(
+            "acme-big".to_string(),
+        )));
+        assert_eq!(p.search.query, "acme-big");
+        assert!(matches!(p.rows[0], Row::Custom));
     }
 
     #[test]

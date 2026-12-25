@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::time::Instant;
 
 use ratatui::prelude::*;
@@ -7,6 +6,7 @@ use super::super::md_cache::MdCache;
 use super::format_duration_ms;
 use crate::tui::session::segment::{BLOCK_PADDING, BodyChunk, Segment};
 use crate::tui::session::virtualizer::TurnEst;
+use crate::tui::utils::memo::Memo;
 use crate::tui::{spinner, theme};
 
 /// Thinking/reasoning text streamed during a turn — it may appear at any
@@ -26,7 +26,7 @@ pub struct ReasoningBlock {
     /// Bumped on append/toggle/finish: keys the cached estimate so streaming
     /// appends do not rescan the whole body per token.
     rev: u64,
-    est_cache: RefCell<Option<(u64, bool, bool, TurnEst)>>,
+    est_cache: Memo<(u64, bool, bool), TurnEst>,
 }
 
 impl ReasoningBlock {
@@ -41,7 +41,7 @@ impl ReasoningBlock {
             started_at: Some(Instant::now()),
             duration_ms: 0,
             rev: 0,
-            est_cache: RefCell::new(None),
+            est_cache: Memo::new(),
         }
     }
 
@@ -56,7 +56,7 @@ impl ReasoningBlock {
             started_at: None,
             duration_ms,
             rev: 0,
-            est_cache: RefCell::new(None),
+            est_cache: Memo::new(),
         }
     }
 
@@ -108,23 +108,19 @@ impl ReasoningBlock {
     pub(super) fn est(&self) -> TurnEst {
         let counters = self.cache.est_counters();
         let rendered = counters.is_some();
-        if let Some((rev, expanded, was_rendered, est)) = self.est_cache.borrow().as_ref()
-            && *rev == self.rev
-            && *expanded == self.expanded
-            && *was_rendered == rendered
-        {
-            return *est;
-        }
-        let body = match counters {
-            Some((lines, _)) => lines,
-            None => self.text.lines().count() as u32,
-        };
-        let est = TurnEst {
-            reasoning_rows: 2 * u32::from(BLOCK_PADDING.1) + 1 + u32::from(self.expanded) * body,
-            ..TurnEst::default()
-        };
-        *self.est_cache.borrow_mut() = Some((self.rev, self.expanded, rendered, est));
-        est
+        self.est_cache
+            .get_or_insert_with((self.rev, self.expanded, rendered), || {
+                let body = match counters {
+                    Some((lines, _)) => lines,
+                    None => self.text.lines().count() as u32,
+                };
+                TurnEst {
+                    reasoning_rows: 2 * u32::from(BLOCK_PADDING.1)
+                        + 1
+                        + u32::from(self.expanded) * body,
+                    ..TurnEst::default()
+                }
+            })
     }
 
     /// One padded segment: the header line, plus the markdown body chunks
@@ -232,6 +228,10 @@ mod tests {
 
     #[test]
     fn expanded_big_body_renders_sliced_and_matches_materialized() {
+        // The comparison holds fg/bg colors, which come from the process-wide
+        // palette: another test swapping it mid-test would change one render
+        // and not the other.
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut block = ReasoningBlock::finished(body(300), 1_000);
         block.toggle();
         let width = 80u16;

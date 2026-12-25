@@ -373,6 +373,19 @@ pub enum KeyAction {
     RecallSteered,
     /// Recall the stacked steered prompts into the composer.
     RecallSteeredStack,
+    /// Scroll the chat history up one wheel step (recalls the composer's
+    /// prompt history first when it holds entries).
+    ScrollUp,
+    /// Scroll the chat history down one wheel step.
+    ScrollDown,
+    /// Scroll the chat history half a page toward the start.
+    ScrollHalfUp,
+    /// Scroll the chat history half a page toward the end.
+    ScrollHalfDown,
+    /// Scroll the chat history a full page toward the start.
+    ScrollPageUp,
+    /// Scroll the chat history a full page toward the end.
+    ScrollPageDown,
 }
 
 impl KeyAction {
@@ -403,6 +416,12 @@ impl KeyAction {
         Self::SidebarToggle,
         Self::RecallSteered,
         Self::RecallSteeredStack,
+        Self::ScrollUp,
+        Self::ScrollDown,
+        Self::ScrollHalfUp,
+        Self::ScrollHalfDown,
+        Self::ScrollPageUp,
+        Self::ScrollPageDown,
     ];
 
     /// The jump-to-tab actions in tab-position order.
@@ -446,6 +465,12 @@ impl KeyAction {
             Self::SidebarToggle => "sidebar-toggle",
             Self::RecallSteered => "recall-steered",
             Self::RecallSteeredStack => "recall-steered-stack",
+            Self::ScrollUp => "scroll-up",
+            Self::ScrollDown => "scroll-down",
+            Self::ScrollHalfUp => "scroll-half-up",
+            Self::ScrollHalfDown => "scroll-half-down",
+            Self::ScrollPageUp => "scroll-page-up",
+            Self::ScrollPageDown => "scroll-page-down",
         }
     }
 
@@ -488,6 +513,18 @@ impl KeyAction {
         const CTRL_W: &[KeyChord] = &[KeyChord::ctrl(Key::Char('w'))];
         const ALT_UP: &[KeyChord] = &[KeyChord::alt(Key::Up)];
         const ALT_SHIFT_UP: &[KeyChord] = &[KeyChord::alt_shift(Key::Up)];
+        const CTRL_N: &[KeyChord] = &[KeyChord::ctrl(Key::Char('n'))];
+        const CTRL_P: &[KeyChord] = &[KeyChord::ctrl(Key::Char('p'))];
+        const SCROLL_HALF_UP: &[KeyChord] = &[
+            KeyChord::ctrl(Key::Char('u')),
+            KeyChord::alt(Key::Char('v')),
+        ];
+        const SCROLL_HALF_DOWN: &[KeyChord] = &[
+            KeyChord::ctrl(Key::Char('d')),
+            KeyChord::ctrl(Key::Char('v')),
+        ];
+        const SCROLL_PAGE_UP: &[KeyChord] = &[KeyChord::ctrl(Key::Char('b'))];
+        const SCROLL_PAGE_DOWN: &[KeyChord] = &[KeyChord::ctrl(Key::Char('f'))];
         match self {
             Self::Quit | Self::Copy | Self::ClearInput => CTRL_C,
             Self::Cut => CTRL_X,
@@ -512,6 +549,12 @@ impl KeyAction {
             Self::SidebarToggle => CTRL_W,
             Self::RecallSteered => ALT_UP,
             Self::RecallSteeredStack => ALT_SHIFT_UP,
+            Self::ScrollUp => CTRL_P,
+            Self::ScrollDown => CTRL_N,
+            Self::ScrollHalfUp => SCROLL_HALF_UP,
+            Self::ScrollHalfDown => SCROLL_HALF_DOWN,
+            Self::ScrollPageUp => SCROLL_PAGE_UP,
+            Self::ScrollPageDown => SCROLL_PAGE_DOWN,
         }
     }
 }
@@ -560,6 +603,8 @@ impl KeysConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Config;
+    use crate::config_kdl;
 
     fn chord(text: &str) -> KeyChord {
         KeyChord::parse(text).unwrap_or_else(|e| panic!("`{text}` should parse: {e}"))
@@ -662,5 +707,128 @@ mod tests {
         assert_eq!(config.label(KeyAction::CommandMenu), None);
         // Untouched actions keep their defaults.
         assert_eq!(config.chords(KeyAction::HistorySearch), &[chord("Ctrl+R")]);
+    }
+
+    #[test]
+    fn keys_section_parses_overrides_and_unbinds() {
+        let text = r#"
+            keys {
+                command-menu "Ctrl+K"
+                history-search "Ctrl+R" "Ctrl+Shift+R"
+                cycle-variant
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        let keys = &parsed.keys;
+        assert_eq!(
+            keys.chords(KeyAction::CommandMenu),
+            &[KeyChord::parse("Ctrl+K").unwrap()]
+        );
+        assert_eq!(
+            keys.chords(KeyAction::HistorySearch),
+            &[
+                KeyChord::parse("Ctrl+R").unwrap(),
+                KeyChord::parse("Ctrl+Shift+R").unwrap()
+            ]
+        );
+        assert!(keys.chords(KeyAction::CycleVariant).is_empty());
+        // An action the section does not mention keeps its default.
+        assert_eq!(
+            keys.chords(KeyAction::ToggleDrawer),
+            KeyAction::ToggleDrawer.default_chords()
+        );
+    }
+
+    #[test]
+    fn keys_section_round_trips() {
+        let text = r#"
+            keys {
+                command-menu "Ctrl+K"
+                cycle-variant
+                tab-1 "Alt+F1"
+            }
+        "#;
+        let parsed = config_kdl::from_kdl(text).unwrap();
+        let rendered = config_kdl::to_kdl(&parsed).unwrap();
+        assert!(rendered.contains("keys {"), "{rendered}");
+        assert!(
+            rendered.contains("command-menu \"Ctrl+K\"")
+                || rendered.contains("command-menu Ctrl+K"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("cycle-variant"), "{rendered}");
+        assert!(
+            rendered.contains("tab-1 \"Alt+F1\"") || rendered.contains("tab-1 Alt+F1"),
+            "{rendered}"
+        );
+        let reparsed = config_kdl::from_kdl(&rendered).unwrap();
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn keys_section_is_omitted_at_defaults() {
+        let rendered = config_kdl::to_kdl(&Config::default()).unwrap();
+        assert!(!rendered.contains("keys"), "{rendered}");
+    }
+
+    #[test]
+    fn keys_section_parse_errors() {
+        for (text, needle) in [
+            ("keys { bogus \"Ctrl+K\" }", "unknown key action"),
+            ("keys \"Ctrl+K\"", "no positional arguments"),
+            ("keys { command-menu \"NotAKey\" }", "unknown key"),
+            ("keys { command-menu 42 }", "key chord strings"),
+            ("keys { command-menu \"Ctrl+K\" \"Ctrl+K\" }", "duplicate"),
+            (
+                "keys {\n    command-menu \"Ctrl+K\"\n    command-menu \"Ctrl+J\"\n}",
+                "duplicate",
+            ),
+            ("keys { command-menu \"Ctrl+K\" { } }", "takes no children"),
+            (
+                "keys { command-menu \"Ctrl+K\" x=1 }",
+                "takes no properties",
+            ),
+        ] {
+            let err = config_kdl::from_kdl(text).unwrap_err();
+            assert!(
+                err.to_string().contains(needle),
+                "`{text}` -> `{err}` should mention `{needle}`"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_chain_merges_per_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let global = dir.path().join("global.kdl");
+        let top = dir.path().join("shuvarie.kdl");
+        std::fs::write(
+            &global,
+            r#"
+            keys {
+                command-menu "Ctrl+K"
+                history-search "F3"
+            }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(&top, r#"keys { command-menu "Ctrl+J" }"#).unwrap();
+
+        let config = Config::load_chain(&[(top, true), (global, false)]).unwrap();
+        assert_eq!(
+            config.keys.chords(KeyAction::CommandMenu),
+            &[KeyChord::parse("Ctrl+J").unwrap()],
+            "the local layer overrides its action"
+        );
+        assert_eq!(
+            config.keys.chords(KeyAction::HistorySearch),
+            &[KeyChord::parse("F3").unwrap()],
+            "the global layer's other overrides survive"
+        );
+        assert_eq!(
+            config.keys.chords(KeyAction::ToggleDrawer),
+            KeyAction::ToggleDrawer.default_chords(),
+            "unmentioned actions keep their defaults"
+        );
     }
 }

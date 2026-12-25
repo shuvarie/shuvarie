@@ -1264,7 +1264,7 @@ mod tests {
                 "todo",
                 r#"{"op":"add","text":"worker"}"#,
                 true,
-                Some("edit_files".into()),
+                Some("subagent".into()),
             ),
         ];
         let state = TodoState::from_records(&records);
