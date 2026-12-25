@@ -72,6 +72,7 @@ fn roster(
         &config.tools.tools,
         mcp,
         mcp_roster,
+        None,
         // These rosters are what the model is offered directly; codemode's
         // wiring is a turn's, so a test that wants the tool builds it.
         None,

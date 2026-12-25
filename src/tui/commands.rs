@@ -46,6 +46,10 @@ pub enum CommandAction {
     /// Ask a side question in a detached fork of the conversation: the main
     /// turn keeps running and nothing from the fork is saved (`/btw <question>`).
     Btw,
+    /// Run a long-running objective autonomously (`/goal <objective>`): goal
+    /// mode keeps the agent working across turns until it declares the goal
+    /// complete or cancels it.
+    Goal,
     Reload,
     McpServers,
     McpReconnect,
@@ -57,7 +61,7 @@ pub enum CommandAction {
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 36] = [
+    pub const ALL: [CommandAction; 37] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -86,6 +90,7 @@ impl CommandAction {
         CommandAction::Compact,
         CommandAction::Uncompact,
         CommandAction::Btw,
+        CommandAction::Goal,
         CommandAction::Reload,
         CommandAction::McpServers,
         CommandAction::McpReconnect,
@@ -126,6 +131,7 @@ impl CommandAction {
             CommandAction::Compact => "compact",
             CommandAction::Uncompact => "uncompact",
             CommandAction::Btw => "btw",
+            CommandAction::Goal => "goal",
             CommandAction::Reload => "reload",
             CommandAction::McpServers => "mcp",
             CommandAction::McpReconnect => "mcp-reconnect",
@@ -169,6 +175,7 @@ impl CommandAction {
                 | CommandAction::Compact
                 | CommandAction::EditTitle
                 | CommandAction::Export
+                | CommandAction::Goal
                 | CommandAction::NewTab
                 | CommandAction::McpReconnect
                 | CommandAction::OpenScenePicker
@@ -391,6 +398,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "Side question",
             "Ask a side question without interrupting the main turn (never saved)",
             CommandAction::Btw,
+        ),
+        CommandEntry::builtin(
+            "Goal",
+            "Run an objective autonomously until verified complete; bare /goal shows the goals",
+            CommandAction::Goal,
         ),
         CommandEntry::builtin(
             "Reload skills",
@@ -970,6 +982,34 @@ mod tests {
         );
         assert_eq!(parse_command("//btw why"), None);
         assert_eq!(parse_command("::btw why"), None);
+    }
+
+    #[test]
+    fn parse_recognizes_goal_command() {
+        assert_eq!(
+            parse_command("/goal Migrate the auth package and make all tests pass"),
+            Some(ParsedCommand {
+                action: CommandAction::Goal,
+                args: Some("Migrate the auth package and make all tests pass".into())
+            })
+        );
+        assert_eq!(
+            parse_command(":GOAL fix the build"),
+            Some(ParsedCommand {
+                action: CommandAction::Goal,
+                args: Some("fix the build".into())
+            })
+        );
+        assert_eq!(
+            parse_command("/goal"),
+            Some(ParsedCommand {
+                action: CommandAction::Goal,
+                args: None
+            })
+        );
+        // The doubled prefix escapes it into prose.
+        assert_eq!(parse_command("//goal fix the build"), None);
+        assert_eq!(parse_command("::goal fix the build"), None);
     }
 
     #[test]

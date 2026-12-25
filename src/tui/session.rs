@@ -215,6 +215,12 @@ pub enum SessionMessage {
     SetCustomCommands {
         commands: Vec<shuvarie_core::CustomCommand>,
     },
+    /// Replaces the conversation's goals (`/goal`) as the core last reported
+    /// them: the active one shows above the composer and the sidebar lists
+    /// every goal with its status.
+    SetGoals {
+        goals: Vec<shuvarie_core::Goal>,
+    },
     /// Run a custom command picked from the Ctrl+M menu: expand its template
     /// (menu launches carry no arguments) and send it.
     RunCustomCommand {
@@ -533,6 +539,9 @@ pub struct SessionScreen {
     /// The session's todo chapters, and which one is current (`/todo` reads
     /// the current chapter at open).
     todo_board: shuvarie_core::tools::todos::TodoBoard,
+    /// The conversation's goals (`/goal`), oldest first, as the core last
+    /// reported them; at most one is active.
+    goals: Vec<shuvarie_core::Goal>,
     skills: Vec<Skill>,
     custom_commands: Vec<shuvarie_core::CustomCommand>,
     /// Last painted layout rects, for mouse zone routing between frames.
@@ -573,11 +582,15 @@ struct PageLayout {
     /// panel's) area.
     history_inner: Rect,
     strip_area: Rect,
+    /// The Active Goal indicator row directly above the composer (1 row while
+    /// a goal is active, 0 otherwise).
+    goal_area: Rect,
     input_area: Rect,
     status_area: Rect,
     info_area: Rect,
     footer_area: Rect,
     working_rows: u16,
+    goal_rows: u16,
     strip_rows: u16,
     collapsed: bool,
 }
@@ -632,6 +645,7 @@ impl SessionScreen {
             last_escape: None,
             working_todos: Vec::new(),
             todo_board: shuvarie_core::tools::todos::TodoBoard::default(),
+            goals: Vec::new(),
             skills: Vec::new(),
             custom_commands: Vec::new(),
             input_area: Cell::new(Rect::default()),
@@ -1253,7 +1267,7 @@ impl SessionScreen {
             }
             if matches!(
                 cmd.action,
-                CommandAction::ManageAttachments | CommandAction::Btw
+                CommandAction::ManageAttachments | CommandAction::Btw | CommandAction::Goal
             ) {
                 // A dialog over the strip, or a side question that leaves the
                 // composer's attachments for the next main send: hand the chips
@@ -1704,6 +1718,11 @@ impl SessionScreen {
                 self.slash.set_custom_commands(&commands);
                 None
             }
+            SessionMessage::SetGoals { goals } => {
+                self.goals = goals.clone();
+                self.sidebar.update(SidebarMessage::SetGoals { goals });
+                None
+            }
             SessionMessage::RunCustomCommand { name } => self.run_custom(&name, None),
             SessionMessage::UsageUpdate {
                 usage,
@@ -1945,6 +1964,9 @@ impl SessionScreen {
                 self.sidebar
                     .update(SidebarMessage::SetContextRequest { usage: None });
                 self.sync_todos(shuvarie_core::tools::todos::TodoBoard::default());
+                self.goals.clear();
+                self.sidebar
+                    .update(SidebarMessage::SetGoals { goals: Vec::new() });
                 None
             }
             SessionMessage::Loaded { id, title, session } => {
@@ -2243,6 +2265,17 @@ impl SessionScreen {
         self.todo_board.current()
     }
 
+    /// The conversation's active goal (`/goal`), when goal mode is in force.
+    pub fn active_goal(&self) -> Option<&shuvarie_core::Goal> {
+        self.goals.iter().rev().find(|goal| goal.status.is_active())
+    }
+
+    /// The conversation's goals (`/goal`), oldest first, as the core last
+    /// reported them: what the bare `/goal` dialog snapshots at open.
+    pub fn goals(&self) -> &[shuvarie_core::Goal] {
+        &self.goals
+    }
+
     /// Fold a finished `todo` tool call's output into the board. A successful
     /// call renders the chapter it left current, header and item rows alike;
     /// the `chapters` overview and failed calls render neither, so they leave
@@ -2369,6 +2402,9 @@ impl SessionScreen {
             self.input.desired_height(prompt_width as usize)
         };
         let working_rows = working_rows(&self.working_todos);
+        // One row above the composer while a goal is active: the `/goal`
+        // indicator naming the goal being pursued.
+        let goal_rows = u16::from(self.active_goal().is_some());
         let strip_rows = if self.permission.open
             || self.question.open
             || self.passphrase.open
@@ -2383,6 +2419,7 @@ impl SessionScreen {
             todos_area,
             history_area,
             strip_area,
+            goal_area,
             input_area,
             status_area,
             info_area,
@@ -2392,6 +2429,7 @@ impl SessionScreen {
             Length(working_rows),
             Min(0),
             Length(strip_rows),
+            Length(goal_rows),
             Length(input_height),
             Length(1),
             Length(u16::from(collapsed)),
@@ -2409,11 +2447,13 @@ impl SessionScreen {
             history_area,
             history_inner,
             strip_area,
+            goal_area,
             input_area,
             status_area,
             info_area,
             footer_area,
             working_rows,
+            goal_rows,
             strip_rows,
             collapsed,
         }
@@ -2435,11 +2475,13 @@ impl SessionScreen {
             history_area,
             history_inner,
             strip_area,
+            goal_area,
             input_area,
             status_area,
             info_area,
             footer_area,
             working_rows,
+            goal_rows,
             strip_rows,
             collapsed,
             ..
@@ -2486,6 +2528,16 @@ impl SessionScreen {
         {
             let strip_block = Block::new().padding(Padding::horizontal(2));
             frame.render_widget(Paragraph::new(lines), strip_block.inner(strip_area));
+        }
+
+        // The Active Goal indicator sits directly above the composer while
+        // goal mode is in force.
+        if goal_rows > 0
+            && let Some(goal) = self.active_goal()
+        {
+            let goal_block = Block::new().padding(Padding::horizontal(2));
+            let inner = goal_block.inner(goal_area);
+            frame.render_widget(Paragraph::new(active_goal_line(goal, inner.width)), inner);
         }
 
         if self.permission.open {
@@ -2976,6 +3028,26 @@ fn pending_strip_lines(pending: &[PendingAttachment]) -> Option<Vec<Line<'static
         lines.push(Line::from(format!("… +{overflow} more")).fg(theme::text_muted()));
     }
     Some(lines)
+}
+
+/// The Active Goal indicator row: the goal id and status, the objective
+/// (elided to the row), and how far goal mode has continued it.
+fn active_goal_line(goal: &shuvarie_core::Goal, width: u16) -> Line<'static> {
+    let prefix = format!("◆ Active Goal #{}", goal.id);
+    let suffix = if goal.continuations > 0 {
+        format!(" · ×{}", goal.continuations)
+    } else {
+        String::new()
+    };
+    let reserved =
+        UnicodeWidthStr::width(prefix.as_str()) + UnicodeWidthStr::width(suffix.as_str()) + 3;
+    let budget = usize::from(width).saturating_sub(reserved);
+    Line::from(vec![
+        Span::raw(prefix).fg(theme::accent()).bold(),
+        Span::raw(" — ").fg(theme::text_muted()),
+        elided_span(&goal.objective, budget, theme::text()),
+        Span::raw(suffix).fg(theme::text_dim()),
+    ])
 }
 
 /// Rows the working-todos strip occupies below the title bar: one per

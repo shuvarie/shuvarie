@@ -37,6 +37,9 @@ pub struct Sidebar {
     pub skill_warnings: Vec<SkillWarning>,
     pub todos_done: usize,
     pub todos_total: usize,
+    /// The conversation's goals (`/goal`), oldest first; at most one is
+    /// active. The Goals section lists them with their status.
+    pub goals: Vec<shuvarie_core::Goal>,
     /// Default expansion from `[ui] sidebar`.
     pref: SidebarPref,
     /// Manual Ctrl+W override; wins over `pref` until the config changes it.
@@ -90,6 +93,10 @@ pub enum SidebarMessage {
         done: usize,
         total: usize,
     },
+    /// Replaces the conversation's goals (`/goal`).
+    SetGoals {
+        goals: Vec<shuvarie_core::Goal>,
+    },
     /// Installs the startup workspace (cwd + git branch) shown above the
     /// Context section and on the collapsed footer line.
     SetWorkspace {
@@ -140,6 +147,7 @@ impl Sidebar {
             skill_warnings: Vec::new(),
             todos_done: 0,
             todos_total: 0,
+            goals: Vec::new(),
             pref: SidebarPref::Auto,
             manual: None,
             width: 0,
@@ -189,6 +197,9 @@ impl Sidebar {
             SidebarMessage::SetTodos { done, total } => {
                 self.todos_done = done;
                 self.todos_total = total;
+            }
+            SidebarMessage::SetGoals { goals } => {
+                self.goals = goals;
             }
             SidebarMessage::SetWorkspace { workspace } => {
                 self.workspace = workspace;
@@ -361,6 +372,41 @@ impl Sidebar {
                     .bold(),
                 Span::raw(format!("/{} done", self.todos_total)).fg(theme::text_dim()),
             ]));
+            lines.push(Line::from(""));
+        }
+
+        if !self.goals.is_empty() {
+            lines.push(Line::from("Goals").fg(theme::accent()).bold());
+            for goal in &self.goals {
+                let (marker, marker_color) = match goal.status {
+                    shuvarie_core::GoalStatus::Active => ("●", theme::accent()),
+                    shuvarie_core::GoalStatus::Completed => ("✓", theme::success()),
+                    shuvarie_core::GoalStatus::Cancelled => ("×", theme::text_muted()),
+                };
+                let status_color = match goal.status {
+                    shuvarie_core::GoalStatus::Active => theme::text(),
+                    shuvarie_core::GoalStatus::Completed => theme::success(),
+                    shuvarie_core::GoalStatus::Cancelled => theme::text_dim(),
+                };
+                let mut row = vec![
+                    Span::raw("  ").fg(theme::text_muted()),
+                    Span::raw(marker.to_string()).fg(marker_color),
+                    Span::raw(format!(" #{} ", goal.id)).fg(theme::text_muted()),
+                    Span::raw(goal.status.as_str().to_string()).fg(status_color),
+                ];
+                if goal.status.is_active() && goal.continuations > 0 {
+                    row.push(Span::raw(format!(" ×{}", goal.continuations)).fg(theme::text_dim()));
+                }
+                lines.push(Line::from(row));
+                lines.push(Line::from(format!("    {}", goal.objective)).fg(theme::text_dim()));
+                if let Some(summary) = &goal.summary {
+                    lines.push(
+                        Line::from(format!("    {summary}"))
+                            .fg(theme::text_muted())
+                            .italic(),
+                    );
+                }
+            }
             lines.push(Line::from(""));
         }
 
@@ -733,6 +779,59 @@ mod tests {
         sidebar.update(SidebarMessage::SetTodos { done: 3, total: 3 });
         sidebar.update(SidebarMessage::SetTodos { done: 0, total: 0 });
         assert!(!text(sidebar.rendered_lines()).contains("Todos"));
+    }
+
+    #[test]
+    fn goals_section_lists_each_goal_with_its_status() {
+        use shuvarie_core::{Goal, GoalStatus};
+
+        let mut sidebar = Sidebar::new();
+        // No goals: the section stays hidden.
+        assert!(!text(sidebar.rendered_lines()).contains("Goals"));
+        sidebar.update(SidebarMessage::SetGoals {
+            goals: vec![
+                Goal {
+                    id: 1,
+                    objective: "Migrate the auth package".into(),
+                    status: GoalStatus::Completed,
+                    summary: Some("tests green".into()),
+                    continuations: 2,
+                    started_ms: 0,
+                },
+                Goal {
+                    id: 2,
+                    objective: "Sweep the failing tests".into(),
+                    status: GoalStatus::Active,
+                    summary: None,
+                    continuations: 1,
+                    started_ms: 0,
+                },
+            ],
+        });
+        let lines = sidebar.rendered_lines();
+        let rendered = text(lines);
+        assert!(rendered.contains("Goals"), "body: {rendered}");
+        assert!(
+            rendered.contains("#1 Completed"),
+            "the completed goal keeps its status: {rendered}"
+        );
+        assert!(rendered.contains("Migrate the auth package"), "{rendered}");
+        assert!(rendered.contains("tests green"), "evidence: {rendered}");
+        assert!(
+            rendered.contains("#2 Active") && rendered.contains("×1"),
+            "the active goal shows its continuations: {rendered}"
+        );
+        assert!(rendered.contains("Sweep the failing tests"), "{rendered}");
+        // The active goal's marker is the accent color.
+        let active = lines
+            .iter()
+            .find(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.content.contains("Active"))
+            })
+            .expect("an active goal row");
+        assert_eq!(active.spans[1].style.fg, Some(theme::accent()));
     }
 
     #[test]

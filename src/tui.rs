@@ -47,6 +47,7 @@ mod git_status;
 /// Filesystem watch on the workspace's git `HEAD` file: the sidebar branch
 /// label refreshes on checkouts made outside the TUI.
 mod git_watch;
+pub mod goal_popup;
 /// The slash-command guardrail prompt: a trigger-prefixed submit that matched
 /// no command is held for confirmation instead of being sent as prose.
 mod guard;

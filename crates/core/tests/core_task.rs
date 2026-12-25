@@ -4991,3 +4991,210 @@ async fn history_search_debounces_a_typing_burst_and_matches_prefixes() {
     drop(cmd_tx);
     let _ = handle.await;
 }
+
+/// A scripted OpenAI-compatible mock that also records every chat request body
+/// it served: the *n*-th chat request gets the *n*-th script entry (the last
+/// one repeats), and non-chat requests (the embedding call) get `{}`.
+fn spawn_scripted_recording_openai(
+    script: Vec<String>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert!(
+        !script.is_empty(),
+        "a scripted mock needs a reply to start on"
+    );
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = std::sync::Arc::new(AtomicUsize::new(0));
+    let sink = bodies.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let counter = counter.clone();
+            let sink = sink.clone();
+            let script = script.clone();
+            std::thread::spawn(move || {
+                let Some(body) = read_http_request(&mut stream) else {
+                    return;
+                };
+                let chat = body.contains("\"messages\"");
+                sink.lock().expect("request sink poisoned").push(body);
+                if !chat {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                    return;
+                }
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let sse = &script[n.min(script.len() - 1)];
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            });
+        }
+    });
+    (addr, bodies)
+}
+
+/// A one-delta text reply as an SSE body.
+fn sse_text(content: &str) -> String {
+    format!(
+        "data: {{\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}}}}]}}\n\n\
+         data: {{\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+         data: [DONE]\n\n"
+    )
+}
+
+/// A tool-call reply calling `name` with `arguments` (raw JSON), as an SSE body.
+fn sse_tool_call(call_id: &str, name: &str, arguments: &str) -> String {
+    let arguments = serde_json::to_string(arguments).expect("json string");
+    format!(
+        "data: {{\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}]}}}}]}}\n\n\
+         data: {{\"object\":\"chat.completion.chunk\",\"id\":\"c\",\"model\":\"test-model\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+         data: [DONE]\n\n"
+    )
+}
+
+/// Goal mode end to end: `/goal` runs the objective with the goal-mode
+/// preamble and the `goal` tool offered, the stop hook blocks the end of a
+/// turn that leaves the goal open and starts a continuation carrying the
+/// reminder, and the agent's `goal { op: complete }` call ends the work — no
+/// further turn follows.
+#[tokio::test]
+async fn goal_mode_continues_until_the_goal_tool_completes_it() {
+    let first_turn = sse_text("working on it");
+    let completes_goal = sse_tool_call(
+        "call_goal",
+        "goal",
+        r#"{"op":"complete","summary":"cargo test passes"}"#,
+    );
+    let final_reply = sse_text("all done");
+    let script = vec![first_turn, completes_goal, final_reply];
+    let (addr, bodies) = spawn_scripted_recording_openai(script);
+    let (cmd_tx, mut event_rx, handle) = core_with_mock(addr).await;
+    recv_skills_loaded(&mut event_rx).await;
+
+    cmd_tx
+        .send(Command::SetGoal {
+            objective: "  Make the build green  ".into(),
+        })
+        .await
+        .unwrap();
+
+    // Collect events until the second turn's reply is done: the first turn's
+    // StreamDone, the stop hook's GoalChanged, the reminder prompt, the goal
+    // tool's GoalChanged, and the final StreamDone.
+    let mut goals_events: Vec<Vec<shuvarie_core::Goal>> = Vec::new();
+    let mut turn_prompts: Vec<String> = Vec::new();
+    let mut goal_tool_output = None;
+    let mut stream_dones = 0;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while stream_dones < 2 {
+        let ev = tokio::time::timeout_at(deadline, event_rx.recv())
+            .await
+            .expect("timed out waiting for the goal turns")
+            .expect("core task ended");
+        match ev {
+            Event::GoalChanged { goals } => goals_events.push(goals),
+            Event::TurnStarted { content, .. } => turn_prompts.push(content),
+            Event::ToolFinished { name, output, .. } if name == "goal" => {
+                goal_tool_output = Some(output);
+            }
+            Event::StreamDone { .. } => stream_dones += 1,
+            Event::StreamError { error } => panic!("unexpected stream error: {error}"),
+            _ => {}
+        }
+    }
+
+    // 1. Starting the goal broadcast it active, and the turn carried the goal
+    //    prompt itself.
+    assert_eq!(
+        goals_events[0].len(),
+        1,
+        "the goal is broadcast when it starts: {goals_events:?}"
+    );
+    assert_eq!(goals_events[0][0].status, shuvarie_core::GoalStatus::Active);
+    assert_eq!(goals_events[0][0].objective, "Make the build green");
+    assert_eq!(
+        turn_prompts[0], "/goal Make the build green",
+        "the turn is the goal prompt as typed"
+    );
+
+    // 2. The stop hook continued the work: the continuation count rose and the
+    //    second turn is the reminder naming the original goal.
+    assert!(
+        goals_events
+            .iter()
+            .any(|goals| goals.first().is_some_and(|goal| goal.continuations == 1)),
+        "the stop hook recorded a continuation: {goals_events:?}"
+    );
+    assert_eq!(turn_prompts.len(), 2, "{turn_prompts:?}");
+    assert!(
+        turn_prompts[1].contains("goal check #1"),
+        "the reminder turn follows the stop hook: {}",
+        turn_prompts[1]
+    );
+    assert!(turn_prompts[1].contains("Make the build green"));
+
+    // 3. The goal tool completed the goal and broadcast it; the next turn
+    //    followed the tool result, and no further turn started after it.
+    assert!(
+        goals_events.iter().any(|goals| goals
+            .first()
+            .is_some_and(|goal| goal.status == shuvarie_core::GoalStatus::Completed)),
+        "completing through the tool closes the goal: {goals_events:?}"
+    );
+    let output = goal_tool_output.expect("the goal tool finished with its result");
+    assert!(output.contains("Goal completed."), "{output}");
+    assert!(output.contains("cargo test passes"), "{output}");
+
+    // A Ping afterwards proves the run loop is idle: no further continuation
+    // turn starts once the goal is completed.
+    cmd_tx.send(Command::Ping).await.unwrap();
+    loop {
+        let ev = tokio::time::timeout_at(deadline, event_rx.recv())
+            .await
+            .expect("timed out waiting for Pong")
+            .expect("core task ended");
+        match ev {
+            Event::Pong => break,
+            Event::TurnStarted { content, .. } => {
+                panic!("no turn may start after the goal completed: {content}")
+            }
+            _ => {}
+        }
+    }
+
+    let chats = recorded_chats(&bodies);
+    assert_eq!(
+        chats.len(),
+        3,
+        "one request per model call — first turn, goal tool call, final reply: {chats:?}"
+    );
+    assert!(
+        chats[0].contains("goal mode") && chats[0].contains("\"name\":\"goal\""),
+        "the goal-mode preamble note and the `goal` tool ride the first request: {}",
+        chats[0]
+    );
+    assert!(
+        chats[1].contains("goal check #1") && chats[1].contains("Make the build green"),
+        "the continuation request carries the reminder: {}",
+        chats[1]
+    );
+    assert!(
+        chats[2].contains("Goal completed."),
+        "the final request carries the goal tool's result: {}",
+        chats[2]
+    );
+
+    drop(cmd_tx);
+    let _ = handle.await;
+}

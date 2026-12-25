@@ -54,6 +54,21 @@ You are running headlessly, in non-interactive `run` mode: no user is watching a
 `question` tool. When you would otherwise ask which option to take, pick the one you judge best \
 and proceed.";
 
+/// Appended to the system preamble while a `/goal` is active: what goal mode
+/// changes about stopping, how completion has to be evidenced, and the `goal`
+/// tool that ends it.
+pub(super) const GOAL_NOTE: &str = "\
+This conversation is in goal mode: the user's request is a long-running goal, and the user will \
+not prompt you again while you work. If you try to end your turn before the goal is complete, a \
+stop hook blocks the stop and sends you the goal again with the time spent so far, so keep \
+working instead of reporting partial progress and waiting. Before you conclude, map every \
+deliverable the goal names to concrete evidence — file contents you actually read, test or build \
+output you actually ran, command output you actually saw — rather than assuming effort equals \
+completion. When every deliverable is verified, call the `goal` tool with op \"complete\" and a \
+summary naming that evidence for each one, then give your final reply. If the user explicitly \
+asks you to stop or abandon the goal, call the `goal` tool with op \"cancel\" and end your turn. \
+The `goal` tool's op \"status\" re-reads the active goal and the conversation's goal history.";
+
 /// Appended to the system preamble when the turn offers the `codemode` tool:
 /// which work belongs in a script, and which does not.
 pub(super) const CODEMODE_NOTE: &str = "\
@@ -93,6 +108,7 @@ pub(super) fn preamble_notes(
     web_search: bool,
     subagents: bool,
     headless: bool,
+    goal: bool,
     codemode: Option<crate::tools::codemode::Mode>,
     tool_concurrency: usize,
 ) -> String {
@@ -126,6 +142,10 @@ pub(super) fn preamble_notes(
     if headless {
         base.push_str("\n\n");
         base.push_str(HEADLESS_NOTE);
+    }
+    if goal {
+        base.push_str("\n\n");
+        base.push_str(GOAL_NOTE);
     }
     base
 }

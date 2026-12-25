@@ -3781,6 +3781,105 @@ fn btw_command_sends_the_side_question_and_bare_btw_explains_usage() {
 }
 
 #[test]
+fn goal_command_starts_the_goal_and_bare_goal_opens_the_dialog() {
+    let (mut app, mut rx) = app_with_rx(connected());
+    active_session(&mut app);
+
+    app.run_command(
+        CommandAction::Goal,
+        Some("  Migrate the auth package  ".into()),
+    );
+    let commands = take_commands(&mut rx);
+    assert!(
+        matches!(
+            commands.as_slice(),
+            [shuvarie_core::Command::SetGoal { objective }]
+                if objective == "Migrate the auth package"
+        ),
+        "the objective is trimmed and sent as SetGoal: {commands:?}"
+    );
+    assert_eq!(app.tabs.len(), 1, "a goal stays in the conversation's tab");
+
+    // Bare `/goal` opens the dialog on the conversation's goals instead of
+    // sending anything: with none yet it says so, and with a goal reported it
+    // lists it.
+    app.run_command(CommandAction::Goal, None);
+    assert!(
+        take_commands(&mut rx).is_empty(),
+        "no objective, no command"
+    );
+    assert!(matches!(app.overlay, Overlay::Goal));
+    assert!(app.goal_popup.open, "the dialog opened");
+
+    let goals = vec![shuvarie_core::Goal {
+        id: 1,
+        objective: "Make the build green".into(),
+        status: shuvarie_core::GoalStatus::Active,
+        summary: None,
+        continuations: 2,
+        started_ms: 0,
+    }];
+    app.session.update(SessionMessage::SetGoals {
+        goals: goals.clone(),
+    });
+    app.run_command(CommandAction::Goal, None);
+    assert!(app.goal_popup.open);
+
+    // Escape closes the dialog and hands the keyboard back to the session.
+    let key = termina::event::KeyEvent::new(KeyCode::Escape, termina::event::Modifiers::NONE);
+    let msg = app
+        .map_event(Event::Terminal(TermEvent::Key(key)))
+        .expect("the overlay captures the key");
+    assert!(matches!(msg, AppMessage::Goal(GoalMessage::Close)));
+    app.update(msg);
+    assert!(matches!(app.overlay, Overlay::None));
+    assert!(!app.goal_popup.open);
+}
+
+#[test]
+fn goal_changed_events_update_the_tab_that_owns_the_conversation() {
+    let (mut app, _receivers) = app_with_tabs(2);
+    let second = app.tabs[1].id;
+    let goals = vec![shuvarie_core::Goal {
+        id: 1,
+        objective: "Make the build green".into(),
+        status: shuvarie_core::GoalStatus::Active,
+        summary: None,
+        continuations: 0,
+        started_ms: 0,
+    }];
+    let msg = app
+        .map_event(Event::Core {
+            tab: second,
+            event: CoreEvent::GoalChanged {
+                goals: goals.clone(),
+            },
+        })
+        .expect("the goal board maps to a message");
+    assert!(
+        matches!(&msg, AppMessage::Tab { tab, .. } if *tab == second),
+        "the goal board belongs to the tab whose core reported it"
+    );
+    app.update(msg);
+    let second_screen = app.tabs[1].screen.as_ref().expect("the parked screen");
+    assert_eq!(
+        second_screen
+            .active_goal()
+            .map(|goal| goal.objective.as_str()),
+        Some("Make the build green"),
+        "a background tab's session tracks its own goals"
+    );
+    assert_eq!(
+        second_screen.sidebar.goals, goals,
+        "and its sidebar lists them"
+    );
+    assert!(
+        app.session.active_goal().is_none() && app.session.sidebar.goals.is_empty(),
+        "the tab on screen keeps its own"
+    );
+}
+
+#[test]
 fn side_question_events_and_asks_are_routed_by_fork_id_to_their_own_tab() {
     let (mut app, mut rx) = app_with_rx(connected());
     active_session(&mut app);

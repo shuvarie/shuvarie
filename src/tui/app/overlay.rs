@@ -260,6 +260,9 @@ overlay_registry! {
 
     Todos: todo_popup => Todos;
 
+    /// The `/goal` dialog: the conversation's goals, active one first in view.
+    Goal: goal_popup => Goal;
+
     /// The `/peak-table` popup: the active model's peak/off-peak windows (only
     /// reachable while the catalog declares a schedule).
     PeakTable: peak_table => PeakTable;

@@ -266,6 +266,7 @@ pub async fn run(
         max_output_bytes,
         codemode_store: std::sync::Arc::new(shuvarie_codemode::Store::new()),
         steer,
+        goal: crate::goal::SharedGoal::new(),
         headless: false,
         scenes: scene_set.scenes,
     };
@@ -701,6 +702,7 @@ pub async fn run(
                         dismiss_pending_passphrases(&mut pending_passphrases);
                         ctx.session = Some(Arc::new(Mutex::new(Session::new())));
                         let _ = ctx.event_tx.send(Event::SessionStarted).await;
+                        ctx.clear_goal().await;
                     }
                     Command::SendMessage {
                         content,
@@ -737,6 +739,34 @@ pub async fn run(
                         turn_retries = 0;
                         ctx.active_stream = None;
                         ctx.start_user_turn(content, attachments, false, model).await;
+                    }
+                    Command::SetGoal { objective } => {
+                        let objective = objective.trim().to_string();
+                        if objective.is_empty() {
+                            let _ = ctx
+                                .event_tx
+                                .send(Event::StreamError {
+                                    error: "usage: /goal <objective>".into(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        // The goal is recorded before the turn starts: the
+                        // goal-mode preamble and the `goal` tool must be on
+                        // the turn's very first request. Starting one cancels
+                        // whichever goal was active before.
+                        let content = ctx.start_goal(&objective).await;
+                        if is_busy(&ctx, pending_retry.as_ref()) {
+                            steered.push((content.clone(), Vec::new(), None));
+                            ctx.steer.arm();
+                            let _ = ctx.event_tx.send(Event::PromptSteered { content }).await;
+                            continue;
+                        }
+                        overflow_retries = 0;
+                        pending_retry = None;
+                        turn_retries = 0;
+                        ctx.active_stream = None;
+                        ctx.start_user_turn(content, Vec::new(), false, None).await;
                     }
                     Command::SideQuestion { id, question } => {
                         ctx.start_side_question(id, question).await;
@@ -1012,6 +1042,7 @@ pub async fn run(
                                 let loaded = Session::from_stored(stored);
                                 ctx.session = Some(Arc::new(Mutex::new(loaded.clone())));
                                 ctx.context_announced = false;
+                                ctx.clear_goal().await;
                                 let _ = ctx.event_tx
                                     .send(Event::SessionLoaded {
                                         id,
@@ -1252,6 +1283,10 @@ pub async fn run(
                         clear_steered(&mut steered, &ctx.steer, &ctx.event_tx).await;
                         pending_retry = None;
                         turn_retries = 0;
+                        // A fork rewinds the conversation: the goal it was
+                        // pursuing no longer describes what the model sees, so
+                        // goal mode ends with the path it was working on.
+                        ctx.clear_goal().await;
                         let Some(s) = &ctx.session else { continue; };
                         let Some(sid) = s.lock().await.id else { continue; };
                         let summarizer = if summarize {
@@ -1787,9 +1822,9 @@ pub async fn run(
                 cancel_deadline = None;
                 ctx.flow = None;
                 match outcome {
-                    StreamOutcome::Finished
+                    finished @ (StreamOutcome::Finished
                     | StreamOutcome::Preempted
-                    | StreamOutcome::Cancelled => {
+                    | StreamOutcome::Cancelled) => {
                         overflow_retries = 0;
                         turn_retries = 0;
                         ctx.active_stream = None;
@@ -1812,6 +1847,17 @@ pub async fn run(
                             }
                         } else {
                             ctx.steer.reset();
+                            // Goal mode's stop hook: a turn that ended normally
+                            // while a `/goal` is still active does not end the
+                            // work — the reminder turn starts right away. A
+                            // user cancel or a steer cut leaves an active goal
+                            // idle instead: the agent is only continued after
+                            // a turn of its own (or a new `/goal`).
+                            if matches!(finished, StreamOutcome::Finished)
+                                && let Some(reminder) = ctx.goal_stop_hook().await
+                            {
+                                ctx.start_user_turn(reminder, Vec::new(), false, None).await;
+                            }
                         }
                     }
                     StreamOutcome::Overflowed { compacted } => {

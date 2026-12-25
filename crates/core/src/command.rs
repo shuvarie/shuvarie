@@ -120,6 +120,17 @@ pub enum Command {
         id: u64,
         question: String,
     },
+    /// Start goal mode for `objective` (`/goal <objective>`): record it as the
+    /// conversation's active goal (cancelling any goal that was active), then
+    /// send it as a user turn — `/goal <objective>` is what the transcript and
+    /// the model see. The turn runs under the goal-mode preamble with the
+    /// `goal` tool offered, and once it ends the stop hook keeps starting new
+    /// turns until the goal is completed or cancelled (or the user interrupts
+    /// it). `objective` is trimmed; an empty one reports the usage as
+    /// [`crate::Event::StreamError`].
+    SetGoal {
+        objective: String,
+    },
     /// Stop the side question `id`, if it is still running. The side run never
     /// persists anything, so stopping it needs no cleanup.
     CancelSideQuestion {

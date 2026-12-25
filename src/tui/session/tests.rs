@@ -315,6 +315,84 @@ fn reset_clears_working_todos() {
     assert!(screen.working_todos.is_empty());
 }
 
+fn goal(id: u64, objective: &str, status: shuvarie_core::GoalStatus) -> shuvarie_core::Goal {
+    shuvarie_core::Goal {
+        id,
+        objective: objective.into(),
+        status,
+        summary: None,
+        continuations: 0,
+        started_ms: 0,
+    }
+}
+
+#[test]
+fn active_goal_shows_an_indicator_above_the_composer() {
+    use shuvarie_core::GoalStatus;
+
+    let mut screen = SessionScreen::new();
+    // No goal: the indicator row is absent and the composer keeps its place.
+    let buf = draw(&mut screen, 80, 24);
+    let without_goal: String = (0..24).map(|y| row_text(&buf, y)).collect();
+    assert!(
+        !without_goal.contains("Active Goal"),
+        "no indicator row without a goal: {without_goal:?}"
+    );
+
+    screen.update(SessionMessage::SetGoals {
+        goals: vec![goal(1, "Make the build green", GoalStatus::Active)],
+    });
+    assert_eq!(
+        screen.active_goal().map(|goal| goal.id),
+        Some(1),
+        "the active goal is tracked"
+    );
+    let buf = draw(&mut screen, 80, 24);
+    let rows: String = (0..24).map(|y| row_text(&buf, y)).collect();
+    assert!(
+        rows.contains("Active Goal #1"),
+        "the indicator names the active goal above the composer: {rows:?}"
+    );
+    assert!(
+        rows.contains("Make the build green"),
+        "and shows its objective: {rows:?}"
+    );
+}
+
+#[test]
+fn closed_goal_drops_the_indicator_and_reset_clears_goals() {
+    use shuvarie_core::GoalStatus;
+
+    let mut screen = SessionScreen::new();
+    screen.update(SessionMessage::SetGoals {
+        goals: vec![
+            goal(1, "Old goal", GoalStatus::Cancelled),
+            goal(2, "Current goal", GoalStatus::Active),
+        ],
+    });
+    // Only an active goal drives the indicator: once the tool completes it,
+    // the row leaves the composer alone.
+    screen.update(SessionMessage::SetGoals {
+        goals: vec![
+            goal(1, "Old goal", GoalStatus::Cancelled),
+            goal(2, "Current goal", GoalStatus::Completed),
+        ],
+    });
+    assert!(screen.active_goal().is_none());
+    let buf = draw(&mut screen, 80, 24);
+    let rows: String = (0..24).map(|y| row_text(&buf, y)).collect();
+    assert!(!rows.contains("Active Goal"), "{rows:?}");
+
+    // A session reset drops the board (and the sidebar's Goals section).
+    screen.update(SessionMessage::SetGoals {
+        goals: vec![goal(3, "In flight", GoalStatus::Active)],
+    });
+    screen.update(SessionMessage::Reset);
+    assert!(screen.goals.is_empty());
+    assert!(screen.active_goal().is_none());
+    assert!(screen.sidebar.goals.is_empty());
+}
+
 #[test]
 fn gen_title_availability_tracks_session_and_first_prompt() {
     fn available(screen: &SessionScreen, action: CommandAction) -> bool {

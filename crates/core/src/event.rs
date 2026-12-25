@@ -509,6 +509,14 @@ pub enum Event {
     SceneChanged {
         name: Option<String>,
     },
+    /// The conversation's goals (`/goal`) changed: a `/goal` started one, the
+    /// `goal` tool completed or cancelled it, the stop hook recorded a
+    /// continuation, or the session was reset/loaded. `goals` is the whole
+    /// board, oldest first, with at most one Active entry — the TUI renders the
+    /// active goal above the composer and lists the rest in the sidebar.
+    GoalChanged {
+        goals: Vec<crate::goal::Goal>,
+    },
     /// A scene switch failed: the agent is busy, or the scene name no longer
     /// resolves.
     SceneError {

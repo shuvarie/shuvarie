@@ -11,6 +11,7 @@ pub mod custom_commands;
 pub mod decisions;
 pub mod embeddings;
 pub mod event;
+pub mod goal;
 pub mod lsp_manager;
 pub mod mcp_manager;
 pub(crate) mod office_convert;
@@ -36,6 +37,7 @@ pub use core_task::{StartupSession, run};
 pub use custom_commands::{CustomCommand, CustomCommandWarning, CustomCommands};
 pub use decisions::Decisions;
 pub use event::{Event, SideQuestionEvent};
+pub use goal::{Goal, GoalStatus};
 pub use passphrase::{PassphraseGate, PassphraseRequest};
 pub use permissions::{
     Access, AskScope, Decision, PathKind, PermissionAnswer, PermissionGate, PermissionRequest,

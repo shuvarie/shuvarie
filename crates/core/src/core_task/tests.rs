@@ -3305,6 +3305,7 @@ async fn resume_ctx(store: Store, session: Session) -> (CoreCtx, Receiver<Event>
         max_output_bytes,
         codemode_store: std::sync::Arc::new(shuvarie_codemode::Store::new()),
         steer: SteerSignal::default(),
+        goal: crate::goal::SharedGoal::new(),
         headless: false,
         scenes: shuvarie_config::Config::default().scenes,
     };
@@ -4195,15 +4196,15 @@ async fn turn_retry_resume_keeps_the_turn_after_an_empty_retry_tip() {
 
 #[test]
 fn headless_preamble_note_is_appended() {
-    let base = preamble_notes("Base".to_string(), false, false, false, None, 1);
+    let base = preamble_notes("Base".to_string(), false, false, false, false, None, 1);
     assert_eq!(base, "Base");
 
-    let headless = preamble_notes("Base".to_string(), false, false, true, None, 1);
+    let headless = preamble_notes("Base".to_string(), false, false, true, false, None, 1);
     assert!(headless.starts_with("Base\n\n"), "{headless}");
     assert!(headless.contains(HEADLESS_NOTE), "{headless}");
 
     // Both notes can coexist (web search available and headless).
-    let both = preamble_notes("Base".to_string(), true, false, true, None, 1);
+    let both = preamble_notes("Base".to_string(), true, false, true, false, None, 1);
     assert!(both.contains("Web search is available"), "{both}");
     assert!(both.contains(HEADLESS_NOTE), "{both}");
 }
@@ -4213,11 +4214,12 @@ fn headless_preamble_note_is_appended() {
 /// script-only work, a direct call for the straightforward case.
 #[test]
 fn codemode_preamble_note_is_appended() {
-    let off = preamble_notes("Base".to_string(), false, false, false, None, 1);
+    let off = preamble_notes("Base".to_string(), false, false, false, false, None, 1);
     assert!(!off.contains(CODEMODE_NOTE), "{off}");
 
     let on = preamble_notes(
         "Base".to_string(),
+        false,
         false,
         false,
         false,
@@ -4237,7 +4239,15 @@ fn codemode_preamble_note_is_appended() {
 
     // `only` mode leaves a script as the only route, so the direct-call escape
     // hatch is replaced rather than repeated.
-    let only = preamble_notes("Base".to_string(), false, false, false, Some(Mode::Only), 1);
+    let only = preamble_notes(
+        "Base".to_string(),
+        false,
+        false,
+        false,
+        false,
+        Some(Mode::Only),
+        1,
+    );
     assert!(only.contains(CODEMODE_ONLY_NOTE), "{only}");
     assert!(
         only.contains("reachable only from inside a script"),
@@ -4252,10 +4262,10 @@ fn codemode_preamble_note_is_appended() {
 /// leaves that note off.
 #[test]
 fn concurrency_preamble_note_is_appended() {
-    let sequential = preamble_notes("Base".to_string(), false, false, false, None, 1);
+    let sequential = preamble_notes("Base".to_string(), false, false, false, false, None, 1);
     assert_eq!(sequential, "Base", "no note when the batch is sequential");
 
-    let parallel = preamble_notes("Base".to_string(), false, false, false, None, 5);
+    let parallel = preamble_notes("Base".to_string(), false, false, false, false, None, 5);
     assert!(parallel.starts_with("Base\n\n"), "{parallel}");
     assert!(parallel.contains(CONCURRENCY_NOTE), "{parallel}");
     assert!(
@@ -4269,10 +4279,10 @@ fn concurrency_preamble_note_is_appended() {
 /// roster no longer has.
 #[test]
 fn subagent_preamble_note_is_appended() {
-    let off = preamble_notes("Base".to_string(), false, false, false, None, 1);
+    let off = preamble_notes("Base".to_string(), false, false, false, false, None, 1);
     assert_eq!(off, "Base", "no note when the scene disables subagents");
 
-    let on = preamble_notes("Base".to_string(), false, true, false, None, 1);
+    let on = preamble_notes("Base".to_string(), false, true, false, false, None, 1);
     assert!(on.starts_with("Base\n\n"), "{on}");
     assert!(on.contains(SUBAGENT_NOTE), "{on}");
     assert!(on.contains("`subagent` tool"), "{on}");
@@ -4283,6 +4293,108 @@ fn subagent_preamble_note_is_appended() {
             "retired tool {retired} still named in the preamble"
         );
     }
+}
+
+/// The goal-mode note rides only turns with an active `/goal`, and names the
+/// `goal` tool the agent closes the goal through.
+#[test]
+fn goal_preamble_note_is_appended() {
+    let off = preamble_notes("Base".to_string(), false, false, false, false, None, 1);
+    assert_eq!(off, "Base", "no note without an active goal");
+
+    let on = preamble_notes("Base".to_string(), false, false, false, true, None, 1);
+    assert!(on.starts_with("Base\n\n"), "{on}");
+    assert!(on.contains(GOAL_NOTE), "{on}");
+    assert!(on.contains("stop hook blocks the stop"), "{on}");
+    assert!(on.contains("`goal` tool"), "{on}");
+}
+
+/// The stop hook keeps a turn alive across continuations and stops the moment
+/// the goal is closed: each continuation bumps the count and carries the
+/// reminder; a completed (or replaced) goal reports no continuation.
+#[tokio::test]
+async fn goal_stop_hook_continues_until_the_goal_closes() {
+    let store = Store::open_in_memory().await.unwrap();
+    let (mut ctx, mut event_rx) = resume_ctx(store, Session::new()).await;
+
+    assert!(
+        ctx.goal_stop_hook().await.is_none(),
+        "nothing to continue without a goal"
+    );
+
+    let prompt = ctx.start_goal("  Make every test pass  ").await;
+    assert_eq!(prompt, "/goal Make every test pass");
+    match event_rx.recv().await {
+        Some(Event::GoalChanged { goals }) => {
+            assert_eq!(goals.len(), 1);
+            assert_eq!(goals[0].status, crate::goal::GoalStatus::Active);
+            assert_eq!(goals[0].objective, "Make every test pass");
+        }
+        other => panic!("expected GoalChanged, got {other:?}"),
+    }
+    assert!(
+        ctx.goal_tool_context().is_some(),
+        "the `goal` tool is offered while a goal is active"
+    );
+
+    let first = ctx.goal_stop_hook().await.expect("the goal continues");
+    assert!(first.contains("goal check #1"), "{first}");
+    assert!(first.contains("Make every test pass"), "{first}");
+    match event_rx.recv().await {
+        Some(Event::GoalChanged { goals }) => assert_eq!(goals[0].continuations, 1),
+        other => panic!("expected GoalChanged, got {other:?}"),
+    }
+    let second = ctx
+        .goal_stop_hook()
+        .await
+        .expect("the goal continues again");
+    assert!(second.contains("goal check #2"), "{second}");
+
+    let goal_id = ctx.goal.active().expect("still active").id;
+    ctx.goal
+        .complete(goal_id, Some("cargo test passes".into()))
+        .unwrap();
+    assert!(
+        ctx.goal_stop_hook().await.is_none(),
+        "a completed goal ends the goal work"
+    );
+    assert!(
+        ctx.goal_tool_context().is_none(),
+        "the `goal` tool leaves the roster once the goal is closed"
+    );
+}
+
+/// Starting a second `/goal` cancels the first and broadcasts both states;
+/// clearing the board (a session reset) broadcasts the empty list.
+#[tokio::test]
+async fn starting_a_goal_replaces_the_active_one_and_clear_empties_the_board() {
+    let store = Store::open_in_memory().await.unwrap();
+    let (mut ctx, mut event_rx) = resume_ctx(store, Session::new()).await;
+
+    ctx.start_goal("First").await;
+    let _ = event_rx.recv().await;
+    ctx.start_goal("Second").await;
+    match event_rx.recv().await {
+        Some(Event::GoalChanged { goals }) => {
+            assert_eq!(goals.len(), 2);
+            assert_eq!(goals[0].status, crate::goal::GoalStatus::Cancelled);
+            assert_eq!(goals[1].status, crate::goal::GoalStatus::Active);
+            assert_eq!(goals[1].objective, "Second");
+        }
+        other => panic!("expected GoalChanged, got {other:?}"),
+    }
+    assert_eq!(
+        ctx.goal_tool_context().map(|ctx| ctx.goal_id),
+        Some(2),
+        "the tool is bound to the replacement goal"
+    );
+
+    ctx.clear_goal().await;
+    match event_rx.recv().await {
+        Some(Event::GoalChanged { goals }) => assert!(goals.is_empty()),
+        other => panic!("expected GoalChanged, got {other:?}"),
+    }
+    assert!(ctx.goal_tool_context().is_none());
 }
 
 /// A config save writes the target file's own layer, never the chain merge the

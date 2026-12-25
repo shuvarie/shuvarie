@@ -34,6 +34,7 @@ use super::commands::{CommandAction, CommandRef};
 use super::components::TextAreaMessage;
 use super::confirm_quit::{ConfirmQuit, ConfirmQuitEffect, ConfirmQuitMessage};
 use super::context::UpdateCtx;
+use super::goal_popup::{GoalEffect, GoalMessage, GoalPopup};
 use super::history_search::{HistorySearch, HistorySearchEffect, HistorySearchMessage};
 use super::manage_attachments::{
     ManageAttachments, ManageAttachmentsEffect, ManageAttachmentsMessage,
@@ -150,6 +151,8 @@ pub enum AppMessage {
     Screensaver(ScreensaverMessage),
     /// The `/todo` popup: walking the session's todo list.
     Todos(TodoMessage),
+    /// The `/goal` dialog: the conversation's goals and their statuses.
+    Goal(GoalMessage),
     /// Attachment blob bytes arrived from core (the chat pane's media and
     /// the viewer's display cache share this channel). Mapped from
     /// `CoreEvent::AttachmentMedia`.
@@ -384,6 +387,8 @@ pub struct App {
     /// Whether a `/settings` save is in flight.
     settings_saving: bool,
     pub todo_popup: TodoPopup,
+    /// The `/goal` dialog: the conversation's goals, snapshotted at open.
+    pub goal_popup: GoalPopup,
     /// The `/peak-table` popup: the active model's peak/off-peak windows.
     pub peak_table: PeakTablePopup,
     /// The `/attach` picker: a centred fuzzy finder over one directory.
@@ -773,6 +778,7 @@ impl App {
             settings_editor: SettingsEditor::new(),
             settings_saving: false,
             todo_popup: TodoPopup::new(),
+            goal_popup: GoalPopup::new(),
             peak_table: PeakTablePopup::new(),
             attach: AttachFinder::new(),
             attach_dir: DirPrompt::new(),
@@ -2096,6 +2102,9 @@ impl App {
                 warnings,
             }),
             CoreEvent::SceneChanged { name } => Some(AppMessage::SceneChanged { name }),
+            CoreEvent::GoalChanged { goals } => {
+                Some(AppMessage::Session(SessionMessage::SetGoals { goals }))
+            }
             CoreEvent::SceneError { error } => {
                 Some(AppMessage::Session(SessionMessage::ShowError { error }))
             }
@@ -2472,6 +2481,13 @@ impl App {
                 if let Some(effect) = self.todo_popup.update(m) {
                     match effect {
                         TodoEffect::Close => self.close_overlay(),
+                    }
+                }
+            }
+            AppMessage::Goal(m) => {
+                if let Some(effect) = self.goal_popup.update(m) {
+                    match effect {
+                        GoalEffect::Close => self.close_overlay(),
                     }
                 }
             }
@@ -3828,6 +3844,26 @@ impl App {
                     }
                 }
             }
+            CommandAction::Goal => {
+                match args
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|objective| !objective.is_empty())
+                {
+                    Some(objective) => {
+                        self.ctx.send(shuvarie_core::Command::SetGoal {
+                            objective: objective.to_string(),
+                        });
+                    }
+                    None => {
+                        // The bare command is a read-only look at where the
+                        // conversation's goals stand: open the dialog on the
+                        // board the core last reported.
+                        self.goal_popup.open(self.session.goals().to_vec());
+                        self.overlay = Overlay::Goal;
+                    }
+                }
+            }
             CommandAction::Reload => {
                 self.send_all(shuvarie_core::Command::Reload);
             }
@@ -4392,6 +4428,7 @@ impl App {
         self.assisted_by.view(frame, area, stacked);
         self.provider_scan.view(frame, area, stacked);
         self.todo_popup.view(frame, area, stacked);
+        self.goal_popup.view(frame, area, stacked);
         self.peak_table.view(frame, area, stacked);
         // The "sync from…" picker sits over the selector that opened it and
         // under the transient popups.

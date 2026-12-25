@@ -34,6 +34,7 @@ mod tests;
 
 mod budget;
 mod ctx;
+mod goal_ops;
 mod ops;
 mod persist;
 mod prompts;
@@ -118,6 +119,12 @@ struct CoreCtx {
     /// memory only; see `docs/designs/codemode.md`.
     codemode_store: std::sync::Arc<shuvarie_codemode::Store>,
     steer: SteerSignal,
+    /// The conversation's goals (`/goal`): the active objective the stop hook
+    /// keeps the agent working on, plus the goal history. Shared with the
+    /// `goal` tool so a call during a turn moves the same board the run loop
+    /// reads when the turn ends. Not persisted: a loaded conversation starts
+    /// with no goals.
+    goal: crate::goal::SharedGoal,
     /// Headless (non-interactive) mode, set by [`Command::SetHeadless`] for
     /// `shuvarie run`: the `question` tool is dropped from every turn's roster
     /// and the system preamble tells the model to pick the best option itself.

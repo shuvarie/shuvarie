@@ -186,6 +186,9 @@ impl CoreCtx {
                 .subagents()
                 .is_some_and(|subagents| subagents.disabled),
             self.headless,
+            // A side question is a one-shot answer: goal mode's stop hook and
+            // the `goal` tool belong to the main conversation only.
+            false,
             codemode.as_ref().map(|wiring| wiring.mode),
             scene.tool_concurrency(),
         );
@@ -219,6 +222,7 @@ impl CoreCtx {
             &self.config.tools.tools,
             Some(&self.mcp),
             &mcp_roster,
+            None,
             codemode,
         );
         if let Err(error) = crate::attachments::prepare_for_send(
@@ -766,6 +770,10 @@ impl CoreCtx {
         let codemode = self.codemode_wiring(has_configured_tools);
         let web_search_config = self.config.tools.effective_web_search();
         let web_search = web_search_config.as_ref();
+        // Goal mode: an active `/goal` adds the goal-mode preamble note and
+        // offers the `goal` tool, the only way the agent closes the goal
+        // (which is what lets the stop hook stop continuing after the turn).
+        let goal_tool = self.goal_tool_context();
         let base = preamble_notes(
             base,
             web_search.is_some(),
@@ -773,6 +781,7 @@ impl CoreCtx {
                 .subagents()
                 .is_some_and(|subagents| subagents.disabled),
             self.headless,
+            goal_tool.is_some(),
             codemode.as_ref().map(|wiring| wiring.mode),
             scene.tool_concurrency(),
         );
@@ -798,6 +807,7 @@ impl CoreCtx {
             &self.config.tools.tools,
             Some(&self.mcp),
             &mcp_roster,
+            goal_tool,
             codemode,
         );
         // The turn's attribution: the resolved model's assisted-by code — the

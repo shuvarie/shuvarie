@@ -5,6 +5,7 @@ mod delete_file;
 mod e2e_tests;
 mod edit_file;
 mod glob;
+pub mod goal;
 mod grep;
 mod list_dir;
 mod lsp;
@@ -379,6 +380,10 @@ pub fn all_tools(
     stdio_tools: &std::collections::BTreeMap<String, shuvarie_config::StdioToolConfig>,
     mcp_manager: Option<&shuvarie_mcp::SharedMcpManager>,
     mcp_roster: &std::collections::BTreeMap<String, shuvarie_mcp::McpToolMap>,
+    // `Some` while a `/goal` is active for this turn: the `goal` tool is
+    // offered so the agent can close or inspect it (its stop hook keeps the
+    // turn running until then).
+    goal: Option<goal::GoalContext>,
     // `Some` when codemode is enabled for this turn: the roster the scripts
     // may call is exactly the roster assembled above.
     codemode: Option<codemode::Wiring>,
@@ -467,6 +472,15 @@ pub fn all_tools(
         false,
         |_access| todos::Todo::new(todo_state),
     ));
+    if let Some(goal) = goal {
+        tools.extend(scene_tool(
+            goal::TOOL_NAME,
+            scene,
+            &access,
+            false,
+            |_access| goal::GoalTool::new(goal),
+        ));
+    }
     if let Some(config) = web_search {
         tools.extend(scene_tool(
             WebSearch::NAME,
@@ -662,6 +676,9 @@ mod tests {
             &Default::default(),
             None,
             &Default::default(),
+            // No goal is active in a roster listing; the `goal` tool is a
+            // turn's, offered only while a goal is.
+            None,
             // The roster listing is about what the model is offered, and
             // codemode's own wiring is a turn's, not a listing's.
             None,
