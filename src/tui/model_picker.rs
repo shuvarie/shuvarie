@@ -99,7 +99,11 @@ enum Row {
     },
     Model {
         provider_id: String,
+        /// The wire value sent when the row is picked.
         id: String,
+        /// The label the row renders: the listing's display name, or the id
+        /// when it names no model (or names it identically).
+        name: String,
         context: Option<u32>,
     },
     Status {
@@ -110,6 +114,25 @@ enum Row {
 impl Row {
     fn selectable(&self) -> bool {
         matches!(self, Row::Custom | Row::Model { .. })
+    }
+}
+
+/// The label a model row renders and searches by: the listing's display name
+/// when it has one, else the id itself. The id stays the wire value.
+fn row_model_name(name: Option<&str>, id: &str) -> String {
+    match name.map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => id.to_string(),
+    }
+}
+
+/// What a model row's query matches against: the id and, when it differs, the
+/// display name — so typing `claude-sonnet` and `Sonnet 4.5` both find the row.
+fn model_search_text(id: &str, name: &str) -> String {
+    if id == name {
+        id.to_string()
+    } else {
+        format!("{id} {name}")
     }
 }
 
@@ -243,7 +266,7 @@ impl ModelPicker {
         let models = self.provider_model_rows(spec);
         let matched: Vec<Row> = if filtering {
             let filtered_ids = filter_indices(query, models.len(), |i| match &models[i] {
-                Row::Model { id, .. } => id.clone(),
+                Row::Model { id, name, .. } => model_search_text(id, name),
                 _ => String::new(),
             });
             if filtered_ids.len() == models.len() {
@@ -344,6 +367,7 @@ impl ModelPicker {
                     .map(|m| Row::Model {
                         provider_id: spec.id.clone(),
                         id: m.id.clone(),
+                        name: row_model_name(Some(&m.name), &m.id),
                         context: m.limit.context.map(|c| c.max(0) as u32),
                     })
                     .collect();
@@ -360,6 +384,7 @@ impl ModelPicker {
                 .map(|m| Row::Model {
                     provider_id: spec.id.clone(),
                     id: m.id.clone(),
+                    name: row_model_name(m.name.as_deref(), &m.id),
                     context: m.context_length,
                 })
                 .collect(),
@@ -574,8 +599,8 @@ impl ModelPicker {
                         }
                         ListItem::new(Line::from(spans))
                     }
-                    Row::Model { id, context, .. } => {
-                        let mut line = vec![Span::raw(id.clone()).fg(theme::text())];
+                    Row::Model { name, context, .. } => {
+                        let mut line = vec![Span::raw(name.clone()).fg(theme::text())];
                         if let Some(ctx) = context {
                             line.push(
                                 Span::raw(format!(" · {} ctx", fmt_scaled_number(u64::from(*ctx))))
@@ -685,6 +710,47 @@ mod tests {
             max_output_tokens: None,
             supports_tool_calls: None,
         }
+    }
+
+    /// A live listing entry whose display name differs from its id.
+    fn live_model_named(id: &str, name: Option<&str>) -> Model {
+        Model {
+            name: name.map(str::to_string),
+            ..live_model(id)
+        }
+    }
+
+    /// A registry provider whose models carry display names distinct from
+    /// their ids: `(id, name)` pairs.
+    fn registry_provider_named(id: &str, name: &str, models: &[(&str, &str)]) -> Provider {
+        let ids: Vec<&str> = models.iter().map(|(model_id, _)| *model_id).collect();
+        let mut provider = registry_provider(id, name, &ids);
+        for (model, (_, display)) in provider.models.iter_mut().zip(models) {
+            model.name = (*display).to_string();
+        }
+        provider
+    }
+
+    fn draw(picker: &ModelPicker, w: u16, h: u16) -> ratatui::buffer::Buffer {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|frame| picker.view(frame, frame.area(), false, false))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        let area = *buf.area();
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn connections() -> Connections {
@@ -857,6 +923,80 @@ mod tests {
         assert_eq!(p.rows.len(), 3);
         assert!(matches!(p.rows[1], Row::Header { ref name, .. } if name == "Acme"));
         assert!(matches!(p.rows[2], Row::Model { ref id, .. } if id == "acme-mini"));
+    }
+
+    /// Live and registry models both label their row with the listing's
+    /// display name, falling back to the id when it names no model.
+    fn named_picker() -> ModelPicker {
+        let mut p = picker_with_registries(
+            RegistryManager::fixtures_from_config(&shuvarie_core::RegistriesConfig::default())
+                .with_state_providers(
+                    shuvarie_core::catalog::SELUNE_REGISTRY,
+                    vec![registry_provider_named(
+                        "catalog-co",
+                        "Catalog Co",
+                        &[("co-1", "Catalog One"), ("co-2", "  ")],
+                    )],
+                ),
+        );
+        p.update(ModelPickerMessage::ProviderModels {
+            provider_name: "acme".into(),
+            models: vec![
+                live_model_named("acme-big", Some("Acme Big")),
+                live_model_named("acme-mini", None),
+            ],
+        });
+        p
+    }
+
+    fn row_model_names(p: &ModelPicker) -> Vec<(String, String)> {
+        p.rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Model { id, name, .. } => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn model_rows_carry_the_display_name_and_fall_back_to_the_id() {
+        let p = named_picker();
+        assert_eq!(
+            row_model_names(&p),
+            vec![
+                ("acme-big".to_string(), "Acme Big".to_string()),
+                ("acme-mini".to_string(), "acme-mini".to_string()),
+                ("co-1".to_string(), "Catalog One".to_string()),
+                // A blank name falls back to the id.
+                ("co-2".to_string(), "co-2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_rows_render_the_display_name_not_the_id() {
+        let p = named_picker();
+        let text = buffer_text(&draw(&p, 80, 24));
+        assert!(text.contains("Acme Big"), "{text}");
+        assert!(text.contains("Catalog One"), "{text}");
+        assert!(!text.contains("acme-big"), "{text}");
+        assert!(!text.contains("co-1"), "{text}");
+    }
+
+    #[test]
+    fn query_matches_a_model_by_id_and_by_display_name() {
+        for query in ["Catalog One", "co-1"] {
+            let mut p = named_picker();
+            for c in query.chars() {
+                p.update(ModelPickerMessage::Search(SearchMessage::Input(c)));
+            }
+            assert_eq!(
+                row_model_names(&p),
+                vec![("co-1".to_string(), "Catalog One".to_string())],
+                "query {query:?} must find the row"
+            );
+        }
     }
 
     #[test]
