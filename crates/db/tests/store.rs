@@ -648,6 +648,111 @@ async fn search_is_case_insensitive_and_empty_query_no_match() {
 }
 
 #[tokio::test]
+async fn search_matches_prefix_substrings_and_inflections() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let id = store.create_session("t", None, None, None).await.unwrap();
+    store
+        .append_message(
+            id,
+            None,
+            Role::User,
+            "how do I debounce keystrokes in the editor?",
+        )
+        .await
+        .unwrap();
+    store
+        .append_message(
+            id,
+            None,
+            Role::Assistant,
+            "Debouncing hides intermediate queries.",
+        )
+        .await
+        .unwrap();
+
+    // Incremental typing is a prefix of the full token: every stage along the
+    // way has to match, not just the exact completed word.
+    for query in ["d", "deb", "debounc"] {
+        let hits = store.search_messages(query, 10).await.unwrap();
+        assert_eq!(hits.len(), 2, "query {query:?} should match both messages");
+        assert!(
+            hits.iter().all(|hit| hit.score > 0.0),
+            "query {query:?} should be ranked by the FTS index: {hits:?}"
+        );
+    }
+
+    // Substrings and a differing inflection still find their message.
+    let hits = store.search_messages("bounc", 10).await.unwrap();
+    assert_eq!(hits.len(), 2);
+    let hits = store.search_messages("debounce", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].content,
+        "how do I debounce keystrokes in the editor?"
+    );
+    let hits = store.search_messages("debouncing", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].content, "Debouncing hides intermediate queries.");
+}
+
+#[tokio::test]
+async fn search_treats_query_syntax_characters_literally() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let id = store.create_session("t", None, None, None).await.unwrap();
+    store
+        .append_message(id, None, Role::User, "call foo::bar (baz) and a-b")
+        .await
+        .unwrap();
+
+    for query in ["foo::bar", "(baz)", "a-b"] {
+        let hits = store.search_messages(query, 10).await.unwrap();
+        assert_eq!(hits.len(), 1, "query {query:?} should match literally");
+    }
+    // A query made only of whitespace has nothing to look for.
+    assert!(store.search_messages("   ", 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn search_index_tracks_appends_and_updates() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let id = store.create_session("t", None, None, None).await.unwrap();
+    let msg = store
+        .append_message(id, None, Role::User, "original phrasing")
+        .await
+        .unwrap();
+    assert_eq!(store.search_messages("phras", 10).await.unwrap().len(), 1);
+
+    store
+        .update_message(
+            msg.id,
+            "rewritten wording",
+            &[],
+            &[],
+            false,
+            TokenUsage::default(),
+            0.0,
+            &TokenUsage::default(),
+            &shuvarie_db::Attribution::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.search_messages("phras", 10).await.unwrap().is_empty(),
+        "the old text leaves the index on update"
+    );
+    assert_eq!(store.search_messages("word", 10).await.unwrap().len(), 1);
+
+    let newer = store
+        .append_message(id, None, Role::User, "freshly appended note")
+        .await
+        .unwrap();
+    let hits = store.search_messages("append", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].message_id, newer.id);
+}
+
+#[tokio::test]
 async fn search_respects_limit_and_delete() {
     let mut store = Store::open_in_memory().await.unwrap();
     let id = store.create_session("t", None, None, None).await.unwrap();

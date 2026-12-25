@@ -15,7 +15,12 @@ pub async fn run(
     event_tx: Sender<Event>,
 ) {
     let store = store.with_client_id(uuid::Uuid::now_v7().to_string());
-    let mut semantic_search: Option<AbortHandle> = None;
+    // The in-flight history search. Each new `SearchHistory` query aborts the
+    // previous task, so only the query the user pauses on actually hits the
+    // store (typing a word issues one command per keystroke).
+    let mut search_task: Option<AbortHandle> = None;
+    const SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(180);
+    const SEMANTIC_SEARCH_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
     let (stream_done_tx, mut stream_done_rx) = tokio::sync::mpsc::channel::<StreamOutcome>(1);
     let mut overflow_retries: usize = 0;
     const MAX_OVERFLOW_RETRIES: usize = 3;
@@ -1149,58 +1154,70 @@ pub async fn run(
                         }
                     }
                     Command::SearchHistory { query } => {
+                        if let Some(handle) = search_task.take() {
+                            handle.abort();
+                        }
                         let query = query.trim().to_string();
                         if query.is_empty() {
                             let _ = ctx.event_tx.send(Event::SearchResults { hits: vec![] }).await;
                             continue;
                         }
-                        let mut fts_hits = match ctx.store.search_messages(&query, SEARCH_LIMIT).await {
-                            Ok(hits) => hits,
-                            Err(e) => {
-                                let _ = ctx.event_tx
-                                    .send(Event::SearchError {
-                                        error: e.to_string(),
+                        let mut store = ctx.store.clone();
+                        let tx = ctx.event_tx.clone();
+                        let setup = ctx.embedding_setup.clone();
+                        search_task = Some(
+                            tokio::spawn(async move {
+                                // Debounce the keystroke burst: a newer query
+                                // aborts this task while it sleeps, so the
+                                // store is scanned once the typing settles.
+                                tokio::time::sleep(SEARCH_DEBOUNCE).await;
+                                let fts_hits = match store.search_messages(&query, SEARCH_LIMIT).await
+                                {
+                                    Ok(hits) => hits,
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(Event::SearchError {
+                                                error: e.to_string(),
+                                            })
+                                            .await;
+                                        return;
+                                    }
+                                };
+                                let Some(setup) = setup else {
+                                    let _ = tx.send(Event::SearchResults { hits: fts_hits }).await;
+                                    return;
+                                };
+                                // Show the full-text hits right away, then fold
+                                // in the semantic ones once the embedding call
+                                // has had its own short beat to land.
+                                let _ = tx
+                                    .send(Event::SearchResults {
+                                        hits: fts_hits.clone(),
                                     })
                                     .await;
-                                continue;
-                            }
-                        };
-                        if let Some(setup) = &ctx.embedding_setup {
-                            if let Some(handle) = semantic_search.take() {
-                                handle.abort();
-                            }
-                            let store_sem = ctx.store.clone();
-                            let setup_sem = setup.clone();
-                            let tx_sem = ctx.event_tx.clone();
-                            let fts_sem = std::mem::take(&mut fts_hits);
-                            let query_sem = query.clone();
-                            semantic_search = Some(
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                                    let texts = vec![query_sem];
-                                    let vecs = setup_sem
-                                        .client
-                                        .embed(&setup_sem.model, setup_sem.dims, &texts)
-                                        .await;
-                                    let Ok(mut vecs) = vecs else { return };
-                                    let Some(vec) = vecs.pop() else { return };
-                                    let Ok(semantic_hits) =
-                                        store_sem.clone().semantic_search(vec, SEARCH_LIMIT).await
-                                    else {
-                                        return;
-                                    };
-                                    let merged = embeddings::rrf_merge(
-                                        fts_sem,
-                                        semantic_hits,
-                                        60,
-                                        SEARCH_LIMIT as usize,
-                                    );
-                                    let _ = tx_sem.send(Event::SearchResults { hits: merged }).await;
-                                })
-                                .abort_handle(),
-                            );
-                        }
-                        let _ = ctx.event_tx.send(Event::SearchResults { hits: fts_hits }).await;
+                                tokio::time::sleep(SEMANTIC_SEARCH_DELAY).await;
+                                let texts = vec![query];
+                                let vecs = setup
+                                    .client
+                                    .embed(&setup.model, setup.dims, &texts)
+                                    .await;
+                                let Ok(mut vecs) = vecs else { return };
+                                let Some(vec) = vecs.pop() else { return };
+                                let Ok(semantic_hits) =
+                                    store.semantic_search(vec, SEARCH_LIMIT).await
+                                else {
+                                    return;
+                                };
+                                let merged = embeddings::rrf_merge(
+                                    fts_hits,
+                                    semantic_hits,
+                                    60,
+                                    SEARCH_LIMIT as usize,
+                                );
+                                let _ = tx.send(Event::SearchResults { hits: merged }).await;
+                            })
+                            .abort_handle(),
+                        );
                     }
                     Command::AnswerQuestion { id, answers } => {
                         if let Some(respond) = pending_questions.remove(&id) {

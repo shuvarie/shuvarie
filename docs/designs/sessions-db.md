@@ -66,8 +66,14 @@ missing blob degrades to a metadata-only attachment rather than an error (the
 renderer then shows a content-unavailable note).
 
 `MessageEmbedding` backs the semantic half of session search; the FTS index is
-maintained by Turso. `Store::search_messages` merges both and lets the caller
-dedupe.
+maintained by Turso. The FTS index is not in the Toasty model schema (Toasty
+cannot express `USING fts`), so it lives in its own migration and survives
+migration regeneration only if that migration is kept: it uses the `ngram`
+tokenizer (`min_gram = 1`, `max_gram = 3`) so history search matches prefixes
+and substrings while the user types, not just whole words. `Store::search_messages`
+queries the index in the shape its pattern expects (no join in the ranked
+query) and then resolves the ranked ids to message rows and session titles;
+the caller merges the FTS hits with the semantic ones.
 
 ## Locks
 

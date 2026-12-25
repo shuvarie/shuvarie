@@ -29,3 +29,8 @@ snapshot_name = "20261215_090000_snapshot.toml"
 id = 4848905528154924337
 name = "20261221_101735_subagent_transcript.sql"
 snapshot_name = "20261221_101735_snapshot.toml"
+
+[[migrations]]
+id = 5603172298431061842
+name = "20261225_150000_messages_fts_index.sql"
+snapshot_name = "20261225_150000_snapshot.toml"

@@ -4924,3 +4924,70 @@ async fn a_new_prompt_after_a_restart_on_a_compacted_session_keeps_the_tail() {
         );
     }
 }
+
+/// History search debounces a typing burst into the one query the user
+/// stopped on, and a partial word matches through the FTS index.
+#[tokio::test]
+async fn history_search_debounces_a_typing_burst_and_matches_prefixes() {
+    let (addr, _bodies) = spawn_recording_openai(None);
+    let store = Store::open_in_memory().await.unwrap();
+    let mut writer = store.clone();
+    let id = writer.create_session("t", None, None, None).await.unwrap();
+    writer
+        .append_message(
+            id,
+            None,
+            shuvarie_llm::Role::User,
+            "debouncing search input",
+        )
+        .await
+        .unwrap();
+
+    let (cmd_tx, mut event_rx, handle) =
+        core_with_mock_store(addr, store.clone(), StartupSession::None).await;
+    recv_skills_loaded(&mut event_rx).await;
+
+    for query in ["d", "de", "deb", "debounc"] {
+        cmd_tx
+            .send(Command::SearchHistory {
+                query: query.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut results = Vec::new();
+    while results.is_empty() {
+        let ev = tokio::time::timeout(deadline - tokio::time::Instant::now(), event_rx.recv())
+            .await
+            .expect("timed out waiting for SearchResults")
+            .expect("core task ended");
+        if let Event::SearchResults { hits } = ev {
+            results.push(hits);
+        }
+    }
+    assert_eq!(
+        results.len(),
+        1,
+        "the four keystroke queries coalesce into one search"
+    );
+    let hits = &results[0];
+    assert_eq!(hits.len(), 1, "the prefix finds the message: {hits:?}");
+    assert_eq!(hits[0].content, "debouncing search input");
+    assert!(hits[0].score > 0.0, "ranked by the FTS index");
+
+    // Nothing else arrives for the superseded queries.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+    loop {
+        let Ok(Some(ev)) = tokio::time::timeout_at(deadline, event_rx.recv()).await else {
+            break;
+        };
+        if let Event::SearchResults { hits } = ev {
+            panic!("a superseded query also answered: {hits:?}");
+        }
+    }
+
+    drop(cmd_tx);
+    let _ = handle.await;
+}
