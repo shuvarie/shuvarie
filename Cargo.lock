@@ -6619,7 +6619,7 @@ dependencies = [
 
 [[package]]
 name = "riglite"
-version = "0.48.2"
+version = "0.48.3"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -7021,9 +7021,9 @@ checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "selune"
-version = "0.6.4"
+version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a499bdfae8f9951d2880ad0c5afcb3b80b79178c8b80f5fe05ebe2bc871e6f0"
+checksum = "d5ddbd80da4b24d94312a8c9cfdb4d1ecff3dc39234c84fa1d852f88545d8c19"
 dependencies = [
  "chrono",
  "chrono-tz",
