@@ -537,6 +537,9 @@ pub struct SessionScreen {
     /// Last painted layout rects, for mouse zone routing between frames.
     input_area: Cell<Rect>,
     history_area: Cell<Rect>,
+    /// The dimmed strip of the chat left visible beside an open subagent
+    /// drawer (empty while it is closed), for click routing between frames.
+    drawer_behind: Cell<Rect>,
     /// Copy the chat selection on mouse-up (`[ui] copy-on-select`).
     copy_on_select: bool,
     /// The resolved `keys { … }` bindings for this screen's chords and hints.
@@ -632,6 +635,7 @@ impl SessionScreen {
             custom_commands: Vec::new(),
             input_area: Cell::new(Rect::default()),
             history_area: Cell::new(Rect::default()),
+            drawer_behind: Cell::new(Rect::default()),
             copy_on_select: false,
             keys: KeyMap::default(),
             focus: Focus::Input,
@@ -2249,7 +2253,16 @@ impl SessionScreen {
     /// everything else inside the chat pane goes to the chat model.
     fn handle_mouse(&mut self, kind: MouseKind, column: u16, row: u16) -> Option<SessionEffect> {
         if self.chat.is_drawer_open() {
-            // The drawer covers the chat: a click lands on nothing behind it.
+            // The drawer covers the chat: a press on the dimmed strip beside it
+            // dismisses it, and nothing behind it takes the click.
+            if matches!(kind, MouseKind::Down)
+                && self
+                    .drawer_behind
+                    .get()
+                    .contains(ratatui::layout::Position::new(column, row))
+            {
+                self.chat.update(ChatMessage::Drawer(DrawerMove::Close));
+            }
             return None;
         }
         if self.side.is_open() {
@@ -2294,6 +2307,7 @@ impl SessionScreen {
     /// side panel, or the subagent drawer) so it settles its viewport, render
     /// caches and scroll position before [`SessionScreen::view`] paints.
     pub fn layout(&mut self, area: Rect) {
+        self.drawer_behind.set(Rect::default());
         if self.mode == ScreenMode::SideQuestion {
             let (body_area, _, _) = self.side_question_areas(area);
             self.side.layout(body_area);
@@ -2308,8 +2322,9 @@ impl SessionScreen {
             self.chat.layout(lay.history_inner);
         }
         if self.chat.is_drawer_open() {
-            let (drawer, _) = drawer_rects(lay.content_area);
+            let (drawer, behind) = drawer_rects(lay.content_area);
             self.chat.layout_drawer(drawer);
+            self.drawer_behind.set(behind);
         }
     }
 

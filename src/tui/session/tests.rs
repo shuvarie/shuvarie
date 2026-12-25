@@ -2762,6 +2762,75 @@ fn subagent_drawer_opens_swallows_keys_and_closes_on_escape() {
     assert!(!still_drawn, "the inner chat is gone with the drawer");
 }
 
+/// A press on the dimmed strip of the chat beside the open drawer closes it;
+/// a press inside the drawer itself leaves it open.
+#[test]
+fn clicking_the_dimmed_strip_closes_the_subagent_drawer() {
+    let mut screen = SessionScreen::new();
+    screen.update(SessionMessage::Chat(ChatMessage::SubagentStarted {
+        instruction: "map the parser".into(),
+        call_id: Some("call-1".into()),
+        waiting: false,
+    }));
+    screen.update(SessionMessage::Chat(ChatMessage::SubagentText {
+        parent: "call-1".into(),
+        text: "found the parser".into(),
+    }));
+    screen.update(SessionMessage::Chat(ChatMessage::SubagentFinished {
+        ok: true,
+        duration_ms: 900,
+        call_id: Some("call-1".into()),
+    }));
+    let ctrl_o = termina::event::KeyEvent::new(KeyCode::Char('o'), Modifiers::CONTROL);
+    let msg = screen.map_event(&ctrl_o).expect("Ctrl+O maps");
+    screen.update(msg);
+    assert!(screen.chat.is_drawer_open(), "Ctrl+O opens the drawer");
+
+    let buf = draw(&mut screen, 100, 30);
+    let behind = screen.drawer_behind.get();
+    assert!(behind.width > 0, "the dimmed strip has width: {behind:?}");
+    // Every cell of the strip really is dimmed, and the drawer beside it is not.
+    let row = behind.y + 2;
+    for x in behind.left()..behind.right() {
+        assert!(
+            buf[(x, row)]
+                .modifier
+                .contains(ratatui::style::Modifier::DIM),
+            "strip cell ({x}, {row}) is dimmed"
+        );
+    }
+    assert!(
+        !buf[(behind.right() + 2, row)]
+            .modifier
+            .contains(ratatui::style::Modifier::DIM),
+        "the drawer is not dimmed"
+    );
+
+    // A press inside the drawer leaves it open.
+    screen.update(SessionMessage::Mouse {
+        kind: MouseKind::Down,
+        column: behind.right() + 4,
+        row,
+    });
+    assert!(
+        screen.chat.is_drawer_open(),
+        "a press inside the drawer keeps it open"
+    );
+
+    // A press on the dimmed strip closes it, and the composer takes input again.
+    screen.update(SessionMessage::Mouse {
+        kind: MouseKind::Down,
+        column: behind.x + 1,
+        row,
+    });
+    assert!(!screen.chat.is_drawer_open(), "the strip closes the drawer");
+    let msg = screen
+        .map_event(&KeyCode::Char('x').into())
+        .expect("typing maps again");
+    screen.update(msg);
+    assert_eq!(screen.input.buffer.value, "x", "the composer is back");
+}
+
 /// Ctrl+O targets a focused subagent's drawer; with no focus it opens the
 /// newest subagent's drawer instead of flipping a tool block.
 #[test]
