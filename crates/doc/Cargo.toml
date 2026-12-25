@@ -9,7 +9,7 @@ keywords.workspace = true
 categories = ["parsing", "text-processing"]
 
 [dependencies]
-calamine = "0.40"
+calamine = "0.41"
 csv = "1"
 html-to-markdown-rs = { version = "4", default-features = false }
 pdf-extract = "0.12.1"
