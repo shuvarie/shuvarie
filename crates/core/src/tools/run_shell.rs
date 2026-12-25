@@ -392,8 +392,8 @@ fn spawn_with_loopback_tty(
             &mut master_fd,
             &mut slave_fd,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     if rc != 0 {
@@ -423,7 +423,9 @@ fn spawn_with_loopback_tty(
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            if libc::ioctl(slave_raw, libc::TIOCSCTTY, 0) < 0 {
+            // `TIOCSCTTY` is a `c_uint` on Apple platforms but `ioctl` wants a
+            // `c_ulong` request on every Unix.
+            if libc::ioctl(slave_raw, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
