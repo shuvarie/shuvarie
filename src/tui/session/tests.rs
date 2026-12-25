@@ -2652,6 +2652,34 @@ fn search_mode_captures_paste() {
 }
 
 #[test]
+fn slash_while_chat_focused_opens_chat_search() {
+    let mut screen = streaming_screen();
+    screen.update(SessionMessage::Focus(FocusMessage::Chat));
+    let msg = screen
+        .map_event(&KeyCode::Char('/').into())
+        .expect("`/` maps while the chat is focused");
+    assert!(matches!(msg, SessionMessage::OpenSearch));
+    screen.update(msg);
+    assert!(screen.search.is_open());
+    assert_eq!(
+        screen.input.buffer.value, "",
+        "`/` must not leak into the composer"
+    );
+}
+
+#[test]
+fn slash_while_composer_focused_is_typed_into_the_prompt() {
+    let mut screen = SessionScreen::new();
+    let msg = screen
+        .map_event(&KeyCode::Char('/').into())
+        .expect("`/` maps while the composer is focused");
+    assert!(matches!(msg, SessionMessage::Text(_)));
+    screen.update(msg);
+    assert_eq!(screen.input.buffer.value, "/");
+    assert!(!screen.search.is_open());
+}
+
+#[test]
 fn search_tooltip_paints_over_the_history_top_right() {
     let mut screen = SessionScreen::new();
     screen.open_search(Some("zz"));

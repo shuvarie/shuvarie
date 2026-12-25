@@ -324,6 +324,8 @@ pub enum SessionMessage {
     /// Chat search mode: edits in the floating tooltip update the live
     /// highlight needle; `SearchMessage::Exit` closes the mode.
     Search(SearchMessage),
+    /// Enter chat search mode (`/` while the chat holds focus).
+    OpenSearch,
     /// A retryable connection failure; the core task re-sends the turn after
     /// `delay_ms`. Shows a red countdown in the status row, led by the failure's
     /// own text (`message`) — the short `reason` label only stands in when the
@@ -1025,6 +1027,8 @@ impl SessionScreen {
             return match key.code {
                 KeyCode::Up => Some(SessionMessage::Focus(FocusMessage::PrevBlock)),
                 KeyCode::Down => Some(SessionMessage::Focus(FocusMessage::NextBlock)),
+                // `/` enters chat search, mirroring the composer's `/search`.
+                KeyCode::Char('/') => Some(SessionMessage::OpenSearch),
                 // Vim-style motion: j/k step blocks like Down/Up, g/G jump to
                 // the ends of the chat.
                 KeyCode::Char('j') => Some(SessionMessage::Focus(FocusMessage::NextBlock)),
@@ -1524,6 +1528,10 @@ impl SessionScreen {
             },
             SessionMessage::Search(SearchMessage::Exit) => {
                 self.close_search();
+                None
+            }
+            SessionMessage::OpenSearch => {
+                self.open_search(None);
                 None
             }
             SessionMessage::Search(m) => {
