@@ -113,15 +113,13 @@ where
 }
 
 /// Per-turn dedupe cache for `read_file` tracks namespaced
-/// `(path, offset, limit)` keys that have already been returned to the model this turn, plus a set of all
-/// paths read this turn (any range) used by `write_file`'s read-first check
-/// for overwrites. Repeated identical reads get a short note instead of
-/// re-sending file content, which keeps the agent loop from blowing up the
-/// context by re-reading the same large file.
+/// `(path, offset, limit)` keys that have already been returned to the model
+/// this turn. Repeated identical reads get a short note instead of re-sending
+/// file content, which keeps the agent loop from blowing up the context by
+/// re-reading the same large file.
 #[derive(Clone, Default)]
 pub struct ReadCache {
     seen: Arc<Mutex<std::collections::HashSet<ReadKey>>>,
-    read_paths: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 impl ReadCache {
@@ -132,29 +130,20 @@ impl ReadCache {
     /// Returns `true` if this exact `(path, offset, limit)` was already read
     /// this turn, otherwise records it and returns `false`.
     fn mark(&self, path: &str, offset: Option<u64>, limit: Option<u64>) -> bool {
-        self.mark_key(format!("file::{path}"), path, offset, limit)
+        self.mark_key(format!("file::{path}"), offset, limit)
     }
 
     /// Rich-content variant (documents converted to markdown, images): keys
     /// are namespaced so a converted read (e.g. csv) and a plain text read of
-    /// the same path never dedupe against each other, while both count as
-    /// "the path was read" for `write_file`'s read-first check.
+    /// the same path never dedupe against each other.
     fn mark_document(&self, path: &str, offset: Option<u64>, limit: Option<u64>) -> bool {
-        self.mark_key(format!("document::{path}"), path, offset, limit)
+        self.mark_key(format!("document::{path}"), offset, limit)
     }
 
-    fn mark_key(&self, key: String, path: &str, offset: Option<u64>, limit: Option<u64>) -> bool {
+    fn mark_key(&self, key: String, offset: Option<u64>, limit: Option<u64>) -> bool {
         let mut seen = self.seen.lock().unwrap();
         let fresh = seen.insert((key, offset, limit));
-        if fresh {
-            self.read_paths.lock().unwrap().insert(path.to_string());
-        }
         !fresh
-    }
-
-    /// Returns `true` if the path was read (any range) earlier this turn.
-    pub(crate) fn was_read(&self, path: &str) -> bool {
-        self.read_paths.lock().unwrap().contains(path)
     }
 }
 
@@ -400,8 +389,7 @@ pub fn all_tools(
         )
     }));
     tools.extend(scene_tool("write_file", scene, &access, true, |access| {
-        WriteFile::new(read_cache.clone(), Some(lsp.clone()), locks.clone(), access)
-            .with_progress(progress.clone())
+        WriteFile::new(Some(lsp.clone()), locks.clone(), access).with_progress(progress.clone())
     }));
     tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
         EditFile::new(Some(lsp.clone()), locks.clone(), access).with_progress(progress.clone())
@@ -564,8 +552,7 @@ pub fn subagent_tools(
         )
     }));
     tools.extend(scene_tool("write_file", scene, &access, true, |access| {
-        WriteFile::new(read_cache.clone(), Some(lsp.clone()), locks.clone(), access)
-            .with_progress(progress.clone())
+        WriteFile::new(Some(lsp.clone()), locks.clone(), access).with_progress(progress.clone())
     }));
     tools.extend(scene_tool("edit_file", scene, &access, true, |access| {
         EditFile::new(Some(lsp.clone()), locks.clone(), access).with_progress(progress.clone())

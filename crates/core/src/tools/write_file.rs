@@ -6,12 +6,11 @@ use shuvarie_llm::{FileChange, Tool, ToolContext, ToolExecutionError, ToolOutput
 use crate::lsp_manager::SharedManager;
 use crate::permissions::{Access, PathKind};
 
-use super::{FileLocks, ReadCache, ToolProgressTx, arg_value};
+use super::{FileLocks, ToolProgressTx, arg_value};
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 pub(crate) struct WriteFile {
-    read_cache: ReadCache,
     lsp: Option<SharedManager>,
     locks: FileLocks,
     access: Access,
@@ -19,14 +18,8 @@ pub(crate) struct WriteFile {
 }
 
 impl WriteFile {
-    pub(crate) fn new(
-        read_cache: ReadCache,
-        lsp: Option<SharedManager>,
-        locks: FileLocks,
-        access: Access,
-    ) -> Self {
+    pub(crate) fn new(lsp: Option<SharedManager>, locks: FileLocks, access: Access) -> Self {
         Self {
-            read_cache,
             lsp,
             locks,
             access,
@@ -53,9 +46,8 @@ impl Tool for WriteFile {
 
     fn description(&self) -> String {
         "Create or overwrite a file in the working directory, creating parent directories as needed. \
-         Passing mode=\"create\" fails when the file already exists; mode=\"overwrite\" requires reading \
-         the file with read_file first. When mode is omitted, new files are created and existing files \
-         are overwritten (also requiring a prior read)."
+         Passing mode=\"create\" fails when the file already exists. When mode is omitted, new files \
+         are created and existing files are overwritten."
             .to_string()
     }
 
@@ -65,7 +57,7 @@ impl Tool for WriteFile {
             "properties": {
                 "path": { "type": "string", "description": "Relative path of the file to write" },
                 "content": { "type": "string", "description": "Full new contents of the file" },
-                "mode": { "type": "string", "enum": ["create", "overwrite"], "description": "Explicit write mode: 'create' fails if the file exists; 'overwrite' replaces an existing file (must be read first). Omit to auto-detect" }
+                "mode": { "type": "string", "enum": ["create", "overwrite"], "description": "Explicit write mode: 'create' fails if the file exists; 'overwrite' replaces an existing file. Omit to auto-detect" }
             },
             "required": ["path", "content"]
         })
@@ -76,7 +68,6 @@ impl Tool for WriteFile {
         ctx: &mut ToolContext,
         args: Value,
     ) -> Result<ToolOutput, ToolExecutionError> {
-        let read_cache = self.read_cache.clone();
         let lsp = self.lsp.clone();
         let locks = self.locks.clone();
         let access = self.access.clone();
@@ -87,7 +78,11 @@ impl Tool for WriteFile {
             let mode = args.get("mode").and_then(Value::as_str);
             match mode {
                 Some("create") | Some("overwrite") | None => {}
-                Some(other) => return Err(format!("invalid mode '{other}' (expected 'create' or 'overwrite')")),
+                Some(other) => {
+                    return Err(format!(
+                        "invalid mode '{other}' (expected 'create' or 'overwrite')"
+                    ));
+                }
             }
             let abs = access.resolve_write(&path)?;
             access.authorize_path(PathKind::Write, &abs, &path).await?;
@@ -100,12 +95,7 @@ impl Tool for WriteFile {
                 match mode {
                     Some("create") if exists => {
                         return Err(format!(
-                            "'{path}' already exists; use mode 'overwrite' (after reading it) to replace it"
-                        ));
-                    }
-                    Some("overwrite") | None if exists && !read_cache.was_read(&path) => {
-                        return Err(format!(
-                            "'{path}' exists but was not read this turn; read it with read_file before overwriting, or pass mode 'create' for a new file"
+                            "'{path}' already exists; use mode 'overwrite' to replace it"
                         ));
                     }
                     _ => {}
@@ -178,22 +168,16 @@ impl Tool for WriteFile {
 mod tests {
     use super::*;
     use crate::test_util::{new_ctx, tempdir};
-    use crate::tools::read_file::ReadFile;
 
-    fn write_file_tool(read_cache: ReadCache) -> WriteFile {
-        WriteFile::new(
-            read_cache,
-            None,
-            FileLocks::new(),
-            crate::test_util::access(),
-        )
+    fn write_file_tool() -> WriteFile {
+        WriteFile::new(None, FileLocks::new(), crate::test_util::access())
     }
 
     #[tokio::test]
     async fn write_creates_parents() {
         let (dir, _guard) = tempdir();
         let mut ctx = new_ctx();
-        let _out = write_file_tool(ReadCache::new())
+        let _out = write_file_tool()
             .call(
                 &mut ctx,
                 json!({ "path": "sub/deep/f.txt", "content": "hello" }),
@@ -212,7 +196,6 @@ mod tests {
     async fn write_denied_by_rule_errors() {
         let (dir, _guard) = tempdir();
         let tool = WriteFile::new(
-            ReadCache::new(),
             None,
             FileLocks::new(),
             crate::test_util::access_for_config(&shuvarie_config::PermissionsConfig {
@@ -238,8 +221,7 @@ mod tests {
     async fn write_create_mode_fails_on_existing() {
         let (dir, _guard) = tempdir();
         std::fs::write("exists.txt", "old").unwrap();
-        let cache = ReadCache::new();
-        let err = write_file_tool(cache)
+        let err = write_file_tool()
             .call(
                 &mut new_ctx(),
                 json!({ "path": "exists.txt", "content": "new", "mode": "create" }),
@@ -256,44 +238,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_overwrite_requires_read_first() {
+    async fn write_overwrite_needs_no_prior_read() {
         let (dir, _guard) = tempdir();
         std::fs::write("f.txt", "old").unwrap();
-        let cache = ReadCache::new();
-        let tool = write_file_tool(cache.clone());
-        let err = tool
-            .call(
-                &mut new_ctx(),
-                json!({ "path": "f.txt", "content": "new", "mode": "overwrite" }),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("was not read"),
-            "{}",
-            err.to_string()
-        );
-        assert_eq!(std::fs::read_to_string("f.txt").unwrap(), "old");
-
-        let reader = ReadFile::new(
-            cache,
-            0,
-            0,
-            crate::test_util::access(),
-            crate::attachments::AttachmentSettings::default(),
-            false,
-        );
-        reader
-            .call(&mut new_ctx(), json!({ "path": "f.txt" }))
-            .await
-            .unwrap();
+        let tool = write_file_tool();
         tool.call(
             &mut new_ctx(),
-            json!({ "path": "f.txt", "content": "new", "mode": "overwrite" }),
+            json!({ "path": "f.txt", "content": "explicit", "mode": "overwrite" }),
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read_to_string("f.txt").unwrap(), "new");
+        assert_eq!(std::fs::read_to_string("f.txt").unwrap(), "explicit");
+
+        tool.call(
+            &mut new_ctx(),
+            json!({ "path": "f.txt", "content": "automatic" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string("f.txt").unwrap(), "automatic");
         drop(dir);
     }
 
@@ -301,20 +264,7 @@ mod tests {
     async fn write_atomic_via_temp_rename() {
         let (dir, _guard) = tempdir();
         std::fs::write("f.txt", "v1").unwrap();
-        let cache = ReadCache::new();
-        let reader = ReadFile::new(
-            cache.clone(),
-            0,
-            0,
-            crate::test_util::access(),
-            crate::attachments::AttachmentSettings::default(),
-            false,
-        );
-        reader
-            .call(&mut new_ctx(), json!({ "path": "f.txt" }))
-            .await
-            .unwrap();
-        write_file_tool(cache)
+        write_file_tool()
             .call(&mut new_ctx(), json!({ "path": "f.txt", "content": "v2" }))
             .await
             .unwrap();
@@ -337,20 +287,7 @@ mod tests {
     async fn write_preserves_bom_and_strips_duplicate() {
         let (dir, _guard) = tempdir();
         std::fs::write("bom.txt", "\u{FEFF}original").unwrap();
-        let cache = ReadCache::new();
-        let reader = ReadFile::new(
-            cache.clone(),
-            0,
-            0,
-            crate::test_util::access(),
-            crate::attachments::AttachmentSettings::default(),
-            false,
-        );
-        reader
-            .call(&mut new_ctx(), json!({ "path": "bom.txt" }))
-            .await
-            .unwrap();
-        write_file_tool(cache)
+        write_file_tool()
             .call(
                 &mut new_ctx(),
                 json!({ "path": "bom.txt", "content": "\u{FEFF}replaced" }),
@@ -370,7 +307,7 @@ mod tests {
     #[tokio::test]
     async fn write_rejects_invalid_mode() {
         let (dir, _guard) = tempdir();
-        let err = write_file_tool(ReadCache::new())
+        let err = write_file_tool()
             .call(
                 &mut new_ctx(),
                 json!({ "path": "f.txt", "content": "x", "mode": "append" }),

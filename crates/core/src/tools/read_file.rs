@@ -141,8 +141,7 @@ impl Tool for ReadFile {
             match read_kind(&path) {
                 // Rich reads dedupe in the converted-read namespace so a
                 // document/image read and a later plain text read of the same
-                // path never collide, while both still count for write_file's
-                // read-first check.
+                // path never collide.
                 ReadKind::Rich => {
                     if read_cache.mark_document(&path, offset, limit) {
                         return Ok(ToolOutput::text(format!(
