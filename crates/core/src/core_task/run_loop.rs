@@ -11,6 +11,82 @@ pub async fn run(
     permissions: Arc<crate::permissions::Permissions>,
     trust: TrustGrants,
     scene_set: shuvarie_config::SceneSet,
+    cmd_rx: Receiver<Command>,
+    event_tx: Sender<Event>,
+) {
+    // The single-root case: the project root is the workspace the permission
+    // rules were compiled for, and there is no worktree to record.
+    let project_root = permissions.workspace_root().to_path_buf();
+    run_inner(
+        project_root,
+        None,
+        config,
+        connections,
+        store,
+        startup,
+        config_path,
+        connections_path,
+        permissions,
+        trust,
+        scene_set,
+        cmd_rx,
+        event_tx,
+    )
+    .await
+}
+
+/// [`run`] with the project root separated from the agent's root (a linked
+/// worktree when the core runs in one) plus the worktree name sessions
+/// record. The permission rules are compiled against the agent's root; the
+/// config chain, trust, store, skills, context files, and attachments stay
+/// anchored to the project root.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_in(
+    project_root: PathBuf,
+    worktree: Option<String>,
+    config: Config,
+    connections: Connections,
+    store: Store,
+    startup: StartupSession,
+    config_path: Option<PathBuf>,
+    connections_path: Option<PathBuf>,
+    permissions: Arc<crate::permissions::Permissions>,
+    trust: TrustGrants,
+    scene_set: shuvarie_config::SceneSet,
+    cmd_rx: Receiver<Command>,
+    event_tx: Sender<Event>,
+) {
+    run_inner(
+        project_root,
+        worktree,
+        config,
+        connections,
+        store,
+        startup,
+        config_path,
+        connections_path,
+        permissions,
+        trust,
+        scene_set,
+        cmd_rx,
+        event_tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_inner(
+    project_root: PathBuf,
+    worktree: Option<String>,
+    config: Config,
+    connections: Connections,
+    store: Store,
+    startup: StartupSession,
+    config_path: Option<PathBuf>,
+    connections_path: Option<PathBuf>,
+    permissions: Arc<crate::permissions::Permissions>,
+    trust: TrustGrants,
+    scene_set: shuvarie_config::SceneSet,
     mut cmd_rx: Receiver<Command>,
     event_tx: Sender<Event>,
 ) {
@@ -160,7 +236,7 @@ pub async fn run(
     lock_beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     lock_beat.reset();
 
-    let skills = crate::skills::Skills::load(&workspace_root, &config.skills, &trust)
+    let skills = crate::skills::Skills::load(&project_root, &config.skills, &trust)
         .with_builtins(config.codemode.is_possible());
     let _ = event_tx
         .send(Event::SkillsLoaded {
@@ -169,7 +245,7 @@ pub async fn run(
         })
         .await;
 
-    let custom_commands = crate::custom_commands::CustomCommands::load(&workspace_root);
+    let custom_commands = crate::custom_commands::CustomCommands::load(&project_root);
     let _ = event_tx
         .send(Event::CustomCommandsLoaded {
             commands: custom_commands.commands.clone(),
@@ -254,7 +330,9 @@ pub async fn run(
         decisions,
         config,
         trust,
+        project_root,
         workspace_root,
+        worktree,
         shell,
         context_announced: false,
         skills,
@@ -615,7 +693,7 @@ pub async fn run(
                     Command::LoadSettings => {
                         match build_settings_snapshot(
                             &ctx.config,
-                            &ctx.workspace_root,
+                            &ctx.project_root,
                             &ctx.trust,
                             config_path.as_deref(),
                         ) {
@@ -640,21 +718,21 @@ pub async fn run(
                     Command::ApplySettings { scope, edits } => {
                         let saved = apply_settings_edits(
                             config_path.as_deref(),
-                            &ctx.workspace_root,
+                            &ctx.project_root,
                             &ctx.trust,
                             scope,
                             &edits,
                         );
                         let outcome = saved.and_then(|()| {
                             let config = load_core_config(
-                                &ctx.workspace_root,
+                                &ctx.project_root,
                                 &ctx.trust,
                                 config_path.as_deref(),
                             )?;
                             apply_core_config(&mut ctx, config);
                             build_settings_snapshot(
                                 &ctx.config,
-                                &ctx.workspace_root,
+                                &ctx.project_root,
                                 &ctx.trust,
                                 config_path.as_deref(),
                             )
@@ -680,7 +758,7 @@ pub async fn run(
                     }
                     Command::ReloadConfig => {
                         if let Ok(config) = load_core_config(
-                            &ctx.workspace_root,
+                            &ctx.project_root,
                             &ctx.trust,
                             config_path.as_deref(),
                         ) {
@@ -711,7 +789,7 @@ pub async fn run(
                     } => {
                         let attachments = match
                             crate::attachments::resolve_attachments(
-                                &ctx.workspace_root,
+                                &ctx.project_root,
                                 attachments,
                                 crate::attachments::AttachmentSettings::from(
                                     &ctx.config.attachments,
@@ -922,7 +1000,7 @@ pub async fn run(
                             .iter()
                             .map(|path| {
                                 crate::attachments::probe_attachment(
-                                    &ctx.workspace_root,
+                                    &ctx.project_root,
                                     path,
                                 )
                             })
@@ -934,7 +1012,7 @@ pub async fn run(
                     }
                     Command::SearchAttachments { token, dir, query } => {
                         let base = crate::attachments::resolve_dir(
-                            &ctx.workspace_root,
+                            &ctx.project_root,
                             dir.as_deref(),
                         );
                         // One list per searched directory: reuse it while the
@@ -969,7 +1047,7 @@ pub async fn run(
                         let items = attach_index.as_ref().map_or_else(Vec::new, |index| {
                             index.candidates(
                                 &query,
-                                &ctx.workspace_root,
+                                &ctx.project_root,
                                 crate::attachments::MAX_CANDIDATES,
                             )
                         });
@@ -984,7 +1062,7 @@ pub async fn run(
                     }
                     Command::ListDirectories { token, path } => {
                         let items =
-                            crate::attachments::directory_candidates(&ctx.workspace_root, &path);
+                            crate::attachments::directory_candidates(&ctx.project_root, &path);
                         ctx.event_tx
                             .send(Event::DirectoryCandidates { token, items })
                             .await
@@ -1610,7 +1688,7 @@ pub async fn run(
                     }
                     Command::Reload => {
                         ctx.skills = crate::skills::Skills::load(
-                            &ctx.workspace_root,
+                            &ctx.project_root,
                             &ctx.config.skills,
                             &ctx.trust,
                         )
@@ -1623,7 +1701,7 @@ pub async fn run(
                             })
                             .await;
                         let custom_commands =
-                            crate::custom_commands::CustomCommands::load(&ctx.workspace_root);
+                            crate::custom_commands::CustomCommands::load(&ctx.project_root);
                         let _ = ctx
                             .event_tx
                             .send(Event::CustomCommandsLoaded {

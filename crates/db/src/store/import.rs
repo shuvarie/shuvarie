@@ -21,6 +21,7 @@ impl Store {
             provider: file.session.provider.clone(),
             model: file.session.model.clone(),
             scene: file.session.scene.clone(),
+            worktree: file.session.worktree.clone(),
             session_type: SessionType::Main,
             parent_id: None,
             created_at,

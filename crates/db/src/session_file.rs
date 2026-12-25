@@ -55,6 +55,9 @@ pub struct FileSession {
     pub model: Option<String>,
     #[serde(default)]
     pub scene: Option<String>,
+    /// The linked git worktree the session ran in (`None` = main worktree).
+    #[serde(default)]
+    pub worktree: Option<String>,
     /// Message id of the active branch's tip.
     #[serde(default)]
     pub leaf_id: Option<u64>,
@@ -168,6 +171,7 @@ impl SessionFile {
                 provider: stored.provider.clone(),
                 model: stored.model.clone(),
                 scene: stored.scene.clone(),
+                worktree: stored.worktree.clone(),
                 leaf_id: stored.leaf_id,
                 // The ids are regenerated on import, so the pointers travel as
                 // `None` and the import sends its whole transcript.

@@ -124,6 +124,9 @@ pub struct Session {
     pub model: Option<String>,
     /// The session's active scene; `None` = the built-in default scene.
     pub scene: Option<String>,
+    /// The linked git worktree this session ran in (`None` = the main
+    /// worktree). A resume re-enters the same worktree.
+    pub worktree: Option<String>,
     pub session_type: SessionType,
     #[index]
     pub parent_id: Option<uuid::Uuid>,

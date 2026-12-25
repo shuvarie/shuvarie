@@ -13,6 +13,15 @@ use crate::spawn::CoreHandle;
 /// retry notices, and the resume hint go to stderr. Returns an error, and so a
 /// non-zero exit, when the turn fails.
 pub async fn run_cli(args: RunArgs, mut core: CoreHandle) -> color_eyre::Result<()> {
+    // Remember the worktree (if any) before the core is shut down: a headless
+    // run reports where its changes landed on stderr once the turn ends.
+    let worktree = core.worktree().map(|name| {
+        (
+            name.to_string(),
+            core.root().to_path_buf(),
+            core.project_root().to_path_buf(),
+        )
+    });
     // Enter headless mode before the prompt, so the turn's roster and preamble
     // are built without the `question` tool and with the non-interactive note.
     let _ = core.cmd_tx.send(Command::SetHeadless).await;
@@ -157,6 +166,12 @@ pub async fn run_cli(args: RunArgs, mut core: CoreHandle) -> color_eyre::Result<
 
     if stdout_used && !trailing_newline {
         println!();
+    }
+    if let Some((name, root, project_root)) = &worktree
+        && root != project_root
+    {
+        eprintln!();
+        eprintln!("worktree `{name}`: {}", root.display());
     }
 
     match result {

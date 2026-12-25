@@ -13,6 +13,9 @@ dirs.workspace = true
 # The fuzzy ranking behind the `/attach` finder (`attachments/picker.rs`).
 frizbee.workspace = true
 futures-util.workspace = true
+# Repository discovery for worktree isolation (`worktree.rs`); worktree
+# mutation itself shells out to `git`.
+gix.workspace = true
 unicode-normalization = "0.1"
 globset.workspace = true
 html-to-markdown-rs = { version = "4", default-features = false }

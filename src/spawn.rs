@@ -38,10 +38,17 @@ pub struct CoreHandle {
     pub cmd_tx: Sender<Command>,
     /// Events out of it.
     pub event_rx: Receiver<CoreEvent>,
-    /// The workspace the core resolves paths against. Canonicalized, so the
-    /// permission rules (which canonicalize their own paths) and every resolved
-    /// tool path agree on the same base.
+    /// The agent's working root: the workspace the core resolves tool paths
+    /// and shell cwd against (a linked worktree when it runs in one).
+    /// Canonicalized, so the permission rules (which canonicalize their own
+    /// paths) and every resolved tool path agree on the same base.
     root: PathBuf,
+    /// The project directory the user opened: the base for the config chain,
+    /// trust, store, skills, context files, and attachments. Equal to `root`
+    /// when the agent runs in the main worktree.
+    project_root: PathBuf,
+    /// The linked worktree's name when the core runs in one (`None` = main).
+    worktree: Option<String>,
     join: JoinHandle<()>,
 }
 
@@ -50,6 +57,17 @@ impl CoreHandle {
     /// `/newtab` inherits when it is given no directory.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The project directory the core's config chain, trust, store, and
+    /// context files are anchored to.
+    pub fn project_root(&self) -> &Path {
+        &self.project_root
+    }
+
+    /// The linked worktree's name when this core runs in one.
+    pub fn worktree(&self) -> Option<&str> {
+        self.worktree.as_deref()
     }
 
     /// Splits the handle into what the render loop drives separately: the
@@ -62,6 +80,7 @@ impl CoreHandle {
             event_rx,
             root,
             join,
+            ..
         } = self;
         CoreParts {
             cmd_tx,
@@ -131,33 +150,75 @@ impl CoreSpawner {
     /// [`StartupSession::None`] and starts on an empty transcript. The error is
     /// the user-facing reason the tab could not start (an unreadable directory,
     /// an unparseable config), which the TUI shows instead of opening the tab.
-    pub async fn spawn(&self, root: &Path, startup: StartupSession) -> Result<CoreHandle, String> {
-        let root = std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
-        if !root.is_dir() {
-            return Err(format!("{} is not a directory", root.display()));
+    pub async fn spawn(
+        &self,
+        root: &Path,
+        worktree: Option<&str>,
+        startup: StartupSession,
+    ) -> Result<CoreHandle, String> {
+        let project_root =
+            std::fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        if !project_root.is_dir() {
+            return Err(format!("{} is not a directory", project_root.display()));
         }
 
-        let grants = self.grants_for(&root)?;
-        let config = self.config_for(&root, &grants)?;
+        let grants = self.grants_for(&project_root)?;
+        let config = self.config_for(&project_root, &grants)?;
         // The scene set is the tab's own: a workspace may drop scenes into its
         // `.shuvarie/scene.d`, and the core runs the turns it is given.
-        let scenes = Config::load_scenes(&config, &root, &grants, self.config_path.as_deref())
-            .map_err(|e| format!("scenes: {e}"))?;
-        // Compiled against the tab's root, which is also where the core reads
-        // every relative tool path and starts `run_shell` from.
-        let permissions = Permissions::build(&config.permissions, &root)
-            .map_err(|e| format!("permissions: {e}"))?;
+        let scenes =
+            Config::load_scenes(&config, &project_root, &grants, self.config_path.as_deref())
+                .map_err(|e| format!("scenes: {e}"))?;
         let store = if self.transient {
             shuvarie_db::Store::open_in_memory().await
         } else {
-            shuvarie_db::Store::for_workspace(&root, config.db.global_store).await
+            shuvarie_db::Store::for_workspace(&project_root, config.db.global_store).await
         }
         .map_err(|e| format!("store: {e}"))?;
         let connections = Connections::load().map_err(|e| format!("connections: {e}"))?;
 
+        // Which worktree to enter: an explicit `--worktree` wins; otherwise a
+        // resumed session re-enters the worktree it recorded, falling back to
+        // the main worktree (with a warning) if it can no longer be opened.
+        let mut warnings: Vec<String> = Vec::new();
+        let requested = match worktree {
+            Some(name) => Some(name.to_string()),
+            None => self.session_worktree(&store, startup).await,
+        };
+        let (agent_root, resolved_worktree) = match requested {
+            Some(name) => match shuvarie_core::worktree::ensure(&project_root, &name) {
+                Ok(checkout) => {
+                    if let Some(warning) = checkout.warning {
+                        warnings.push(format!("worktree `{name}`: {warning}"));
+                    }
+                    (checkout.agent_root, Some(name))
+                }
+                Err(error) if worktree.is_some() => return Err(error),
+                Err(error) => {
+                    warnings.push(format!(
+                        "could not re-enter worktree `{name}` ({error}); using the main worktree"
+                    ));
+                    (project_root.clone(), None)
+                }
+            },
+            None => (project_root.clone(), None),
+        };
+        // The permission rules are compiled against the agent's root, which is
+        // where the core reads every relative tool path, runs `run_shell`, and
+        // roots its LSP servers.
+        let permissions = Permissions::build(&config.permissions, &agent_root)
+            .map_err(|e| format!("permissions: {e}"))?;
+
         let (cmd_tx, cmd_rx) = channel::<Command>(COMMAND_BUFFER);
         let (event_tx, event_rx) = channel::<CoreEvent>(EVENT_BUFFER);
-        let join = tokio::spawn(shuvarie_core::run(
+        for warning in warnings {
+            let _ = event_tx
+                .send(CoreEvent::ShellWarning { message: warning })
+                .await;
+        }
+        let join = tokio::spawn(shuvarie_core::run_in(
+            project_root.clone(),
+            resolved_worktree.clone(),
             config,
             connections,
             store,
@@ -173,9 +234,36 @@ impl CoreSpawner {
         Ok(CoreHandle {
             cmd_tx,
             event_rx,
-            root,
+            root: agent_root,
+            project_root,
+            worktree: resolved_worktree,
             join,
         })
+    }
+
+    /// The worktree a resumed startup session recorded, if any. Only the
+    /// session row is read (`-c`/`-s`); a fresh session starts in the main
+    /// worktree.
+    async fn session_worktree(
+        &self,
+        store: &shuvarie_db::Store,
+        startup: StartupSession,
+    ) -> Option<String> {
+        let mut store = store.clone();
+        match startup {
+            StartupSession::None => None,
+            StartupSession::MostRecent => store
+                .most_recent_session()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|session| session.worktree),
+            StartupSession::Session(id) => store
+                .load_session(id)
+                .await
+                .ok()
+                .and_then(|session| session.worktree),
+        }
     }
 
     /// The grants `root` runs under: its recorded trust decision, else the
@@ -270,11 +358,11 @@ mod tests {
         let spawner = spawner(config_dir.path());
 
         let mut a = spawner
-            .spawn(alpha.path(), StartupSession::None)
+            .spawn(alpha.path(), None, StartupSession::None)
             .await
             .unwrap();
         let mut b = spawner
-            .spawn(beta.path(), StartupSession::None)
+            .spawn(beta.path(), None, StartupSession::None)
             .await
             .unwrap();
 
@@ -298,14 +386,14 @@ mod tests {
         let spawner = spawner(dir.path());
 
         let missing = dir.path().join("no-such-project");
-        let Err(error) = spawner.spawn(&missing, StartupSession::None).await else {
+        let Err(error) = spawner.spawn(&missing, None, StartupSession::None).await else {
             panic!("a missing directory must not spawn a core");
         };
         assert!(error.contains("no-such-project"), "{error}");
 
         let file = dir.path().join("a-file");
         std::fs::write(&file, "x").unwrap();
-        let Err(error) = spawner.spawn(&file, StartupSession::None).await else {
+        let Err(error) = spawner.spawn(&file, None, StartupSession::None).await else {
             panic!("a file must not spawn a core");
         };
         assert!(error.contains("is not a directory"), "{error}");
@@ -326,5 +414,156 @@ mod tests {
             spawner.grants_for(workspace.path().canonicalize().unwrap().as_path()),
             Ok(grants)
         );
+    }
+
+    /// A temp git repository with one committed file.
+    fn git_repo(name: &str) -> tempfile::TempDir {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("shuvarie-spawn-{name}-"))
+            .tempdir()
+            .unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "shuvarie"]);
+        run(&["config", "user.email", "shuvarie@example.invalid"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(path.join("a.txt"), "one\n").unwrap();
+        run(&["add", "--all"]);
+        run(&["commit", "-qm", "init"]);
+        dir
+    }
+
+    /// `--worktree <name>` runs the agent in the linked worktree, while the
+    /// project root (config chain, trust, store, custom commands) stays the
+    /// original checkout.
+    #[tokio::test]
+    async fn a_worktree_core_uses_the_worktree_a_root_and_the_project_as_anchor() {
+        let repo = git_repo("worktree");
+        let project = repo.path().canonicalize().unwrap();
+        // Untracked project-local command: it lives only in the project root,
+        // so reporting it proves the core's project anchor is not the worktree.
+        seed_command(&project, "project-only");
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let spawner = spawner(config_dir.path());
+
+        let mut core = spawner
+            .spawn(&project, Some("topic"), StartupSession::None)
+            .await
+            .unwrap();
+        assert_eq!(core.project_root(), project.as_path());
+        assert_eq!(core.worktree(), Some("topic"));
+        let agent_root = core.root().to_path_buf();
+        assert_ne!(agent_root, project, "the agent root is the worktree");
+        assert!(
+            agent_root.starts_with(project.join(".git/shuvarie/worktrees")),
+            "unexpected agent root: {}",
+            agent_root.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(agent_root.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert!(
+            !agent_root.join(".shuvarie").exists(),
+            "the untracked project dir is not in the worktree"
+        );
+        assert_eq!(commands_of(&mut core).await, ["project-only"]);
+
+        core.shutdown().await.unwrap();
+        // The branch was created on the prefixed name and the checkout is clean.
+        let branch = std::process::Command::new("git")
+            .args(["-C", project.to_str().unwrap(), "branch", "--list"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&branch.stdout).contains("shuvarie/topic"),
+            "{}",
+            String::from_utf8_lossy(&branch.stdout)
+        );
+    }
+
+    /// Resuming a session re-enters the worktree it recorded, without a
+    /// `--worktree` flag.
+    #[tokio::test]
+    async fn a_resumed_session_reenters_its_recorded_worktree() {
+        let repo = git_repo("resume");
+        let project = repo.path().canonicalize().unwrap();
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let spawner = spawner(config_dir.path());
+
+        let session_id = {
+            let mut store = shuvarie_db::Store::for_workspace(&project, false)
+                .await
+                .unwrap();
+            store
+                .create_session_with_worktree("resumed", None, None, None, Some("topic"))
+                .await
+                .unwrap()
+        };
+        let core = spawner
+            .spawn(&project, None, StartupSession::Session(session_id))
+            .await
+            .unwrap();
+        assert_eq!(core.worktree(), Some("topic"));
+        assert_ne!(core.root(), project.as_path());
+        core.shutdown().await.unwrap();
+    }
+
+    /// A recorded worktree that can no longer be opened falls back to the main
+    /// worktree and reports why, instead of failing the resume.
+    #[tokio::test]
+    async fn an_unenterable_recorded_worktree_falls_back_to_main_with_a_warning() {
+        // The project is not a git repository at all, so `ensure("topic")`
+        // fails when the recorded worktree is re-entered.
+        let project = tempfile::TempDir::new().unwrap();
+        let project = project.path().canonicalize().unwrap();
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let spawner = spawner(config_dir.path());
+        let session_id = {
+            let mut store = shuvarie_db::Store::for_workspace(&project, false)
+                .await
+                .unwrap();
+            store
+                .create_session_with_worktree("plain", None, None, None, Some("topic"))
+                .await
+                .unwrap()
+        };
+        let mut core = spawner
+            .spawn(&project, None, StartupSession::Session(session_id))
+            .await
+            .unwrap();
+        assert_eq!(core.root(), project.as_path());
+        assert_eq!(core.worktree(), None);
+        let mut warned = false;
+        loop {
+            let event = tokio::time::timeout(STARTUP_TIMEOUT, core.event_rx.recv())
+                .await
+                .expect("the core reports its startup")
+                .expect("the core is running");
+            if let CoreEvent::ShellWarning { message } = &event {
+                assert!(message.contains("could not re-enter worktree"), "{message}");
+                warned = true;
+            }
+            if matches!(event, CoreEvent::CustomCommandsLoaded { .. }) {
+                break;
+            }
+        }
+        assert!(warned, "the fallback warning reaches the UI");
+        core.shutdown().await.unwrap();
     }
 }

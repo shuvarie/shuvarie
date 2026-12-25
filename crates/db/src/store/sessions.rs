@@ -48,6 +48,7 @@ impl Store {
             provider: session.provider,
             model: session.model,
             scene: session.scene,
+            worktree: session.worktree,
             leaf_id: session.leaf_id,
             summary_id: session.summary_id,
             summary_cut_id: session.summary_cut_id,
@@ -84,6 +85,7 @@ impl Store {
             provider: session.provider,
             model: session.model,
             scene: session.scene,
+            worktree: session.worktree,
             leaf_id: session.leaf_id,
             summary_id: session.summary_id,
             summary_cut_id: session.summary_cut_id,
@@ -104,8 +106,30 @@ impl Store {
         model: Option<&str>,
         scene: Option<&str>,
     ) -> Result<uuid::Uuid> {
+        self.create_session_with_worktree(title, provider, model, scene, None)
+            .await
+    }
+
+    /// [`Self::create_session`] recording the linked git worktree the
+    /// session runs in (`None` = the main worktree).
+    pub async fn create_session_with_worktree(
+        &mut self,
+        title: &str,
+        provider: Option<&str>,
+        model: Option<&str>,
+        scene: Option<&str>,
+        worktree: Option<&str>,
+    ) -> Result<uuid::Uuid> {
         let id = self
-            .insert_session(title, provider, model, scene, SessionType::Main, None)
+            .insert_session(
+                title,
+                provider,
+                model,
+                scene,
+                SessionType::Main,
+                None,
+                worktree,
+            )
             .await?;
         self.claim_session(id)?;
         Ok(id)
@@ -125,10 +149,12 @@ impl Store {
             None,
             SessionType::Worker,
             Some(parent_id),
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn insert_session(
         &mut self,
         title: &str,
@@ -137,12 +163,14 @@ impl Store {
         scene: Option<&str>,
         session_type: SessionType,
         parent_id: Option<uuid::Uuid>,
+        worktree: Option<&str>,
     ) -> Result<uuid::Uuid> {
         let session = toasty::create!(Session {
             title: title.to_string(),
             provider: provider.map(|p| p.to_string()),
             model: model.map(|m| m.to_string()),
             scene: scene.map(|s| s.to_string()),
+            worktree: worktree.map(|w| w.to_string()),
             session_type,
             parent_id,
         })
@@ -288,6 +316,19 @@ impl Store {
     pub async fn set_scene(&mut self, id: uuid::Uuid, scene: Option<&str>) -> Result<()> {
         toasty::sql::statement("UPDATE sessions SET scene = ?1 WHERE id = ?2")
             .bind_typed(scene, db::Type::Text)
+            .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
+            .exec(&mut self.db)
+            .await
+            .map_err(|e| DbError::Query(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Record the linked worktree the session is currently running in
+    /// (`None` = the main worktree). A raw update keeps `updated_at` as is,
+    /// like [`Self::set_scene`].
+    pub async fn set_worktree(&mut self, id: uuid::Uuid, worktree: Option<&str>) -> Result<()> {
+        toasty::sql::statement("UPDATE sessions SET worktree = ?1 WHERE id = ?2")
+            .bind_typed(worktree, db::Type::Text)
             .bind_typed(id.as_bytes().to_vec(), db::Type::Blob)
             .exec(&mut self.db)
             .await

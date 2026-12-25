@@ -33,12 +33,7 @@ dirs.workspace = true
 flate2 = "1"
 frameplay = "0.3"
 futures-util.workspace = true
-# `sha1` for the branch/`HEAD` lookups the sidebar and its watch already do;
-# `status` for the unstaged-files guard (`tui/git_status.rs`), which compares
-# index to worktree. Nothing else is wanted: the default feature set drags in
-# transports, credentials and mailmap for a library that is only ever pointed
-# at the repository the TUI is standing in.
-gix = { version = "0.91", default-features = false, features = ["sha1", "status"] }
+gix.workspace = true
 # The fuzzy matcher behind every popup's query row (`tui/search.rs`).
 frizbee.workspace = true
 notify = "9.0"
@@ -140,6 +135,13 @@ dirs = "7"
 # `/attach` finder's ranking (`crates/core/src/attachments/picker.rs`).
 frizbee = "0.13"
 futures-util = { version = "0.3", default-features = false, features = ["std", "alloc"] }
+# Repository reads behind the sidebar's branch label, the `.git/HEAD` watch, the
+# unstaged-files guard (`tui/git_status.rs`), and worktree discovery
+# (`crates/core/src/worktree.rs`). `sha1` covers the branch/`HEAD` lookups;
+# `status` compares index to worktree. Nothing else is wanted: the default
+# feature set drags in transports, credentials and mailmap for a library that is
+# only ever pointed at the repository the workspace is standing in.
+gix = { version = "0.91", default-features = false, features = ["sha1", "status"] }
 # `globset` compiles the `glob` tool's patterns and the `grep` tool's `include`
 # filter; `ignore` is the gitignore-aware walk behind every search surface
 # (`crates/core/src/walk.rs`).

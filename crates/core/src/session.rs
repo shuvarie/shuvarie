@@ -931,6 +931,7 @@ mod tests {
     fn stored_session(messages: Vec<shuvarie_db::StoredMessage>) -> shuvarie_db::StoredSession {
         shuvarie_db::StoredSession {
             scene: None,
+            worktree: None,
             id: uuid::Uuid::now_v7(),
             title: "t".into(),
             provider: None,

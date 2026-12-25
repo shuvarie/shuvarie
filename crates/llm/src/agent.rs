@@ -1,4 +1,6 @@
 use serde_json::{Value, json};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
@@ -16,10 +18,71 @@ use crate::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput};
 /// apart.
 pub const SUBAGENT_TOOL_NAME: &str = "subagent";
 
-/// Builds the tool roster one subagent spawn runs with, given the id of the
-/// call that spawned it (the roster's shells tag their streamed output with
-/// it, so a chunk resolves to its own spawn).
-pub type SubagentTools = Arc<dyn Fn(&str) -> Vec<crate::DynamicTool> + Send + Sync>;
+/// Whether a subagent spawn shares the caller's workspace or runs in its own
+/// isolated git worktree forked from the caller's current state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum WorktreeMode {
+    /// Run in the caller's workspace (the default): edits land directly.
+    #[default]
+    Share,
+    /// Run in an isolated linked worktree; its diff is applied back to the
+    /// caller when the spawn finishes.
+    Fork,
+}
+
+impl WorktreeMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "share" => Some(Self::Share),
+            "fork" => Some(Self::Fork),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Share => "share",
+            Self::Fork => "fork",
+        }
+    }
+}
+
+/// What the tool asks the core to prepare for one spawn: the spawn's id,
+/// its UI title, and whether it wants an isolated worktree.
+#[derive(Clone, Debug)]
+pub struct SpawnRequest {
+    /// The id of the call that spawned the subagent.
+    pub parent: String,
+    /// The short title the main agent passed (may be empty).
+    pub title: String,
+    /// Whether to share the caller's workspace or fork a worktree.
+    pub worktree: WorktreeMode,
+}
+
+/// The result of a spawn's finalizer, run once after the worker returns:
+/// `true` when the worker finished normally, `false` when it failed. The
+/// returned note is appended to the tool result or error.
+pub type SpawnFinish =
+    Box<dyn FnOnce(bool) -> Pin<Box<dyn Future<Output = String> + Send>> + Send + Sync>;
+
+/// One spawn's prepared roster: the tools the worker runs with, an optional
+/// suffix appended to the subagent preamble (e.g. the worktree note), and an
+/// optional finalizer run once the worker returns.
+pub struct PreparedSpawn {
+    pub tools: Vec<crate::DynamicTool>,
+    pub preamble_suffix: Option<String>,
+    pub finish: Option<SpawnFinish>,
+}
+
+/// Prepares the roster one subagent spawn runs with, given the spawn request
+/// (its id — the roster's shells tag their streamed output with it — its
+/// title, and its worktree mode). Async because a forked spawn creates a
+/// worktree and a worktree-scoped LSP manager first.
+pub type SubagentTools = Arc<
+    dyn Fn(SpawnRequest) -> Pin<Box<dyn Future<Output = Result<PreparedSpawn, String>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The process-wide fallback id counter, used only when a call reaches the
 /// tool outside rig's dispatch (a direct `call` in a test), where no call id
@@ -179,6 +242,15 @@ impl Tool for SubagentTool {
                     "description": "The complete, self-contained instruction for the subagent: what to do, \
                         the context and constraints it needs, and what to report back. The subagent cannot \
                         see this conversation and does not remember any other subagent run."
+                },
+                "worktree": {
+                    "type": "string",
+                    "enum": ["share", "fork"],
+                    "description": "Where the subagent works. 'share' (default) runs it in your workspace, so \
+                        its edits land directly. 'fork' isolates it in its own git worktree forked from your \
+                        current state; when it finishes, its changes are applied back to your workspace \
+                        automatically (and kept in the worktree on conflict). Use 'fork' when the subagent \
+                        will edit files and should not race your own edits or other parallel subagents."
                 }
             },
             "required": ["instruction", "title"]
@@ -207,6 +279,19 @@ impl Tool for SubagentTool {
                 "subagent missing string argument 'instruction'",
             ));
         }
+        let worktree = match args.get("worktree").and_then(Value::as_str) {
+            None => WorktreeMode::Share,
+            Some(value) => WorktreeMode::parse(value).ok_or_else(|| {
+                ToolExecutionError::invalid_args(format!(
+                    "invalid worktree mode '{value}' (expected 'share' or 'fork')"
+                ))
+            })?,
+        };
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         // The spawn's identity is the id of the call that spawned it: rig puts
         // it in the tool's inbound context, and every inner activity item of
         // the run carries it so consumers group them onto the right spawn.
@@ -216,24 +301,59 @@ impl Tool for SubagentTool {
             .flatten()
             .map(|id| id.to_string())
             .unwrap_or_else(local_spawn_id);
+        let prepared = (self.tools)(SpawnRequest {
+            parent: parent.clone(),
+            title,
+            worktree,
+        })
+        .await
+        .map_err(ToolExecutionError::other)?;
+        let PreparedSpawn {
+            tools,
+            preamble_suffix,
+            finish,
+        } = prepared;
+        let preamble = match preamble_suffix {
+            Some(suffix) if !suffix.trim().is_empty() => {
+                format!("{}\n\n{}", self.preamble, suffix.trim())
+            }
+            _ => self.preamble.clone(),
+        };
         let request = WorkerRequest {
             client: self.client.clone(),
             parent: parent.clone(),
             model: self.model.clone(),
-            preamble: self.preamble.clone(),
+            preamble,
             task: instruction,
-            tools: (self.tools)(&parent),
+            tools,
             activity_tx: self.activity_tx.clone(),
             usage: Arc::clone(&self.usage),
             max_turns: self.max_turns,
             context_budget: self.context_budget,
             max_tokens: None,
         };
-        self.client
-            .run_worker(&request)
-            .await
-            .map(ToolOutput::text)
-            .map_err(ToolExecutionError::other)
+        let outcome = self.client.run_worker(&request).await;
+        let ok = outcome.is_ok();
+        let note = match finish {
+            Some(finish) => finish(ok).await,
+            None => String::new(),
+        };
+        match outcome {
+            Ok(report) => Ok(ToolOutput::text(append_note(report, note))),
+            Err(error) => Err(ToolExecutionError::other(append_note(error, note))),
+        }
+    }
+}
+
+/// Appends a non-empty finalizer note to a report or error text.
+fn append_note(text: String, note: String) -> String {
+    let note = note.trim();
+    if note.is_empty() {
+        text
+    } else if text.trim().is_empty() {
+        note.to_string()
+    } else {
+        format!("{text}\n\n{note}")
     }
 }
 
@@ -267,18 +387,29 @@ mod tests {
         (tool, rx)
     }
 
+    /// A factory that records each spawn request and hands back an empty
+    /// roster, for the argument-handling tests.
+    fn recording_factory(seen: Arc<Mutex<Vec<SpawnRequest>>>) -> SubagentTools {
+        Arc::new(move |request: SpawnRequest| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.lock().unwrap().push(request);
+                Ok(PreparedSpawn {
+                    tools: Vec::new(),
+                    preamble_suffix: None,
+                    finish: None,
+                })
+            })
+        })
+    }
+
     /// The spawn's identity is the id of the call rig dispatched it under: the
     /// tool reads it from its inbound context and hands it to the roster
     /// factory, so every tool of that spawn tags its streamed output with it.
     #[tokio::test]
     async fn call_reads_its_call_id_and_builds_that_spawns_roster() {
-        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Arc::clone(&seen);
-        let factory: SubagentTools = Arc::new(move |parent: &str| {
-            recorder.lock().unwrap().push(parent.to_string());
-            Vec::new()
-        });
-        let (tool, _rx) = tool_with(factory);
+        let seen: Arc<Mutex<Vec<SpawnRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let (tool, _rx) = tool_with(recording_factory(Arc::clone(&seen)));
 
         let mut ctx = ToolContext::new();
         ctx.insert(riglite::message::CallId::from_wire("call-42"))
@@ -290,7 +421,12 @@ mod tests {
             .await
             .expect_err("no completion model on this provider");
         assert!(err.to_string().contains("embeddings"), "{err}");
-        assert_eq!(*seen.lock().unwrap(), vec!["call-42".to_string()]);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].parent, "call-42");
+            assert_eq!(seen[0].worktree, WorktreeMode::Share);
+        }
 
         // Outside rig's dispatch (no call id in context) a local id stands in,
         // so the roster factory still gets a stable tag.
@@ -305,9 +441,41 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert!(
-            seen[1].starts_with("subagent-"),
+            seen[1].parent.starts_with("subagent-"),
             "fallback tag: {}",
-            seen[1]
+            seen[1].parent
+        );
+    }
+
+    /// A `worktree` argument switches the spawn mode, and an unknown value is
+    /// refused before the roster is built.
+    #[tokio::test]
+    async fn call_parses_the_worktree_mode() {
+        let seen: Arc<Mutex<Vec<SpawnRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let (tool, _rx) = tool_with(recording_factory(Arc::clone(&seen)));
+        let err = tool
+            .call(
+                &mut ToolContext::new(),
+                json!({ "instruction": "look around", "title": "t", "worktree": "fork" }),
+            )
+            .await
+            .expect_err("no completion model on this provider");
+        assert!(err.to_string().contains("embeddings"), "{err}");
+        assert_eq!(seen.lock().unwrap()[0].worktree, WorktreeMode::Fork);
+        assert_eq!(seen.lock().unwrap()[0].title, "t");
+
+        let err = tool
+            .call(
+                &mut ToolContext::new(),
+                json!({ "instruction": "look around", "worktree": "bogus" }),
+            )
+            .await
+            .expect_err("invalid worktree mode must fail");
+        assert!(err.to_string().contains("invalid worktree mode"), "{err}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "no roster for a refused call"
         );
     }
 
@@ -318,9 +486,16 @@ mod tests {
     async fn call_requires_an_instruction() {
         let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&called);
-        let (tool, _rx) = tool_with(Arc::new(move |_parent: &str| {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            Vec::new()
+        let (tool, _rx) = tool_with(Arc::new(move |_request: SpawnRequest| {
+            let flag = Arc::clone(&flag);
+            Box::pin(async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(PreparedSpawn {
+                    tools: Vec::new(),
+                    preamble_suffix: None,
+                    finish: None,
+                })
+            })
         }));
         for args in [json!({}), json!({ "instruction": "" })] {
             let err = tool
@@ -351,7 +526,15 @@ mod tests {
     /// subagent keeps its unbounded scheduling and its name.
     #[test]
     fn wrapped_tool_keeps_the_subagent_name_and_unbounded_scheduling() {
-        let (tool, _rx) = tool_with(Arc::new(|_parent: &str| Vec::new()));
+        let (tool, _rx) = tool_with(Arc::new(|_request: SpawnRequest| {
+            Box::pin(async {
+                Ok(PreparedSpawn {
+                    tools: Vec::new(),
+                    preamble_suffix: None,
+                    finish: None,
+                })
+            })
+        }));
         let dynamic = crate::tool::into_dynamic(SUBAGENT_TOOL_NAME, tool);
         assert_eq!(dynamic.name().as_str(), "subagent");
         assert_eq!(dynamic.scheduling(), crate::tool::Scheduling::Unbounded);

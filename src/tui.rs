@@ -317,6 +317,8 @@ pub async fn run_tui(
     // The sidebar shows the workspace of the core this tab drives, not the one
     // the process was launched from: a tab spawned elsewhere has its own.
     let workspace = workspace::WorkspaceInfo::detect_at(core.root());
+    let project_root = core.project_root().to_path_buf();
+    let worktree = core.worktree().map(str::to_string);
     let app = App::new(
         ui,
         config.keys.clone(),
@@ -329,6 +331,8 @@ pub async fn run_tui(
         core.cmd_tx.clone(),
         initial_cols,
         workspace,
+        project_root,
+        worktree,
     );
     // One tab so far. Every later tab is spawned by a `SpawnTab` effect and
     // registered by the loop (see `Cores::add`); the watch on this tab's
@@ -662,13 +666,19 @@ async fn apply_loop_effect(
     // discarded rather than drained.
     let mut sink = Vec::new();
     match effect {
-        AppEffect::SpawnTab { path } => {
+        AppEffect::SpawnTab { path, worktree } => {
             // No path means "the same workspace as the tab I am looking at".
             let root = path.unwrap_or_else(|| app.active_root());
-            match cores.spawner.spawn(&root, StartupSession::None).await {
+            match cores
+                .spawner
+                .spawn(&root, worktree.as_deref(), StartupSession::None)
+                .await
+            {
                 Ok(core) => {
                     let cmd_tx = core.cmd_tx.clone();
                     let root = core.root().to_path_buf();
+                    let project_root = core.project_root().to_path_buf();
+                    let worktree = core.worktree().map(str::to_string);
                     // The tab has to exist before its core's first events are
                     // dispatched, or they would be dropped for naming a tab
                     // nothing knows. Registering the stream afterwards is safe:
@@ -676,7 +686,12 @@ async fn apply_loop_effect(
                     apply_msg(
                         app,
                         terminal,
-                        Some(AppMessage::TabOpened { root, cmd_tx }),
+                        Some(AppMessage::TabOpened {
+                            root,
+                            project_root,
+                            worktree,
+                            cmd_tx,
+                        }),
                         &mut sink,
                     );
                     match app.take_opened_tab() {

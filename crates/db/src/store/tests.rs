@@ -76,6 +76,26 @@ async fn attaching_identical_content_stores_one_blob() {
 }
 
 #[tokio::test]
+async fn a_session_records_and_updates_its_worktree() {
+    let mut store = Store::open_in_memory().await.unwrap();
+    let id = store
+        .create_session_with_worktree("wt", None, None, None, Some("topic"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load_session(id).await.unwrap().worktree.as_deref(),
+        Some("topic")
+    );
+    store.set_worktree(id, Some("other")).await.unwrap();
+    assert_eq!(
+        store.load_session(id).await.unwrap().worktree.as_deref(),
+        Some("other")
+    );
+    store.set_worktree(id, None).await.unwrap();
+    assert_eq!(store.load_session(id).await.unwrap().worktree, None);
+}
+
+#[tokio::test]
 async fn purge_session_rows_cleans_and_gcs_blobs() {
     let (mut store, id) = store_with_attached_image().await;
     store.purge_session_rows(id).await.unwrap();

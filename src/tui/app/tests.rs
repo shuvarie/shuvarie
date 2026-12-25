@@ -17,6 +17,8 @@ fn app_with(connections: Connections) -> App {
         tx,
         120,
         WorkspaceInfo::default(),
+        PathBuf::new(),
+        None,
     )
 }
 
@@ -36,6 +38,8 @@ fn app_with_rx(
         tx,
         120,
         WorkspaceInfo::default(),
+        PathBuf::new(),
+        None,
     );
     (app, rx)
 }
@@ -63,6 +67,8 @@ fn app_with_theme_pref(pref: Option<&str>) -> App {
         tx,
         120,
         WorkspaceInfo::default(),
+        PathBuf::new(),
+        None,
     )
 }
 
@@ -2964,7 +2970,8 @@ fn app_with_tabs(
     let mut receivers = vec![first];
     for i in 1..count {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
-        app.open_tab(PathBuf::from(format!("/workspace/project-{i}")), tx);
+        let root = PathBuf::from(format!("/workspace/project-{i}"));
+        app.open_tab(root.clone(), root, None, tx);
         receivers.push(rx);
     }
     (app, receivers)
@@ -3310,7 +3317,13 @@ fn newtab_without_a_path_inherits_the_active_tabs_workspace() {
     app.overlay = Overlay::None;
     let effect = app.run_command(CommandAction::NewTab, None);
     assert!(
-        matches!(effect.as_slice(), [AppEffect::SpawnTab { path: None }]),
+        matches!(
+            effect.as_slice(),
+            [AppEffect::SpawnTab {
+                path: None,
+                worktree: None
+            }]
+        ),
         "no path means the tab I am looking at, not the process"
     );
     // The loop resolves it with `active_root`, which is the strip's tab.
@@ -3321,7 +3334,7 @@ fn newtab_without_a_path_inherits_the_active_tabs_workspace() {
 fn newtab_with_a_path_carries_it() {
     let effect = new_tab_effect(Some("/somewhere/else"));
     assert!(
-        matches!(&effect, Some(AppEffect::SpawnTab { path: Some(path) })
+        matches!(&effect, Some(AppEffect::SpawnTab { path: Some(path), worktree: None })
             if path == &PathBuf::from("/somewhere/else")),
         "got {effect:?}"
     );
@@ -3386,6 +3399,8 @@ fn a_tab_opened_by_the_loop_is_shown_and_offered_to_it() {
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     app.update(AppMessage::TabOpened {
         root: PathBuf::from("/elsewhere/project"),
+        project_root: PathBuf::from("/elsewhere/project"),
+        worktree: None,
         cmd_tx: tx,
     });
 
@@ -3489,6 +3504,146 @@ fn the_tab_commands_parse_and_closetab_takes_no_arguments() {
         CommandRef::Builtin(CommandAction::CloseTab).slash_alias(),
         "closetab"
     );
+}
+
+/// A temp git repository with one committed file, for the `/worktree` tests.
+fn worktree_repo(name: &str) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("shuvarie-app-{name}-"))
+        .tempdir()
+        .unwrap();
+    let path = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.name", "shuvarie"]);
+    run(&["config", "user.email", "shuvarie@example.invalid"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(path.join("a.txt"), "one\n").unwrap();
+    run(&["add", "--all"]);
+    run(&["commit", "-qm", "init"]);
+    dir
+}
+
+#[test]
+fn worktree_command_parses_its_subcommands() {
+    use super::super::commands::parse_command;
+
+    for (text, args) in [
+        ("/worktree", None),
+        ("/worktree status", Some("status")),
+        ("/worktree apply", Some("apply")),
+        ("/worktree topic", Some("topic")),
+    ] {
+        let parsed = parse_command(text).unwrap_or_else(|| panic!("{text} should parse"));
+        assert_eq!(parsed.action, CommandAction::Worktree, "{text}");
+        assert_eq!(parsed.args.as_deref(), args, "{text}");
+    }
+}
+
+#[test]
+fn worktree_named_opens_a_tab_in_that_worktree() {
+    let mut app = app_with(connected());
+    app.welcome.close();
+    app.overlay = Overlay::None;
+    let effect = app.run_command(CommandAction::Worktree, Some("topic".into()));
+    assert!(
+        matches!(
+            &effect,
+            Some(AppEffect::SpawnTab {
+                path: None,
+                worktree: Some(name)
+            }) if name == "topic"
+        ),
+        "got {effect:?}"
+    );
+}
+
+#[test]
+fn worktree_with_an_invalid_name_is_refused() {
+    let (mut app, _receivers) = app_with_tabs(1);
+    let effect = app.run_command(CommandAction::Worktree, Some("--bad".into()));
+    assert!(effect.is_none());
+    assert!(
+        app.session
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("invalid worktree name")),
+        "{:?}",
+        app.session.error
+    );
+}
+
+#[test]
+fn bare_worktree_command_reports_the_active_tabs_worktree() {
+    let (mut app, _receivers) = app_with_tabs(1);
+    app.tabs[0].root = PathBuf::from("/repo");
+    app.tabs[0].project_root = PathBuf::from("/repo");
+    app.tabs[0].worktree = None;
+    app.run_command(CommandAction::Worktree, None);
+    let status = app.session.status.clone().unwrap_or_default();
+    assert!(status.contains("main worktree"), "{status}");
+
+    app.tabs[0].root = PathBuf::from("/repo/.git/shuvarie/worktrees/topic");
+    app.tabs[0].worktree = Some("topic".into());
+    app.run_command(CommandAction::Worktree, Some("status".into()));
+    let status = app.session.status.clone().unwrap_or_default();
+    assert!(status.contains("worktree topic"), "{status}");
+    assert!(status.contains("project /repo"), "{status}");
+}
+
+#[test]
+fn worktree_apply_in_the_main_worktree_is_refused() {
+    let (mut app, _receivers) = app_with_tabs(1);
+    app.tabs[0].worktree = None;
+    app.run_command(CommandAction::Worktree, Some("apply".into()));
+    assert!(
+        app.session
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("main worktree")),
+        "{:?}",
+        app.session.error
+    );
+}
+
+#[test]
+fn worktree_apply_command_applies_the_worktrees_changes_to_main() {
+    let repo = worktree_repo("apply");
+    let project = repo.path().canonicalize().unwrap();
+    let checkout = shuvarie_core::worktree::ensure(&project, "topic").unwrap();
+    std::fs::write(checkout.agent_root.join("a.txt"), "edited\n").unwrap();
+
+    let (mut app, _receivers) = app_with_tabs(1);
+    app.tabs[0].root = checkout.agent_root.clone();
+    app.tabs[0].project_root = project.clone();
+    app.tabs[0].worktree = Some("topic".into());
+    let effect = app.run_command(CommandAction::Worktree, Some("apply".into()));
+    assert!(effect.is_none());
+    assert_eq!(
+        std::fs::read_to_string(project.join("a.txt")).unwrap(),
+        "edited\n"
+    );
+    let status = app.session.status.clone().unwrap_or_default();
+    assert!(status.contains("applied worktree topic"), "{status}");
+
+    // A second apply finds nothing new.
+    app.run_command(CommandAction::Worktree, Some("apply".into()));
+    let status = app.session.status.clone().unwrap_or_default();
+    assert!(status.contains("no changes to apply"), "{status}");
 }
 
 #[test]

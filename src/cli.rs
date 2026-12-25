@@ -35,6 +35,11 @@ pub struct Cli {
     /// Use a certain config file
     #[arg(long, value_name = "FILE")]
     pub config: Option<PathBuf>,
+    /// Run the agent in a linked git worktree named NAME instead of the main
+    /// worktree (created on branch `shuvarie/NAME` at HEAD when absent,
+    /// reused when present)
+    #[arg(long, global = true, value_name = "NAME")]
+    pub worktree: Option<String>,
     /// Run in a certain directory
     #[arg(value_name = "WORK_DIR")]
     pub dir: Option<PathBuf>,
@@ -292,6 +297,24 @@ mod tests {
     #[test]
     fn run_requires_a_prompt() {
         assert!(Cli::try_parse_from(["shuvarie", "run"]).is_err());
+    }
+
+    #[test]
+    fn worktree_is_a_global_flag() {
+        let cli = Cli::try_parse_from(["shuvarie", "--worktree", "topic"]).unwrap();
+        assert_eq!(cli.worktree.as_deref(), Some("topic"));
+        assert!(cli.command.is_none());
+
+        // Before or after the subcommand, and alongside its prompt.
+        let cli = Cli::try_parse_from(["shuvarie", "run", "--worktree", "topic", "hi"]).unwrap();
+        assert_eq!(cli.worktree.as_deref(), Some("topic"));
+        assert!(matches!(cli.command, Some(CliSubcommand::Run(_))));
+
+        let cli = Cli::try_parse_from(["shuvarie", "--worktree", "topic", "run", "hi"]).unwrap();
+        assert_eq!(cli.worktree.as_deref(), Some("topic"));
+
+        let cli = Cli::try_parse_from(["shuvarie"]).unwrap();
+        assert!(cli.worktree.is_none(), "the main worktree is the default");
     }
 
     #[test]

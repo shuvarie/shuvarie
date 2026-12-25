@@ -45,7 +45,10 @@ words) naming the spawn, which the UI shows in place of the instruction — and 
 work needs: several `subagent` calls in one reply run at the same time. Delegate a task when it is \
 long, multi-step, or self-contained, and keep quick single tool calls for yourself. You remain \
 responsible for the final answer: synthesize the subagents' reports and verify the overall \
-outcome.";
+outcome. A spawn defaults to sharing your workspace; pass `worktree: \"fork\"` to run it in an \
+isolated git worktree forked from your current state when it will edit files that could conflict \
+with your own edits or with other parallel subagents. Its changes are applied back to your \
+workspace automatically when it finishes (and kept in the worktree on conflict).";
 
 /// Appended to the system preamble in headless (`run`) mode, where the
 /// `question` tool is dropped from the roster and nobody can answer.

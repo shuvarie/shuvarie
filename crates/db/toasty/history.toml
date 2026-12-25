@@ -34,3 +34,8 @@ snapshot_name = "20261221_101735_snapshot.toml"
 id = 5603172298431061842
 name = "20261225_150000_messages_fts_index.sql"
 snapshot_name = "20261225_150000_snapshot.toml"
+
+[[migrations]]
+id = 111570725283814051
+name = "20261225_160000_session_worktree.sql"
+snapshot_name = "20261225_160000_snapshot.toml"

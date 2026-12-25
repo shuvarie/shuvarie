@@ -122,10 +122,10 @@ impl CoreCtx {
             None => (Vec::new(), None, Vec::new(), None),
         };
         let scene = crate::scenes::Scene::resolve(&self.scenes, stored_scene.as_deref());
-        let agents_md = crate::context::load_agents_md(&self.workspace_root, &self.trust);
+        let agents_md = crate::context::load_agents_md(&self.project_root, &self.trust);
         let agents_budget = agents_md.remaining_budget();
         let loaded_context = agents_md.merged(crate::context::load_context_dir(
-            &self.workspace_root,
+            &self.project_root,
             agents_budget,
             &self.trust,
         ));
@@ -334,7 +334,7 @@ impl CoreCtx {
                 let scene = guard.scene.take().or_else(|| self.scenes.default.clone());
                 match self
                     .store
-                    .create_session(
+                    .create_session_with_worktree(
                         &title,
                         self.connections
                             .active
@@ -345,6 +345,7 @@ impl CoreCtx {
                             .as_ref()
                             .and_then(|a| a.model.as_deref()),
                         scene.as_deref(),
+                        self.worktree.as_deref(),
                     )
                     .await
                 {
@@ -408,6 +409,16 @@ impl CoreCtx {
                 }
             }
             let id = guard.id.expect("cannot be poisoned");
+            // Keep the session's recorded worktree in step with where this
+            // core actually runs (a resume may have fallen back to main).
+            if let Err(e) = self.store.set_worktree(id, self.worktree.as_deref()).await {
+                let _ = self
+                    .event_tx
+                    .send(Event::StreamError {
+                        error: format!("failed to record the session's worktree: {e}"),
+                    })
+                    .await;
+            }
             let parent = guard.leaf_id;
             let seq = guard.messages.len() - 1;
             let msg = self
@@ -684,10 +695,10 @@ impl CoreCtx {
             }
         }
         let todo_state = crate::tools::todos::TodoState::from_records(&todo_records);
-        let agents_md = crate::context::load_agents_md(&self.workspace_root, &self.trust);
+        let agents_md = crate::context::load_agents_md(&self.project_root, &self.trust);
         let agents_budget = agents_md.remaining_budget();
         let loaded_context = agents_md.merged(crate::context::load_context_dir(
-            &self.workspace_root,
+            &self.project_root,
             agents_budget,
             &self.trust,
         ));

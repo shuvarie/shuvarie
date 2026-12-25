@@ -338,6 +338,10 @@ pub struct Permissions {
     shell_default: Option<Verb>,
     paths: Vec<CompiledPathRule>,
     shell: Vec<CompiledShellRule>,
+    /// The config the rules were compiled from, kept so a worktree-scoped
+    /// clone can recompile the same rules against the worktree's root
+    /// ([`Self::rebase_to`]).
+    config: PermissionsConfig,
     /// App-owned skill directories outside the workspace that stay readable.
     read_exempt: Vec<PathBuf>,
     /// The workspace the rules were compiled against: the base every tool
@@ -382,12 +386,20 @@ impl Permissions {
             shell_default: config.shell.default,
             paths,
             shell,
+            config: config.clone(),
             read_exempt: crate::skills::global_skill_dirs(
                 dirs::home_dir().as_deref(),
                 shuvarie_config::config_dir().ok().as_deref(),
             ),
             workspace_root: workspace_root.to_path_buf(),
         })
+    }
+
+    /// The same permission rules recompiled against another workspace root
+    /// (a linked worktree). Relative path rules follow the worktree, and
+    /// absolute rules keep pointing where the config says.
+    pub fn rebase_to(&self, workspace_root: &Path) -> Result<Self, String> {
+        Self::build(&self.config, workspace_root)
     }
 
     /// The workspace these rules were compiled against: the base for every
@@ -862,6 +874,19 @@ impl Access {
     /// targets that do not exist yet.
     pub fn resolve_write(&self, path: &str) -> Result<PathBuf, String> {
         self.permissions.resolve_write(path)
+    }
+
+    /// A clone of this access whose workspace root is `root`: the same
+    /// permission rules (recompiled against `root`), ask gate, session
+    /// grants, deny-cut signal, decision service, and scene overlay, but
+    /// resolving every tool path and `run_shell` cwd inside `root`. Used to
+    /// scope a forked subagent to its own worktree.
+    pub fn with_workspace_root(&self, root: &Path) -> Result<Self, String> {
+        let permissions = std::sync::Arc::new(self.permissions.rebase_to(root)?);
+        Ok(Self {
+            permissions,
+            ..self.clone()
+        })
     }
 
     /// Authorizes a canonicalized file path (see
@@ -1993,6 +2018,57 @@ mod tests {
         assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
         assert_eq!(normalize(Path::new("../a")), PathBuf::from("../a"));
         assert_eq!(normalize(Path::new("/..")), PathBuf::from("/"));
+    }
+
+    /// Rebasing a permission set onto a worktree recompiles the same relative
+    /// rules against the worktree root: a rule that allowed the workspace
+    /// subtree now covers the worktree's copy of it, and the worktree's own
+    /// root is what relative tool paths resolve against.
+    #[test]
+    fn rebasing_moves_relative_rules_to_the_worktree_root() {
+        let dir = tempfile::Builder::new()
+            .prefix("shuvarie-perms-rebase-")
+            .tempdir()
+            .unwrap();
+        let project = dir.path().join("project");
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(project.join("sub")).unwrap();
+        std::fs::create_dir_all(worktree.join("sub")).unwrap();
+        let project = project.canonicalize().unwrap();
+        let worktree = worktree.canonicalize().unwrap();
+        let config = PermissionsConfig {
+            default: Some(Verb::Deny),
+            paths: RuleSet {
+                default: None,
+                rules: vec![path_rule(Verb::Allow, "sub")],
+            },
+            checks: Vec::new(),
+            tool_check: None,
+            shell: RuleSet::default(),
+        };
+        let base = Permissions::build(&config, &project).unwrap();
+        let rebased = base.rebase_to(&worktree).unwrap();
+        assert_eq!(rebased.workspace_root(), worktree);
+        assert_eq!(
+            base.check_path(PathKind::Read, &project.join("sub/a.txt")),
+            Decision::Allow
+        );
+        assert_eq!(
+            rebased.check_path(PathKind::Read, &worktree.join("sub/a.txt")),
+            Decision::Allow,
+            "the relative allow rule follows the worktree"
+        );
+        assert!(
+            matches!(
+                rebased.check_path(PathKind::Read, &project.join("sub/a.txt")),
+                Decision::Deny { .. }
+            ),
+            "the project root is no longer covered by the rebased rule"
+        );
+        assert_eq!(
+            rebased.resolve_write("sub/new.txt").unwrap(),
+            worktree.join("sub/new.txt")
+        );
     }
 
     /// A decision check is invisible unless its reason reaches the user: the

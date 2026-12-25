@@ -254,6 +254,11 @@ impl Sidebar {
         &self.workspace.path
     }
 
+    /// The git branch of the agent's workspace, when it has one.
+    pub fn workspace_branch(&self) -> Option<&str> {
+        self.workspace.branch.as_deref()
+    }
+
     /// Whether a peak/off-peak schedule governs the active model: the render
     /// loop wakes for the countdown only while one does.
     pub fn has_peak_schedule(&self) -> bool {

@@ -31,9 +31,10 @@ pub mod tool_record;
 pub mod tools;
 pub mod truncate;
 pub(crate) mod walk;
+pub mod worktree;
 
 pub use command::Command;
-pub use core_task::{StartupSession, run};
+pub use core_task::{StartupSession, run, run_in};
 pub use custom_commands::{CustomCommand, CustomCommandWarning, CustomCommands};
 pub use decisions::Decisions;
 pub use event::{Event, SideQuestionEvent};

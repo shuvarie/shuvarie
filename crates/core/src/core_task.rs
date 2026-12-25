@@ -46,7 +46,7 @@ mod stream;
 mod stream_helpers;
 
 pub(crate) use self::persist::device_code_handler;
-pub use self::run_loop::run;
+pub use self::run_loop::{run, run_in};
 pub use self::state::StartupSession;
 
 use self::budget::*;
@@ -102,7 +102,17 @@ struct CoreCtx {
     config: Config,
     /// The workspace trust decision made at startup: which categories load.
     trust: TrustGrants,
+    /// The project directory the user opened: the base for the config
+    /// chain, trust, store, skills, context files, and attachments. When the
+    /// agent runs in a linked worktree this stays at the original checkout.
+    project_root: PathBuf,
+    /// The agent's working root: where tools resolve relative paths,
+    /// `run_shell` starts, and the LSP servers are rooted. Equal to
+    /// `project_root` outside a worktree.
     workspace_root: PathBuf,
+    /// The linked worktree's name when this core runs in one (`None` = the
+    /// main worktree), recorded on sessions it creates.
+    worktree: Option<String>,
     shell: Shell,
     /// Whether `Event::ContextLoaded` was already sent for the current
     /// session; context files are announced once per chat, not per request.

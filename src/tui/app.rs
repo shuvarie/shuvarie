@@ -120,6 +120,8 @@ pub enum AppMessage {
     /// and show it. The sender is the new core's, cloned from its handle.
     TabOpened {
         root: PathBuf,
+        project_root: PathBuf,
+        worktree: Option<String>,
         cmd_tx: Sender<shuvarie_core::Command>,
     },
     /// A tab could not be opened (reply to [`AppEffect::SpawnTab`]): report why
@@ -293,6 +295,9 @@ pub enum AppEffect {
     /// the spawner — and it reports back with [`AppMessage::TabOpened`].
     SpawnTab {
         path: Option<PathBuf>,
+        /// The linked git worktree to run the tab's agent in (`None` = the main
+        /// worktree).
+        worktree: Option<String>,
     },
     /// Stop a tab's agent and drop the tab. The render loop removes the App's
     /// sender first, then drops its own and waits for the core to finish.
@@ -666,6 +671,8 @@ impl App {
         cmd_tx: Sender<shuvarie_core::Command>,
         viewport_cols: u16,
         workspace: WorkspaceInfo,
+        project_root: PathBuf,
+        worktree: Option<String>,
     ) -> Self {
         let theme_choices = theme_set.choices(detected);
         let mut welcome = Welcome::new();
@@ -741,6 +748,8 @@ impl App {
                 id: first_tab,
                 kind: TabKind::Session,
                 root,
+                project_root,
+                worktree,
                 scene: None,
                 scenes: Vec::new(),
                 scene_default: None,
@@ -1007,6 +1016,8 @@ impl App {
     pub(crate) fn open_tab(
         &mut self,
         root: PathBuf,
+        project_root: PathBuf,
+        worktree: Option<String>,
         cmd_tx: Sender<shuvarie_core::Command>,
     ) -> TabId {
         let id = TabId::new(self.next_tab_id);
@@ -1023,6 +1034,8 @@ impl App {
             id,
             kind: TabKind::Session,
             root,
+            project_root,
+            worktree,
             scene: self.scene_default.clone(),
             // The new core re-reports its own set (`ScenesLoaded`) once its
             // config chain is loaded; until then the tab shows the roster the
@@ -1057,7 +1070,16 @@ impl App {
         });
         let id = TabId::new(self.next_tab_id);
         self.next_tab_id += 1;
-        let root = self.active_root();
+        let active = self.tabs.iter().find(|tab| tab.id == self.active);
+        let (root, project_root, worktree) = active
+            .map(|tab| {
+                (
+                    tab.root.clone(),
+                    tab.project_root.clone(),
+                    tab.worktree.clone(),
+                )
+            })
+            .unwrap_or_default();
         self.tabs.push(Tab {
             id,
             kind: TabKind::SideQuestion {
@@ -1066,6 +1088,8 @@ impl App {
                 label,
             },
             root,
+            project_root,
+            worktree,
             scene: self.current_scene.clone(),
             scenes: self.scene_entries.clone(),
             scene_default: self.scene_default.clone(),
@@ -1196,7 +1220,7 @@ impl App {
         self.tabs
             .iter()
             .find(|tab| tab.id == self.active)
-            .map(|tab| tab.root.clone())
+            .map(|tab| tab.project_root.clone())
             .unwrap_or_default()
     }
 
@@ -2166,8 +2190,13 @@ impl App {
             }
             AppMessage::GotoTab { position } => self.switch_to_position(position),
             AppMessage::CycleScene { forward } => self.cycle_scene(forward),
-            AppMessage::TabOpened { root, cmd_tx } => {
-                let id = self.open_tab(root, cmd_tx);
+            AppMessage::TabOpened {
+                root,
+                project_root,
+                worktree,
+                cmd_tx,
+            } => {
+                let id = self.open_tab(root, project_root, worktree, cmd_tx);
                 self.opened_tab = Some(id);
                 // Leaving the current tab: its scroll has to be persisted before
                 // its screen is parked.
@@ -3743,7 +3772,11 @@ impl App {
                 // `TabOpenFailed`, when the directory is not usable).
                 return Some(AppEffect::SpawnTab {
                     path: args.map(|arg| self.tab_path(&arg)),
+                    worktree: None,
                 });
+            }
+            CommandAction::Worktree => {
+                return self.run_worktree_command(args);
             }
             CommandAction::CloseTab => {
                 let closing = self.closing_tab_ids(self.active);
@@ -3945,6 +3978,98 @@ impl App {
                 } else {
                     return Some(self.quit_now());
                 }
+            }
+        }
+        None
+    }
+
+    /// `/worktree [status | apply | <name>]`: show the active tab's worktree,
+    /// apply its changes back to the main checkout, or open a new tab in the
+    /// named worktree (create or reuse).
+    fn run_worktree_command(&mut self, args: Option<String>) -> Option<AppEffect> {
+        let (root, project_root, worktree) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.id == self.active)
+            .map(|tab| {
+                (
+                    tab.root.clone(),
+                    tab.project_root.clone(),
+                    tab.worktree.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let branch = self.session.sidebar.workspace_branch().map(str::to_string);
+        let branch_label = match &branch {
+            Some(branch) => format!("branch {branch}"),
+            None => "detached HEAD".to_string(),
+        };
+        match args.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            None | Some("status") => {
+                let status = match &worktree {
+                    Some(name) => format!(
+                        "worktree {name} · {} · {branch_label} · project {}",
+                        root.display(),
+                        project_root.display(),
+                    ),
+                    None => format!("main worktree · {} · {branch_label}", root.display()),
+                };
+                self.session.update(SessionMessage::ShowStatus { status });
+            }
+            Some("apply") => {
+                let Some(name) = worktree else {
+                    self.session.update(SessionMessage::ShowError {
+                        error: "this tab is in the main worktree; nothing to apply — open one \
+                                with /worktree <name>"
+                            .into(),
+                    });
+                    return None;
+                };
+                match shuvarie_core::worktree::apply_to_main(&root, &project_root) {
+                    Ok(Some(applied)) => {
+                        let branch = applied.branch.as_deref().unwrap_or("detached HEAD");
+                        let stat = applied.stat.replace('\n', "; ");
+                        let status = if stat.is_empty() {
+                            format!(
+                                "applied worktree {name} ({branch}) to {}",
+                                project_root.display()
+                            )
+                        } else {
+                            format!(
+                                "applied worktree {name} ({branch}) to {} · {stat}",
+                                project_root.display()
+                            )
+                        };
+                        self.session.update(SessionMessage::ShowStatus { status });
+                    }
+                    Ok(None) => {
+                        self.session.update(SessionMessage::ShowStatus {
+                            status: format!("worktree {name} has no changes to apply"),
+                        });
+                    }
+                    Err(error) => {
+                        self.session.update(SessionMessage::ShowError {
+                            error: format!("worktree apply: {error}"),
+                        });
+                    }
+                }
+            }
+            Some(name) => {
+                if name.contains(char::is_whitespace) {
+                    self.session.update(SessionMessage::ShowError {
+                        error: "usage: /worktree [status] | /worktree apply | /worktree <name>"
+                            .into(),
+                    });
+                    return None;
+                }
+                if let Err(error) = shuvarie_core::worktree::validate_name(name) {
+                    self.session.update(SessionMessage::ShowError { error });
+                    return None;
+                }
+                return Some(AppEffect::SpawnTab {
+                    path: None,
+                    worktree: Some(name.to_string()),
+                });
             }
         }
         None

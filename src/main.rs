@@ -94,7 +94,7 @@ async fn main() -> color_eyre::Result<()> {
         shuvarie_core::StartupSession::None
     };
     let core = spawner
-        .spawn(&workspace_root, startup)
+        .spawn(&workspace_root, args.worktree.as_deref(), startup)
         .await
         .map_err(|e| color_eyre::eyre::eyre!(e))?;
 

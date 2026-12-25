@@ -80,6 +80,8 @@ pub struct StoredSession {
     pub model: Option<String>,
     /// The session's active scene; `None` = the built-in default scene.
     pub scene: Option<String>,
+    /// The linked git worktree the session ran in (`None` = main worktree).
+    pub worktree: Option<String>,
     /// Message id of the active branch's tip; the parent chain from it up to
     /// the root is the active path.
     ///

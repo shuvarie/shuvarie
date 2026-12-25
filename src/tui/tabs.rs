@@ -42,6 +42,13 @@ pub struct Tab {
     /// The workspace this tab's core resolves every path against, and what its
     /// sidebar shows.
     pub root: PathBuf,
+    /// The project directory this tab was opened from (the config chain, trust,
+    /// store, and `/newtab` inheritance anchor here even when `root` is a
+    /// linked worktree).
+    pub project_root: PathBuf,
+    /// The linked worktree this tab's core runs in, when it is not the main
+    /// worktree.
+    pub worktree: Option<String>,
     /// The scene this tab's sessions start under (`None` = built-in Default).
     pub scene: Option<String>,
     /// The scene set this tab's core reported. Scenes come from the config chain

@@ -133,6 +133,22 @@ The whole hall can be sworn at once: `/scan-providers` reads every variable the 
 - `/reload` — re-read the scrolls and spellbooks without leaving the saddle
 - `/skill:<name> [args]` — cast a learned spell
 - `/newtab [path]`, `/closetab` — summon another knight in another keep, or send one home; `Alt+←`/`Alt+→` and `Ctrl+1…9` ride between them
+- `/worktree`, `/worktree <name>`, `/worktree apply` — show the current git worktree, open a tab in another worktree, or apply the worktree's changes back to the main checkout
+
+### Worktree isolation
+
+> *Grant each knight a field of their own:*
+
+When the workspace is a git repository, an agent can ride out in a linked worktree instead of the main checkout. The flag is global and works for both the TUI and headless `run`:
+
+```sh
+shuvarie --worktree topic
+shuvarie --worktree topic run "fix the failing tests"
+```
+
+A missing worktree is created under `.git/shuvarie/worktrees/<name>` on branch `shuvarie/<name>` at `HEAD`; an existing one (managed checkout, matching branch, or checkout directory name) is reused. Sessions remember the worktree they ran in, so `shuvarie -s <id>` re-enters it unless `--worktree` says otherwise.
+
+Subagents can be isolated per spawn too: the `subagent` tool takes an optional `worktree` parameter (`share` by default, or `fork`). A `fork` starts from a snapshot commit of the caller's current state, works in its own worktree, and has its changes applied back to the caller automatically when it finishes (kept in the worktree on conflict).
 
 ### Key bindings
 

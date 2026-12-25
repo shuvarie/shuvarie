@@ -32,6 +32,11 @@ pub enum CommandAction {
     /// Open another tab: a second agent, in its own workspace, driven by its own
     /// core task. `/newtab [path]` takes the directory to run it in.
     NewTab,
+    /// Worktree isolation: `/worktree` shows the active tab's worktree,
+    /// `/worktree <name>` opens a tab in that git worktree (create or reuse),
+    /// and `/worktree apply` applies the worktree's changes back to the main
+    /// checkout.
+    Worktree,
     /// Close the active tab and stop its agent (`/closetab`).
     CloseTab,
     EditTitle,
@@ -61,7 +66,7 @@ pub enum CommandAction {
 }
 
 impl CommandAction {
-    pub const ALL: [CommandAction; 37] = [
+    pub const ALL: [CommandAction; 38] = [
         CommandAction::OpenModelSelect,
         CommandAction::AddProvider,
         CommandAction::ScanProviders,
@@ -81,6 +86,7 @@ impl CommandAction {
         CommandAction::OpenSettings,
         CommandAction::NewSession,
         CommandAction::NewTab,
+        CommandAction::Worktree,
         CommandAction::CloseTab,
         CommandAction::EditTitle,
         CommandAction::GenTitle,
@@ -122,6 +128,7 @@ impl CommandAction {
             CommandAction::OpenSettings => "settings",
             CommandAction::NewSession => "new",
             CommandAction::NewTab => "newtab",
+            CommandAction::Worktree => "worktree",
             CommandAction::CloseTab => "closetab",
             CommandAction::EditTitle => "title",
             CommandAction::GenTitle => "gen-title",
@@ -177,6 +184,7 @@ impl CommandAction {
                 | CommandAction::Export
                 | CommandAction::Goal
                 | CommandAction::NewTab
+                | CommandAction::Worktree
                 | CommandAction::McpReconnect
                 | CommandAction::OpenScenePicker
                 | CommandAction::OpenVariantPicker
@@ -313,6 +321,11 @@ pub fn default_commands() -> Vec<CommandEntry> {
             "New tab",
             "Run another agent in its own workspace; optional directory",
             CommandAction::NewTab,
+        ),
+        CommandEntry::builtin(
+            "Worktree",
+            "Show the current agent's git worktree, apply its changes to main, or open a tab in another worktree (optional name, 'status', or 'apply')",
+            CommandAction::Worktree,
         ),
         CommandEntry::builtin(
             "Close tab",

@@ -7305,6 +7305,7 @@ dependencies = [
  "dirs",
  "frizbee",
  "futures-util",
+ "gix",
  "globset",
  "html-to-markdown-rs",
  "http",

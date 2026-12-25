@@ -192,7 +192,15 @@ async fn subagent_missing_instruction_returns_error() {
         "you are a test subagent",
         client,
         "test-model",
-        std::sync::Arc::new(|_parent: &str| Vec::new()),
+        std::sync::Arc::new(|_request: crate::agent::SpawnRequest| {
+            Box::pin(async {
+                Ok(crate::agent::PreparedSpawn {
+                    tools: Vec::new(),
+                    preamble_suffix: None,
+                    finish: None,
+                })
+            })
+        }),
         usage,
         10,
         None,
