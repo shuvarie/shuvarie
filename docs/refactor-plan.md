@@ -26,7 +26,7 @@ consolidation is wanted where it removes repetition.
 | 1 — Crate boundaries | 1.1–1.4 | done |
 | 2 — God-file splits | 2.1–2.7 | done |
 | 3 — TUI architecture | 3.1–3.7, 3.9 | done |
-| 4 — Tests, docs & tooling | — | **not started** |
+| 4 — Tests, docs & tooling | — | done |
 
 ## Phase 0 — Correctness & breakage (done)
 
@@ -225,43 +225,59 @@ consolidation is wanted where it removes repetition.
 - **3.2's painter and viewport dispatch stay hand-written**; z-order lives in
   `view_session_page`.
 
-## Phase 4 — Tests, docs & tooling (NOT STARTED)
+## Phase 4 — Tests, docs & tooling (done)
 
-- Normalize test placement (inline unit tests, integration under `tests/`):
-  `lsp` has no `tests/` dir; `mcp` splits 8 inline + 1 integration; `codemode`
-  has three locations.
-- **Trim `crates/codemode/tests/spike.rs`** (1,344 lines, 31 tests all building a
-  bare `Engine::new()` so they pin Rhai, not our `build_engine`). Keep the
-  doc-tripwire tests on a shared `build_engine` harness; drop pure-language
-  duplicates already covered by `spec.rs`/`script.rs`.
-- **Two e2e tests silently skip** when the example binary is absent:
-  `crates/mcp/tests/stdio.rs:17-30` and `crates/lsp/src/manager.rs:640-648` look
-  for `../../target/debug/examples/<bin>` and `return`. Promote to `[[bin]]` and
-  `env!("CARGO_BIN_EXE_…")`.
-- `#[ignore]` x2 are manual harnesses (`core/src/tools/run_shell.rs:1515` gpg
-  loopback; `crates/doc/src/tests.rs:572` `/tmp/docsmoke`) -> env-gated examples.
-- **CI vs AGENTS.md**: `lint.yml` runs `cargo clippy --workspace` (no
-  `--all-targets`, so tests/examples are not linted), nothing uses `--locked`,
-  fmt is a separate workflow duplicating toolchain setup.
-- **Docs drift**: `.agents/skills/rig/SKILL.md` (348 KB) documents Rig 0.46
-  `rig-core`/`rig-agent`/`rig-reqwest` against a tree on vendored `riglite` 0.48.2
-  (highest-rot surface: agents load it as authoritative). `docs/designs/*` cite
-  stale line numbers; `CHANGELOG.md` stops at 0.6.6 while the crate is 0.6.7; no
-  design docs for permissions (~900 lines), config layering, sessions/db, LSP;
-  `docs/demo-spec.md:5` says pre-0.1.0; `CONTRIBUTING.md` mentions a
-  nonexistent `vendor-debug/`.
-- **Known pre-existing flakes** (pass in isolation, trip under parallel load):
-  `office_convert::tests::legacy_doc_converts_through_a_program` and
-  `tui::session::blocks::reasoning::tests::expanded_big_body_renders_sliced_and_matches_materialized`.
-  Stabilize as part of this phase.
-
-### Fixed while verifying Phase 3
-
-- `crates/core/src/clipboard.rs` tests: the unix fixture wrote a script and
-  exec'd it directly, which can fail with `ETXTBSY` under parallel `cargo test`
-  (a sibling test's `fork()` momentarily holds the inherited write fd). The
-  `script` helper now returns `/bin/sh <script>` so the executed program is the
-  shell, not the freshly written file.
+- **Test placement.** `crates/lsp/tests/e2e.rs` is the crate's integration test
+  dir (the two child-process tests moved out of `src/manager.rs`). `mcp` keeps
+  unit tests inline and the child-process e2e in `tests/stdio.rs`. `codemode`
+  has three integration files — `doc.rs` (executes the dialect card's fenced
+  snippets), `script.rs` (the engine: tools, limits, cancel, store),
+  `rhai_semantics.rs` (see below).
+- **`codemode/tests/spike.rs` → `rhai_semantics.rs`, trimmed 31 → 23 tests
+  (1,344 → 1,080 lines).** What stays are the prose claims of the dialect card
+  that `doc.rs` cannot execute (mutating vs value-returning methods, catch
+  binding, map key literals, try-is-a-statement, sorted keys, …). What went were
+  the eight engine-level tests already covered by `script.rs`/`spec.rs`
+  (operation limit, console capture, exit value, parse-error positions, tool
+  name mangling, static modules, serde round trip, cancel hook). The header now
+  says which file covers what.
+- **No e2e test can silently skip.** Both helper servers are now `[[bin]]`
+  targets gated on a `test-util` feature (`crates/lsp`, `crates/mcp`), with a
+  self dev-dependency enabling that feature for the package's own test builds
+  and `autoexamples = false` so the file is not built twice. `cargo build` /
+  `cargo install` do not ship them; `cargo test` builds them and the tests read
+  `env!("CARGO_BIN_EXE_fake-lsp-server")` / `…mcp-test-server`. The old
+  `target/debug/examples/…`-plus-`return` skip is gone. Verified: the mcp stdio
+  test now actually spawns the server under `cargo test -p shuvarie-mcp --test
+  stdio` (it used to pass in 0.00s having skipped).
+- **`#[ignore]` removed.** The doc smoke harness is now
+  `crates/doc/examples/real_tool_smoke.rs` (public `detect`/`to_markdown`,
+  optional dir argument, non-zero exit on a failure). The GPG loopback harness
+  needs `pub(crate)` internals, so it stays a unit test behind a new
+  `shuvarie-core` `smoke` feature: `cargo test -p shuvarie-core --features smoke
+  -- manual_gpg_loopback`. There are no `#[ignore]` tests left.
+- **CI.** `lint.yml` now runs `cargo fmt --all --check`, `cargo clippy
+  --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace
+  --locked -q`; `fmt.yml` is folded in and deleted. Linting all targets found a
+  real lint in `crates/core/tests/core_task.rs` (a `MutexGuard` held across an
+  `await`), fixed by scoping the guard.
+- **Docs.** `.agents/skills/rig/` re-pointed at the vendored fork: the
+  frontmatter, intro, crate-layout section and dependency snippet describe
+  `riglite` 0.48.2 as one crate (`use riglite::…`) rather than upstream Rig
+  0.46's `rig-core`/`rig-agent`/`rig-reqwest` split; `rig_core::`/`rig_agent::`
+  paths became `riglite::`, registry paths became `vendor/riglite/src/`, and a
+  banner records that the fork ships no proc-macro (no `#[rig_tool]`,
+  `#[derive(ContextValue)]`, `#[derive(Embed)]` — tools are hand-written).
+  `docs/designs/compaction.md` and `context-stability.md` dropped their stale
+  `file.rs:123` references and point at moved modules (`core_task/`, `store/`).
+  `CONTRIBUTING.md` no longer mentions `vendor-debug/` and explains that
+  `CHANGELOG.md` is generated by `just changelog`. `docs/demo-spec.md` no longer
+  says pre-0.1.0. New design docs: `permissions.md`, `config-layering.md`,
+  `sessions-db.md`, `lsp.md`.
+- **Flakes.** `office_convert`'s fixture script is retried on `ETXTBSY` (same
+  race as the clipboard fixture — a sibling test's `fork()` holding the write
+  fd); the reasoning slice test now holds `theme::lock_for_tests()` because it
+  compares fg/bg colours against the process-wide palette.
 
 ## How to verify
 
@@ -272,5 +288,7 @@ cargo clippy --all-targets
 cargo fmt --check
 ```
 
-All four were green after Phase 2 and Phase 3 (workspace tests: 1,201 in the
-`shuvarie` binary plus every crate suite; two `#[ignore]` manual harnesses).
+All four were green after Phase 2, 3 and 4: `cargo test --workspace --locked`
+reports 2,726 passed, 0 failed, 0 ignored across the 13 crates (the `shuvarie`
+binary alone runs 1,202). CI runs the stricter
+`cargo clippy --workspace --all-targets --locked -- -D warnings`.

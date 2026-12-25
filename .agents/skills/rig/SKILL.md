@@ -8,15 +8,14 @@ description: >-
   a model catalog, build agents with tools and RAG context, drive runs with
   AgentRunner streams, extract typed structured output, manage conversation
   memory, and hook the agent loop for guardrails and approvals.
-  This skill covers Rig 0.46.x (`rig-core` and `rig-agent` depended on directly;
-  the `rig` facade is published for 0.46 but shuvarie deliberately avoids it) as
-  used by the `shuvarie-llm` crate, with `shuvarie-decision` on `rig-core` +
-  `rig-typesafeai`. Docs: guide at https://rig.rs/docs and API docs at
-  https://docs.rs/rig-core/0.46.0/rig_core/.
+  This skill covers the vendored `riglite` fork (upstream Rig 0.48, one crate:
+  `use riglite::…`) as used by the `shuvarie-llm` crate, with `shuvarie-decision`
+  on its `typesafeai` feature. The authoritative API reference is the vendored
+  source at `vendor/riglite/src/`; upstream docs at https://rig.rs/docs.
 license: MIT
 metadata:
   author: shuvarie
-  version: 0.46.0
+  version: 0.48.2
   category: Backend Development
   tags:
     - rust
@@ -27,13 +26,13 @@ metadata:
 
 Rig is a Rust library for building LLM-powered applications and agents. It gives you unified abstractions over **model providers** (OpenAI, Anthropic, Gemini, Ollama, and 20+ others), **tools**, **memory**, and **vector stores / RAG**, so you can wire up an agent in a few lines and scale to a production system without changing frameworks.
 
-This project (`shuvarie`) pins **Rig 0.46.0** — `rig-core` and `rig-agent` directly in `crates/llm/Cargo.toml` (`rig-core` with `features = ["reqwest"]`, plus `rig-reqwest` with `default-features = false` for the OAuth paths that need a transport before a client exists; the `rig` facade crate *is* published for 0.46 but shuvarie deliberately avoids it: "Do NOT include `rig`. It has too many implicit dependencies."). `crates/decision` depends on `rig-core` plus `rig-typesafeai` (its own System One wire). The `shuvarie-llm` crate is a thin wrapper over rig that exposes a `ProviderKind`-keyed `ProviderClient` (`selune::ProviderType` + an optional `selune::Dialect`) dispatching onto seven client families, plus model listing, embeddings, worker agents, and a streaming completion API; the root binary never calls `rig` directly (see `AGENTS.md`).
+This project (`shuvarie`) uses the **`riglite` fork of upstream Rig 0.48.2** — one package, one library, both named `riglite`, so every import is `use riglite::…` (`crates/llm/Cargo.toml` takes it as a path dependency on `./vendor/riglite`, and `crates/decision` uses the same crate with its `typesafeai` feature). Unlike upstream 0.46, where the contracts and the agent runtime were separate packages (`riglite`, `riglite`, `riglite (the `reqwest` feature)`, …), `riglite` is a single crate: providers, the agent runtime, memory, the conversation store and the vector-store contracts are modules here, and each concern that used to be its own package is a feature (`reqwest`, `rustls`, `typesafeai`, `rmcp`, `pdf`, …). The fork differs from upstream only in its tool-batch scheduling (a single `tool_concurrency` bound that lets a tool opt out) and in each tool call learning its own call id. The `shuvarie-llm` crate is a thin wrapper over it that exposes a `ProviderKind`-keyed `ProviderClient` (`selune::ProviderType` + an optional `selune::Dialect`) dispatching onto seven client families, plus model listing, embeddings, worker agents, and a streaming completion API; the root binary never names `riglite` directly (see `AGENTS.md`).
 
 > **What 0.44 gives you**
 > 1. **Provider clients are named per provider** (`openai::OpenAI`, `anthropic::Anthropic`, `gemini::Gemini`, `ollama::Ollama`, `cohere::Cohere`, `voyageai::VoyageAi`) and built from **configs**: `OpenAIConfig::new(key).client()` / `Config::from_env()?.client()` / `.connect(http)`. OpenAI-shaped **vendors** (Groq, Together, DeepSeek, Copilot, …) are *dialects*: their modules expose constructors that return the shared `OpenAI` client on their dialect (e.g. `openai::wire::GROQ`, `copilot::DIALECT`), so an OpenAI- or Anthropic-shaped client covers all of them. 0.44 harmonized the per-provider constructor story (Anthropic dialect, Bedrock builder, Vertex errors); **0.45 finished the job — Copilot lost its own client and is now purely a dialect**.
 > 2. **Typed generation options** — `GenerationOptions` (`reasoning`, `cache`, `service_tier`, `verbosity`, `parallel_tool_calls`, `top_p`, `seed`, `stop`, `on_unsupported`) maps every wire's request-body knobs, and **typed per-provider options** (`ProviderOptions` + each provider's `extension` module) carry what no portable option covers. Precedence, lowest first: **mapped options → `provider_options` → `additional_params`**.
-> 3. **A model catalog** — `rig_core::catalog::{Catalog, ModelSpec, Pricing}` knows per-model context/output limits, modalities, the reasoning and caching a model takes, and its prices, so `ModelSpec::validate(&options)` refuses an option a model does not take *before anything is sent*, and `Pricing::cost(&usage)` prices a `Usage`.
-> 4. **A model is a `Model<Wire, Transport>`** (`rig_core::driver::Model`): a wire (what to send: `Chat`, `Responses`, `Messages`, `GenerateContent`, `Embeddings`, …) on a transport (how it travels; the erased shared client by default). Clients build models: `openai.chat("gpt-5")`, `openai.completion("gpt-5")` (the dialect's default completion route — Responses for OpenAI/ChatGPT, chat completions for compat vendors), `anthropic.completion("claude-…")`. A model erases to **`DynModel<Op>`** (`model.erase()`; the agent builder takes `impl Into<DynModel<Completion>>`).
+> 3. **A model catalog** — `riglite::catalog::{Catalog, ModelSpec, Pricing}` knows per-model context/output limits, modalities, the reasoning and caching a model takes, and its prices, so `ModelSpec::validate(&options)` refuses an option a model does not take *before anything is sent*, and `Pricing::cost(&usage)` prices a `Usage`.
+> 4. **A model is a `Model<Wire, Transport>`** (`riglite::driver::Model`): a wire (what to send: `Chat`, `Responses`, `Messages`, `GenerateContent`, `Embeddings`, …) on a transport (how it travels; the erased shared client by default). Clients build models: `openai.chat("gpt-5")`, `openai.completion("gpt-5")` (the dialect's default completion route — Responses for OpenAI/ChatGPT, chat completions for compat vendors), `anthropic.completion("claude-…")`. A model erases to **`DynModel<Op>`** (`model.erase()`; the agent builder takes `impl Into<DynModel<Completion>>`).
 > 5. **Replies are normalized.** Every wire decodes and folds into one `CompletionResponse` (`choice`, `usage`, `origin`, `finish_reason`/`stop`, `error`, `aborted`, `provider_request_id`, `raw`) with typed accessors (`text()`, `reasoning()`, `message()`, `head()`, `tool_calls()`, `extras::<P>()`) and provider extensions on the response too (`ReplyExtras`). `FinishReason` is a closed vocabulary plus `Other(String)`; whether an unknown reason is fatal is the caller's choice (`accept_unknown_finish_reasons`), never silent.
 > 6. **Assistant history is item-shaped with provenance**: `Message::Assistant(AssistantMessage { content, origin, stop })`. Reasoning is plain (`AssistantContent::Reasoning(Reasoning)` — the 0.43 `Sealed`/`Issuer` machinery is gone), and identities are typed (`ToolName`, `CallId`).
 > 7. **Agent runs are `AgentRunner`s built by `agent.prompt(msg)`** — now generic (`AgentRunner<O = ()>`, with `TypedRun<T> = AgentRunner<TypedOutput<T>>`) so a typed run shares every per-run setter. Configure then drive: `.await` (blocking → `PromptResponse`), `.stream()` (→ `StreamingResult`), or `.run_channel()` (→ `RunEvents`).
@@ -44,39 +43,45 @@ This project (`shuvarie`) pins **Rig 0.46.0** — `rig-core` and `rig-agent` dir
 
 > **What 0.45 changed** (the deltas this workspace had to absorb — the rest of 0.44's surface above still holds)
 > 1. **Copilot is a dialect, not a client.** `copilot::Copilot` / `copilot::CopilotConfig` are gone: build `openai::OpenAIConfig::with_key(&copilot::DIALECT, session_token)` (the dialect derives the API root from the token's `proxy-ep=`, and stamps the editor-identity headers through its `completion_envelope`/`modality_envelope` hooks). Copilot's catalogue keeps its own wire — `Model::new(copilot::model_listing::Models::new(config), http).list()` — because its entries name a vendor and a `capabilities.type`.
-> 2. **Auth is a token store, and a client is no longer the thing that authenticates.** `Authenticator::new(source, impl TokenStore + 'static, device_code_handler, allow_device_flow)` — the `Option<PathBuf>` auth-file argument became a store: `MemoryTokenStore` (in-process, what shuvarie uses) or `FileTokenStore::new(dir)` (persisted, native only), or your own `TokenStore`. `Client::authenticate(&authenticator)` does not exist: resolve `authenticator.auth_context(&http).await -> AuthContext { api_key: Secret, account_id, api_base }` and configure it onto the client, or hand the authenticator to `rig_core::client::signed_in::SignedInModel`, which re-resolves the credential on every request.
+> 2. **Auth is a token store, and a client is no longer the thing that authenticates.** `Authenticator::new(source, impl TokenStore + 'static, device_code_handler, allow_device_flow)` — the `Option<PathBuf>` auth-file argument became a store: `MemoryTokenStore` (in-process, what shuvarie uses) or `FileTokenStore::new(dir)` (persisted, native only), or your own `TokenStore`. `Client::authenticate(&authenticator)` does not exist: resolve `authenticator.auth_context(&http).await -> AuthContext { api_key: Secret, account_id, api_base }` and configure it onto the client, or hand the authenticator to `riglite::client::signed_in::SignedInModel`, which re-resolves the credential on every request.
 > 3. **Hooks see shared messages.** `CompletionCallEvent::history` is `&[Arc<Message>]`, and `RequestPatch::history` takes anything `Into<Arc<Message>>` (its field is `Option<Vec<Arc<Message>>>`) — the run and every hook share one canonical message value instead of cloning the history per event.
 > 4. **Dynamic tools run through `run_with`.** `DynamicTool::execute_with` is `DynamicTool::run_with(&mut ToolContext, Value)` (`execute` stays for a named dispatch on `ToolSet`). `ToolSet::from_dynamic_tools` is gone (loop `add_dynamic_tool`), and `ToolSet::tool_definitions()` now returns `Vec<Arc<ToolDefinition>>`.
-> 5. **Crates split.** Memory left `rig-core` for its own **`rig-memory`** crate (sessions, compaction, stores, over `rig_core::conversation`); `rig_core::transcript` is gone (`invalid_arguments_feedback` moved to `rig_core::tool::feedback`); `rig_agent::bus` became `rig_agent::handlers` (`Handlers` + `ModelHandle` served inline). `rig_core` gained `conversation` (one `Conversation` model: entries, `Change`s, `TurnRecord`s, tool-call/result `pairing`) and `redact`.
-> 6. **rig-typesafeai stopped inventing `total_tokens`.** Its Jev/System One usage reads only what the wire reports (`input_tokens`, `output_tokens`, and OpenRouter's `cost`), so `Usage::total_tokens` is `None` there; shuvarie's `context_footprint` derives a total from the counters.
+> 5. **Crates split.** Memory left `riglite` for its own **`riglite::memory`** crate (sessions, compaction, stores, over `riglite::conversation`); `riglite::transcript` is gone (`invalid_arguments_feedback` moved to `riglite::tool::feedback`); `riglite::bus` became `riglite::handlers` (`Handlers` + `ModelHandle` served inline). `riglite` gained `conversation` (one `Conversation` model: entries, `Change`s, `TurnRecord`s, tool-call/result `pairing`) and `redact`.
+> 6. **riglite (the `typesafeai` feature) stopped inventing `total_tokens`.** Its Jev/System One usage reads only what the wire reports (`input_tokens`, `output_tokens`, and OpenRouter's `cost`), so `Usage::total_tokens` is `None` there; shuvarie's `context_footprint` derives a total from the counters.
 
 > **What 0.46 changed** (the deltas this workspace had to absorb — everything above still holds)
-> 1. **`serde_json`'s features are the application's again.** `rig-core` stopped forcing `preserve_order` and `float_roundtrip` (it forced both through 0.45), so out of the box **JSON object keys sort by name** — including the `properties` of every tool definition's schema and the JSON text inside tool results, prompts and embeddings — and parsing a float can change its low bits. shuvarie states both features itself in the root `Cargo.toml` to keep a request's bytes what they were; drop them and a provider's own key order is lost while `float_roundtrip`-less numbers can round-trip as different text. Rig has no forwarding feature for this; `rig-cassette`/`traffic`, `rig-claude-cloak`, `rig-mcp-client` and BSON-backed stores still enable `preserve_order` (`rig-mongodb` included).
-> 2. **Provider-hosted tools are first class.** `ProviderToolDefinition { kind, config }` (`rig_core::completion`, `ProviderToolDefinition::new("web_search").with_config(..)`) rides `CompletionRequest::provider_tool(s)`, `RunSpec::provider_tools` and `AgentRunSpec::provider_tools`; they are appended to any raw `additional_params.tools` **after** the function tools, and `TurnPolicy` grew a `hosted` flag so a hosted call is not read as an unknown tool. Nothing shuvarie sets (`additional_params`) carries tools, so this is additive here.
+> 1. **`serde_json`'s features are the application's again.** `riglite` stopped forcing `preserve_order` and `float_roundtrip` (it forced both through 0.45), so out of the box **JSON object keys sort by name** — including the `properties` of every tool definition's schema and the JSON text inside tool results, prompts and embeddings — and parsing a float can change its low bits. shuvarie states both features itself in the root `Cargo.toml` to keep a request's bytes what they were; drop them and a provider's own key order is lost while `float_roundtrip`-less numbers can round-trip as different text. Rig has no forwarding feature for this; `rig-cassette`/`traffic`, `rig-claude-cloak`, `rig-mcp-client` and BSON-backed stores still enable `preserve_order` (`rig-mongodb` included).
+> 2. **Provider-hosted tools are first class.** `ProviderToolDefinition { kind, config }` (`riglite::completion`, `ProviderToolDefinition::new("web_search").with_config(..)`) rides `CompletionRequest::provider_tool(s)`, `RunSpec::provider_tools` and `AgentRunSpec::provider_tools`; they are appended to any raw `additional_params.tools` **after** the function tools, and `TurnPolicy` grew a `hosted` flag so a hosted call is not read as an unknown tool. Nothing shuvarie sets (`additional_params`) carries tools, so this is additive here.
 > 3. **A dialect may route by catalog.** `Quirks::routes_by_catalog` (OpenCode Zen only, so far) lets a model's catalog row pick Chat vs Responses in `OpenAiWire::new`, between the `model_route` hook and the dialect's `completion_route`. `config().completion_route()` therefore names a *default*, not the route a given model takes. New `Quirks` fields beside it: `strict_tools_prefix`/`strict_schema` (`StrictSchema::{OpenAi, DeepSeek}` — DeepSeek's strict calling has its own schema rewrite), `session_header`, `short_lived_key`, `catalog_priced`, `reasoning_ciphertext`, `system_role`. Dialect defaults shuvarie reaches are unchanged (`openai::wire::GROQ`, `MOONSHOT`, `MINIMAX`, `DOUBLEWORD`, … stay on the Chat route) — but MiniMax's base URL moved to `https://api.minimax.cn/v1`.
-> 4. **Telemetry records the tool definitions sent.** An agent completion span now carries them (`rig_core::telemetry::record_tool_definitions`, after dispatch hooks so it shows what actually went out), gated by `record_telemetry_content` as before.
+> 4. **Telemetry records the tool definitions sent.** An agent completion span now carries them (`riglite::telemetry::record_tool_definitions`, after dispatch hooks so it shows what actually went out), gated by `record_telemetry_content` as before.
 > 5. **The catalog was refreshed** from models.dev (2026-10-30 facts, GPT-6.1 Terra, Terra's Chat tool rule, a 12 h cache) with `catalog::details` split out; `catalog::lookup::edit_distance` is public. Override/lookup rules changed, so a hand-written `from_overrides` file is worth re-validating.
 > 6. **Ollama and the MCP client moved on.** Ollama grew a Messages route (its `/api/chat` wire is unchanged); the MCP client shipped as the off-by-default `rig-mcp-client` plugin, so nothing changes for shuvarie's direct `rmcp` use.
 
-Official docs: **Guide** at https://rig.rs/docs and **API docs** at https://docs.rs/rig-core/0.46.0/rig_core/ / https://docs.rs/rig-agent/0.46.0/rig_agent/. docs.rs now serves the 0.46 line; the crate sources under `~/.cargo/registry/src/*/rig-core-0.46.0` / `rig-agent-0.46.0` are the most precise reference (the modules are heavily documented), and `rig-core-0.46.0/TYPED_OPTIONS.md` explains the intent behind the typed-option/catalog work.
+Official docs: **Guide** at https://rig.rs/docs (upstream 0.48). The authoritative reference for this repo is the vendored source itself — `vendor/riglite/src/` (heavily documented, and the fork's two changes are visible in `agent/`), with the feature list in `vendor/riglite/Cargo.toml`. For upstream API docs, https://docs.rs/rig/0.48 (the same API under the upstream package name).
 
-## Workspace / crate layout
+## Crate layout
 
-Rig separates portable provider/backend contracts from the agent runtime:
+`riglite` is one crate whose modules are the upstream packages:
 
-- `rig-core` (**`rig_core`**) — portable contracts: `catalog`, `wire` (configs, dialects, endpoint wires, `Operation`/`Fold`/`Decoder`), `driver` (`Model`/`DynModel` + transports), `completion` (requests/responses/messages/options/provider-options/history), `conversation` (the one `Conversation` model — entries, `Change`s, `TurnRecord`s, tool-call/result `pairing`), `streaming` (part events), `tool` (Tool/PortableTool contracts, contexts, results, `feedback`), `embeddings`, `rerank`, `vector_store`, `model` (listing), `error` (`ProviderError`, `ErrorReport`, `ErrorKind`), `effect` (typed effect bus contracts), `serve`, `redact`, `structured_output`, `observe`, and the provider modules. Default features: `derive` + `rustls`; enable `reqwest` for the shared transport behind `Config::…client()`. (`memory` and `transcript` left this crate in 0.45 — see `rig-memory` and `tool::feedback`.)
-- `rig-agent` (**`rig_agent`**) — the classic agent runtime: `agent` (`Agent`/`AgentBuilder`, `AgentRunner`, typed hooks, tools registry/server/catalog, `TypedRun`), `run` (the sans-IO run vocabulary: `AgentRun`, `RunSpec`, policy, patch, output mode, streamed-turn assembly), `extractor` (typed extraction), `handlers` (the `Handlers`/`ErasedHandler` table an agent dispatches through — 0.45's replacement for `bus`), and `rig_agent::core` (re-exports `rig_core::*`). Default feature: `derive`; `test-utils` enables the mock models and conformance helpers (`rig_agent::test_utils` re-exports `rig_core::test_utils`).
-- Companion crates are split per backend/transport (`rig-http`, `rig-reqwest`, `rig-tungstenite`, `rig-typesafeai`, …), per capability (`rig-memory` for sessions/memory, since 0.45) and per integration (lancedb, qdrant, mongodb, neo4j, milvus, postgres, sqlite, s3vectors, scylladb, vectorize, helixdb, fastembed, …). MCP lives in its own crate (`rig-rmcp`).
+- contracts (what used to be `riglite`): `catalog`, `wire` (configs, dialects, endpoint wires, `Operation`/`Fold`/`Decoder`), `driver` (`Model`/`DynModel` + transports), `completion` (requests/responses/messages/options/provider-options/history), `conversation` (the one `Conversation` model — entries, `Change`s, `TurnRecord`s, tool-call/result `pairing`), `context` (budgets and the `ContextHook`), `streaming` (part events), `tool` (Tool/PortableTool contracts, contexts, results, `feedback`), `embeddings`, `rerank`, `vector_store`, `model` (listing), `error` (`ProviderError`, `ErrorReport`, `ErrorKind`), `effect` (typed effect bus contracts), `serve`, `redact`, `structured_output`, `observe`, `telemetry`, `http_client`, `ws_client`, `loaders`, and the provider modules under `providers`.
+- the agent runtime (what used to be `riglite`): `agent` (`Agent`/`AgentBuilder`, `AgentRunner`, typed hooks, tools registry/server/catalog, `TypedRun`), `run` (the sans-IO run vocabulary: `AgentRun`, `RunSpec`, policy, patch, output mode, streamed-turn assembly), `extractor` (typed extraction), `handlers` (the `Handlers`/`ErasedHandler` table an agent dispatches through), and `runtime` (re-exports the contract modules, like `riglite::core` did).
+- `memory` is a module here (sessions, compaction, stores) rather than a separate crate; `checkpoint` holds run checkpoints and the tool journal.
+- Integrations and backends are modules behind features (`rmcp`, `pdf`, `epub`, `typesafeai`, `image`, `audio`, `candle`, `fastembed`, …), not separate crates.
 
 ```toml
 [dependencies]
-rig-core = { version = "0.46", features = ["reqwest"] }
-rig-agent = "0.46"
-rig-reqwest = { version = "0.46", default-features = false }   # only for the OAuth paths
+riglite = { path = "./vendor/riglite", version = "0.48", features = ["typesafeai"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 ```
 
-Do **not** depend on the `rig` facade in this repo; depend on `rig-core`/`rig-agent` directly. In this repo the LLM dependency lives in `shuvarie-llm` (and `rig-core`/`rig-typesafeai` in `shuvarie-decision`).
+Depend on `riglite` (the vendored path dependency), never on upstream `rig` / `riglite` / `riglite`: in this repo the LLM dependency lives in `shuvarie-llm` (the `shuvarie-decision` crate uses the same `riglite` for its System One wire).
+
+> **In this repo there are no macros.** The vendored `riglite` ships no proc-macro crate: there is no
+> `#[rig_tool]`, no `#[derive(ContextValue)]` and no `#[derive(Embed)]`. Tools implement
+> `riglite::tool::Tool` by hand (`crates/llm/src/tool.rs` holds the `shuvarie-llm` re-exports,
+> `crates/core/src/tools/read_file.rs` is a complete tool, `crates/llm/src/file_change.rs` a
+> hand-written `ContextValue`). Where a reference file below shows one of those macros, read the
+> trait-level equivalent instead.
 
 ## Critical Rules
 
@@ -96,7 +101,7 @@ Before writing Rig code in this repo, know these constraints:
 - **`PromptResponse::output()` is a method returning `String`** (derived from the response's `content`); `messages` is a `Vec<Message>`, not an `Option`. `response.output` does not compile.
 - **Message content is `Vec<T>`; assistant turns carry provenance.** `Message::User { content: Vec<UserContent> }`, `Message::Assistant(AssistantMessage { content: Vec<AssistantContent>, origin: Option<Origin>, stop: Option<StopReason> })`. `AssistantContent::Reasoning(Reasoning)` is plain data in 0.44 — `Sealed`/`Issuer` are gone; read `reasoning.text`.
 - **`ToolCall`/`ToolResult` correlate through `CallId` and `ToolName`.** `ToolCall { id: CallId, function: ToolFunction { name: ToolName, arguments, .. }, native }`; `ToolResult { call: CallId, name: ToolName, content: Vec<ToolResultContent>, is_error }`. `ToolName` is a newtype (`EmptyToolName` for an empty one), `CallId` renders the provider id or a rig-issued UUID.
-- **Tool-context values are typed and serde-backed.** `#[derive(…, rig_core::ContextValue)]` (or a manual `KEY`) is required for `ToolContext::insert`/`insert_result`/`result::<T>()`; the latter two return `Result<Option<T>, ToolContextError>`.
+- **Tool-context values are typed and serde-backed.** `#[derive(…, riglite::ContextValue)]` (or a manual `KEY`) is required for `ToolContext::insert`/`insert_result`/`result::<T>()`; the latter two return `Result<Option<T>, ToolContextError>`.
 - **Tool results are hooked via `on_outcome`, not `on_tool_result`.** `OutcomeEvent` carries `kind`, `outcome: Result<Outcome, ErrorReport>`, `call_id: Option<&CallId>` and `context: Option<&ToolContext>`; rewrite with `OutcomeAction::rewrite_tool_result(..)`. The stack composes outcomes in hook registration order (later hooks see earlier rewrites).
 - **`observes(kind)` gates the run lifecycle, the deltas and the dispatch/outcome events.** `HookStack::observes` is the *any* of its hooks, so a hook that returns `false` for `StepEventKind::ToolDispatch` sees no tool-result outcomes, and `false` for a delta means a sibling can still force the call.
 - **Malformed tool arguments reach the invalid-call hook, with bounded retries.** `InvalidToolCallReason::MalformedArguments`, `InvalidToolCallContext`, and `InvalidToolCallAction::{Retry, Repair, Skip, Stop, Fail}` are the recovery surface; `max_consecutive_malformed_tool_calls(..)` bounds it and `UnhandledInvalidToolCall` governs unknown/disallowed names.
@@ -112,9 +117,9 @@ Before writing Rig code in this repo, know these constraints:
 ## Quickstart
 
 ```rust
-use rig_core::completion::CompletionRequest;
-use rig_core::providers::openai::{self, OpenAI};
-use rig_agent::AgentBuilder;
+use riglite::completion::CompletionRequest;
+use riglite::providers::openai::{self, OpenAI};
+use riglite::AgentBuilder;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -127,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let agent = AgentBuilder::new(openai.completion(openai::GPT_5_2))
         .preamble("You are a helpful assistant.")
-        .reasoning(rig_core::completion::Effort::Low)   // typed generation option
+        .reasoning(riglite::completion::Effort::Low)   // typed generation option
         .build();
     let response = agent.prompt("Who are you?").await?; // .run() folded
     println!("{}", response.output());                  // a method, not a field
@@ -146,7 +151,7 @@ config (dialect-aware) ─→ client ─→ model (wire + transport) ─→ driv
                                               anthropic.completion(id) → agent runs
 ```
 
-The flow is always: **config → client → model/agent**. A `Model<W, T>` erases to **`DynModel<Op>`** for storage and agent construction; the agent runtime adds a bus (effects), tools, hooks, memory, and the loop. Companion: every provider operation (`Completion`, `Embedding`, `ModelListing`, `Verify`, rerank/transcription/images/audio) is an `Operation` with request/response types in `rig_core::operation`, and the catalog knows which models take which options.
+The flow is always: **config → client → model/agent**. A `Model<W, T>` erases to **`DynModel<Op>`** for storage and agent construction; the agent runtime adds a bus (effects), tools, hooks, memory, and the loop. Companion: every provider operation (`Completion`, `Embedding`, `ModelListing`, `Verify`, rerank/transcription/images/audio) is an `Operation` with request/response types in `riglite::operation`, and the catalog knows which models take which options.
 
 ### Layered agent API
 
@@ -203,71 +208,71 @@ Use this to decide which reference file to load:
 
 | Item | Path | Purpose |
 |------|------|---------|
-| `OpenAI` / `OpenAIConfig` / `Dialect` | `rig_core::providers::openai::{OpenAI, OpenAIConfig, wire::*}` | OpenAI-shaped client + config + dialects (`OPENAI`, `OPENROUTER`, `AZURE`, `DEEPSEEK`, `GROQ`, `TOGETHER`, `VENICE`, `MISTRAL`, `MOONSHOT`, `MINIMAX`, `PERPLEXITY`, `HUGGINGFACE`, `HYPERBOLIC`, `MIRA`, `DOUBLEWORD`, `XIAOMIMIMO`, `ZAI`, `LLAMACPP`; xAI is the separate `xai::DIALECT`) |
-| `Anthropic` / `AnthropicConfig` | `rig_core::providers::anthropic::{Anthropic, AnthropicConfig}` | Messages-format client (base for moonshot/minimax/xiaomi/zai anthropic dialects) |
-| `Gemini` / `GeminiConfig` | `rig_core::providers::gemini::{Gemini, GeminiConfig}` | generateContent/interactions client |
-| `Ollama` / `OllamaConfig` | `rig_core::providers::ollama::{Ollama, OllamaConfig}` | local daemon client (optional key); `/v1` chat and native `/api/chat` wires |
-| `copilot::DIALECT` / `copilot::auth` / `copilot::model_listing` | `rig_core::providers::copilot::{DIALECT, auth, model_listing}` | Copilot is an OpenAI dialect (no client of its own): `OpenAIConfig::with_key(&DIALECT, token)`, its catalogue wire, GitHub/OAuth authenticator |
-| `Cohere` / `CohereConfig` | `rig_core::providers::cohere::{Cohere, CohereConfig}` | Cohere chat (compatibility and native routes), embeddings |
-| `VoyageAi` / `VoyageAiConfig` | `rig_core::providers::voyageai::{VoyageAi, VoyageAiConfig}` | embeddings + rerank only |
+| `OpenAI` / `OpenAIConfig` / `Dialect` | `riglite::providers::openai::{OpenAI, OpenAIConfig, wire::*}` | OpenAI-shaped client + config + dialects (`OPENAI`, `OPENROUTER`, `AZURE`, `DEEPSEEK`, `GROQ`, `TOGETHER`, `VENICE`, `MISTRAL`, `MOONSHOT`, `MINIMAX`, `PERPLEXITY`, `HUGGINGFACE`, `HYPERBOLIC`, `MIRA`, `DOUBLEWORD`, `XIAOMIMIMO`, `ZAI`, `LLAMACPP`; xAI is the separate `xai::DIALECT`) |
+| `Anthropic` / `AnthropicConfig` | `riglite::providers::anthropic::{Anthropic, AnthropicConfig}` | Messages-format client (base for moonshot/minimax/xiaomi/zai anthropic dialects) |
+| `Gemini` / `GeminiConfig` | `riglite::providers::gemini::{Gemini, GeminiConfig}` | generateContent/interactions client |
+| `Ollama` / `OllamaConfig` | `riglite::providers::ollama::{Ollama, OllamaConfig}` | local daemon client (optional key); `/v1` chat and native `/api/chat` wires |
+| `copilot::DIALECT` / `copilot::auth` / `copilot::model_listing` | `riglite::providers::copilot::{DIALECT, auth, model_listing}` | Copilot is an OpenAI dialect (no client of its own): `OpenAIConfig::with_key(&DIALECT, token)`, its catalogue wire, GitHub/OAuth authenticator |
+| `Cohere` / `CohereConfig` | `riglite::providers::cohere::{Cohere, CohereConfig}` | Cohere chat (compatibility and native routes), embeddings |
+| `VoyageAi` / `VoyageAiConfig` | `riglite::providers::voyageai::{VoyageAi, VoyageAiConfig}` | embeddings + rerank only |
 | `Authenticator` / `AuthSource` / `DeviceCodeHandler` / `TokenStore` | `providers::chatgpt::auth::…`, `providers::copilot::auth::…` | OAuth: `auth_context(&http).await` → `AuthContext`; stores are `MemoryTokenStore` / `FileTokenStore` |
-| `ChatGPT dialect` | `rig_core::providers::chatgpt` | `DIALECT` + model consts; OpenAI client + `auth_context` for OAuth |
-| `SignedInModel` | `rig_core::client::signed_in::SignedInModel` | a catalog model whose every request re-resolves the credential (the OAuth way to outlive an access token) |
-| Provider extensions | `rig_core::providers::<p>::extension::{<P>Ext, <P>Options, <P>Extras}` | typed per-provider request/response options (`OpenAiOptions`, `AnthropicOptions`, `OllamaOptions`, …) |
-| `Model` / `DynModel` | `rig_core::driver::{Model, DynModel}` | wire + transport; `call`, `stream`, `_observed` twins, `capabilities()`, `erase()` → `DynModel<Op>` |
-| `Operation` family | `rig_core::operation::{Completion, Embedding, ModelListing, Rerank, Verify, …}` | the `Op` marker parameter; `wire::{Operation, Fold, Decoder, Wire}` back each endpoint |
-| `CompletionRequest` | `rig_core::completion::CompletionRequest` | portable request (`chat_history`, `tools`, `options`, `provider_options`, `additional_params`, `output_schema`, …); `#[non_exhaustive]` |
-| `GenerationOptions` / `ProviderOptions` | `rig_core::completion::{GenerationOptions, Reasoning, Effort, CacheRetention, ServiceTier, Verbosity, OnUnsupported, ProviderOptions, ExtensionOptions, ProviderExtension}` | typed request knobs and per-provider sections |
-| `CompletionResponse` | `rig_core::completion::CompletionResponse` | folded reply: `choice`, `usage`, `origin`, `error`, `aborted`, `raw`; `text()`, `reasoning()`, `message()`, `head()`, `tool_calls()`, `finish_reason()`, `stop()`, `identity()`, `extras::<P>()` |
-| `FinishReason` / `StopReason` | `rig_core::completion::{FinishReason, StopReason}` | `Stop`/`Length`/`ToolCalls`/`ContentFilter`/`Other(String)` + `reconcile_with_output`, `truncated_output` |
-| `Message` / `AssistantMessage` | `rig_core::message::{Message, AssistantMessage}` | `System { content }` / `User { content: Vec<UserContent> }` / `Assistant(AssistantMessage { content, origin, stop })` |
-| `AssistantContent` / `UserContent` | `rig_core::message::{AssistantContent, UserContent}` | `Text` / `ToolCall(ToolCall)` / `Reasoning(Reasoning)` / `Image` / `Opaque`; `Text` / `ToolResult(ToolResult)` / media |
-| `CallId` / `ToolName` | `rig_core::message::{CallId, ToolName, EmptyToolName}` | identity newtypes for calls and tools |
-| `Usage` / `Cost` | `rig_core::completion::{Usage, Cost}` | `Option<u64>` counters + `cost: Option<Cost>`; `is_reported()`, `Add`/`AddAssign` |
-| `ProviderError` / `ErrorReport` / `ErrorKind` | `rig_core::error::{ProviderError, ErrorReport, ErrorKind}` | transport/JSON/request/response/provider errors, `UnsupportedOption`, `Relayed`, normalized reports |
-| `Catalog` / `ModelSpec` / `Pricing` | `rig_core::catalog::{Catalog, ModelSpec, Pricing}` | per-model facts + prices; `builtin()`, `resolve("provider/model")`, `validate(&options)`, `Pricing::cost(&usage)` |
-| `Agent` / `AgentBuilder` | `rig_agent::agent::{Agent, AgentBuilder}` | `AgentBuilder::new(model)` (generic over tool state only); preamble/context/tools/hooks/memory/routes/options; always non-model-generic |
-| `AgentRunner` | `rig_agent::agent::AgentRunner<O = ()>` | per-run driver from `agent.prompt(..)`: `.history/.max_turns/.tool_concurrency/.tool_context/.add_hook/.using_model/.temperature/.max_tokens/.options/.reasoning/.cache/.provider_option/.additional_params/.run/.stream/.run_channel` |
-| `PromptResponse` | `rig_agent::agent::PromptResponse` | `usage`, `messages: Vec<Message>`, `completion_calls`, `content`; **`output() -> String`**, `usage()` (`memory_append` is gone in 0.45 — the session `Writer` owns persistence) |
-| `TypedRun` / `TypedOutput` / `TypedPromptResponse` | `rig_agent::agent::{TypedRun, TypedOutput, TypedPromptResponse}` | `TypedRun<T> = AgentRunner<TypedOutput<T>>`; `TypedPromptResponse { output: T, … }` |
-| `AgentRun` / `RunSpec` / `RequestPatch` / `OutputMode` | `rig_agent::run::{AgentRun, RunSpec, RequestPatch, OutputMode, …}` | sans-IO/drivable run vocabulary (durable + resumable); `RUN_FORMAT = 2` |
-| `PromptError` | `rig_agent::completion::PromptError` (defined in `rig_agent::run::response`) | `Provider(ProviderError)` / `Report(ErrorReport)` / `Memory(MemoryError)` / `MaxTurns { .. }` / `Cancelled { .. }` / `UnknownToolCall { .. }` |
-| `AgentHook` / events | `rig_agent::agent::{AgentHook, HookContext, RunStart, RunSettled, ModelSelection, CompletionCallEvent, ModelTurnFinished, TextDelta, ReasoningDelta, ToolCallDelta, DispatchEvent, OutcomeEvent, StepEventKind, Scratchpad, RunEntry, RunHandle}` | typed methods per boundary returning per-event actions; **event history is `&[Arc<Message>]`** |
+| `ChatGPT dialect` | `riglite::providers::chatgpt` | `DIALECT` + model consts; OpenAI client + `auth_context` for OAuth |
+| `SignedInModel` | `riglite::client::signed_in::SignedInModel` | a catalog model whose every request re-resolves the credential (the OAuth way to outlive an access token) |
+| Provider extensions | `riglite::providers::<p>::extension::{<P>Ext, <P>Options, <P>Extras}` | typed per-provider request/response options (`OpenAiOptions`, `AnthropicOptions`, `OllamaOptions`, …) |
+| `Model` / `DynModel` | `riglite::driver::{Model, DynModel}` | wire + transport; `call`, `stream`, `_observed` twins, `capabilities()`, `erase()` → `DynModel<Op>` |
+| `Operation` family | `riglite::operation::{Completion, Embedding, ModelListing, Rerank, Verify, …}` | the `Op` marker parameter; `wire::{Operation, Fold, Decoder, Wire}` back each endpoint |
+| `CompletionRequest` | `riglite::completion::CompletionRequest` | portable request (`chat_history`, `tools`, `options`, `provider_options`, `additional_params`, `output_schema`, …); `#[non_exhaustive]` |
+| `GenerationOptions` / `ProviderOptions` | `riglite::completion::{GenerationOptions, Reasoning, Effort, CacheRetention, ServiceTier, Verbosity, OnUnsupported, ProviderOptions, ExtensionOptions, ProviderExtension}` | typed request knobs and per-provider sections |
+| `CompletionResponse` | `riglite::completion::CompletionResponse` | folded reply: `choice`, `usage`, `origin`, `error`, `aborted`, `raw`; `text()`, `reasoning()`, `message()`, `head()`, `tool_calls()`, `finish_reason()`, `stop()`, `identity()`, `extras::<P>()` |
+| `FinishReason` / `StopReason` | `riglite::completion::{FinishReason, StopReason}` | `Stop`/`Length`/`ToolCalls`/`ContentFilter`/`Other(String)` + `reconcile_with_output`, `truncated_output` |
+| `Message` / `AssistantMessage` | `riglite::message::{Message, AssistantMessage}` | `System { content }` / `User { content: Vec<UserContent> }` / `Assistant(AssistantMessage { content, origin, stop })` |
+| `AssistantContent` / `UserContent` | `riglite::message::{AssistantContent, UserContent}` | `Text` / `ToolCall(ToolCall)` / `Reasoning(Reasoning)` / `Image` / `Opaque`; `Text` / `ToolResult(ToolResult)` / media |
+| `CallId` / `ToolName` | `riglite::message::{CallId, ToolName, EmptyToolName}` | identity newtypes for calls and tools |
+| `Usage` / `Cost` | `riglite::completion::{Usage, Cost}` | `Option<u64>` counters + `cost: Option<Cost>`; `is_reported()`, `Add`/`AddAssign` |
+| `ProviderError` / `ErrorReport` / `ErrorKind` | `riglite::error::{ProviderError, ErrorReport, ErrorKind}` | transport/JSON/request/response/provider errors, `UnsupportedOption`, `Relayed`, normalized reports |
+| `Catalog` / `ModelSpec` / `Pricing` | `riglite::catalog::{Catalog, ModelSpec, Pricing}` | per-model facts + prices; `builtin()`, `resolve("provider/model")`, `validate(&options)`, `Pricing::cost(&usage)` |
+| `Agent` / `AgentBuilder` | `riglite::agent::{Agent, AgentBuilder}` | `AgentBuilder::new(model)` (generic over tool state only); preamble/context/tools/hooks/memory/routes/options; always non-model-generic |
+| `AgentRunner` | `riglite::agent::AgentRunner<O = ()>` | per-run driver from `agent.prompt(..)`: `.history/.max_turns/.tool_concurrency/.tool_context/.add_hook/.using_model/.temperature/.max_tokens/.options/.reasoning/.cache/.provider_option/.additional_params/.run/.stream/.run_channel` |
+| `PromptResponse` | `riglite::agent::PromptResponse` | `usage`, `messages: Vec<Message>`, `completion_calls`, `content`; **`output() -> String`**, `usage()` (`memory_append` is gone in 0.45 — the session `Writer` owns persistence) |
+| `TypedRun` / `TypedOutput` / `TypedPromptResponse` | `riglite::agent::{TypedRun, TypedOutput, TypedPromptResponse}` | `TypedRun<T> = AgentRunner<TypedOutput<T>>`; `TypedPromptResponse { output: T, … }` |
+| `AgentRun` / `RunSpec` / `RequestPatch` / `OutputMode` | `riglite::run::{AgentRun, RunSpec, RequestPatch, OutputMode, …}` | sans-IO/drivable run vocabulary (durable + resumable); `RUN_FORMAT = 2` |
+| `PromptError` | `riglite::completion::PromptError` (defined in `riglite::run::response`) | `Provider(ProviderError)` / `Report(ErrorReport)` / `Memory(MemoryError)` / `MaxTurns { .. }` / `Cancelled { .. }` / `UnknownToolCall { .. }` |
+| `AgentHook` / events | `riglite::agent::{AgentHook, HookContext, RunStart, RunSettled, ModelSelection, CompletionCallEvent, ModelTurnFinished, TextDelta, ReasoningDelta, ToolCallDelta, DispatchEvent, OutcomeEvent, StepEventKind, Scratchpad, RunEntry, RunHandle}` | typed methods per boundary returning per-event actions; **event history is `&[Arc<Message>]`** |
 | Actions | `…::{RunStartAction, ModelSelectionAction, CompletionCallAction, ModelTurnAction, DispatchAction, OutcomeAction, ObservationAction, InvalidToolCallAction}` | `Continue/Proceed` / `Patch/Rewrite/Select/Retry/Skip/Stop/Repair/Fail` per event |
-| Invalid tool calls | `rig_agent::run::{InvalidToolCallReason, InvalidToolCallContext, InvalidToolCallAction, RetryRequest, UnhandledInvalidToolCall}` | malformed-argument recovery and unknown/disallowed policy (`#[non_exhaustive]` types) |
-| `MultiTurnStreamItem` | `rig_agent::agent::MultiTurnStreamItem` | `StreamAssistantItem(Item<StreamEvent>)` / `ToolCall { tool_call }` / `ToolExecutionCommitted { tool_call }` / `ToolResult { tool_result }` / `CompletionCall(CompletionCall)` / `ModelTurnRetried { turn }` / `FinalResponse(PromptResponse)` |
-| `StreamingResult` | `rig_agent::agent::StreamingResult` | `WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>` |
-| `RunEvents` | `rig_agent::agent::{RunEvents, RUN_EVENTS_CAPACITY}` | bounded event feed from `run_channel()`; `try_next`, `is_done`, `Stream`/`FusedStream` |
-| `StreamEvent` / `Item` / `Part` | `rig_core::streaming::{StreamEvent, Item, Part, PartKind, Transcript, SequenceError, Streamed}` | `Start`/`Text`/`Reasoning`/`Arguments`/`End` parts; `Streamed<Op>`/`CompletionStream` with `finish()`/`partial()` |
-| `stream_to_stdout` | `rig_agent::agent::{stream_to_stdout, StreamToStdoutError}` | `(&mut StreamingResult) -> Result<PromptResponse, StreamToStdoutError>` |
-| `Tool` / `PortableTool` / `DynamicTool` | `rig_core::tool::{Tool, PortableTool, DynamicTool, ToolContext, …}`; `ToolSet` from `rig_agent::tool` | `const NAME`, `Args`, `Output`, `Error`, `description`, `parameters`, `call`; `DynamicTool::new(name, desc, params, args-only-callback)` / `new_with_context((ctx, args))`, run one with `run_with(&mut ctx, value)` |
-| `ToolOutput` / `ToolResult` / `ToolExecutionError` / `ToolErrorKind` | `rig_core::tool::{ToolOutput, IntoToolOutput, ToolResult, ToolExecutionError, ToolErrorKind}` | typed tool results and failures with output rendering |
-| `ContextValue` | `rig_core::tool::ContextValue` (trait) + `#[derive(rig_core::ContextValue)]` | typed serde-backed keys for `ToolContext::insert/get/require/insert_result/result/require_result` |
-| `rig_tool` | `#[rig_core::rig_tool]` / `#[rig_agent::rig_tool]` | function → `Tool` (mutable context arg) or `PortableTool`; `#[rig(context)]` names an imported context type |
-| `ToolServer` / `ToolServerHandle` / `ToolCatalog` | `rig_agent::tool::{server, registry, catalog}` | shared mutable tool set via message passing; `agent.tool_server_handle()` |
-| `Extractor` / `ExtractorBuilder` | `rig_agent::extractor::{Extractor, ExtractorBuilder}` | `ExtractorBuilder::<T>::new(model).retries(n).build()`, `extract(..).await?.output` |
-| `Embed` (derive / trait) | `#[derive(rig_core::Embed)]` / `rig_core::embeddings::Embed` | `fn embed(&self, &mut TextEmbedder) -> Result<(), EmbedError>` |
-| `EmbeddingsBuilder` | `rig_core::embeddings::EmbeddingsBuilder` | `.new(model: impl Into<DynModel<op::Embedding>>)` / `.document(s)?` / `.build().await?` |
-| `Embedding` / `EmbeddingResponse` | `rig_core::embeddings::{Embedding, EmbeddingResponse}` | normalized embedding reply + `vec` |
-| `VectorStoreIndex` / `VectorSearchResult` | `rig_core::vector_store::{VectorStoreIndex, VectorSearchResult, VectorSearchIdResult, InsertDocuments}` | `top_n(req)` → `Vec<VectorSearchResult<T>> { score, id, document }`; `top_n_ids` → ids only |
-| `InMemoryVectorStore` | `rig_core::vector_store::in_memory_store::InMemoryVectorStore` | `from_documents`/`from_documents_with_ids`/`…_with_id_f`, `.index(model)` |
-| `VectorSearchRequest` | `rig_core::vector_store::request::VectorSearchRequest` | typestate builder: `.builder().query(..).samples(n).build()` |
-| `AsyncStore` / `MemoryStore` / `DirStore` / `Session` / `Writer` | `rig_memory::{AsyncStore, MemoryStore, DirStore, Session, Writer, load, save}` | where a session is kept (moved out of `rig-core` in 0.45); wired via `AgentBuilder::memory(store).conversation(log)` |
-| `Conversation` / `Change` / `pairing` | `rig_core::conversation::{Conversation, Entry, Change, TurnRecord, pairing}` | one conversation model for all of rig: stable entry ids, edits as changes, tool call/result pairing |
+| Invalid tool calls | `riglite::run::{InvalidToolCallReason, InvalidToolCallContext, InvalidToolCallAction, RetryRequest, UnhandledInvalidToolCall}` | malformed-argument recovery and unknown/disallowed policy (`#[non_exhaustive]` types) |
+| `MultiTurnStreamItem` | `riglite::agent::MultiTurnStreamItem` | `StreamAssistantItem(Item<StreamEvent>)` / `ToolCall { tool_call }` / `ToolExecutionCommitted { tool_call }` / `ToolResult { tool_result }` / `CompletionCall(CompletionCall)` / `ModelTurnRetried { turn }` / `FinalResponse(PromptResponse)` |
+| `StreamingResult` | `riglite::agent::StreamingResult` | `WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>` |
+| `RunEvents` | `riglite::agent::{RunEvents, RUN_EVENTS_CAPACITY}` | bounded event feed from `run_channel()`; `try_next`, `is_done`, `Stream`/`FusedStream` |
+| `StreamEvent` / `Item` / `Part` | `riglite::streaming::{StreamEvent, Item, Part, PartKind, Transcript, SequenceError, Streamed}` | `Start`/`Text`/`Reasoning`/`Arguments`/`End` parts; `Streamed<Op>`/`CompletionStream` with `finish()`/`partial()` |
+| `stream_to_stdout` | `riglite::agent::{stream_to_stdout, StreamToStdoutError}` | `(&mut StreamingResult) -> Result<PromptResponse, StreamToStdoutError>` |
+| `Tool` / `PortableTool` / `DynamicTool` | `riglite::tool::{Tool, PortableTool, DynamicTool, ToolContext, …}`; `ToolSet` from `riglite::tool` | `const NAME`, `Args`, `Output`, `Error`, `description`, `parameters`, `call`; `DynamicTool::new(name, desc, params, args-only-callback)` / `new_with_context((ctx, args))`, run one with `run_with(&mut ctx, value)` |
+| `ToolOutput` / `ToolResult` / `ToolExecutionError` / `ToolErrorKind` | `riglite::tool::{ToolOutput, IntoToolOutput, ToolResult, ToolExecutionError, ToolErrorKind}` | typed tool results and failures with output rendering |
+| `ContextValue` | `riglite::tool::ContextValue` (trait) + `#[derive(riglite::ContextValue)]` | typed serde-backed keys for `ToolContext::insert/get/require/insert_result/result/require_result` |
+| `rig_tool` (upstream only) | not available in the vendored fork | write the `Tool`/`PortableTool` impl by hand — see `crates/core/src/tools/` |
+| `ToolServer` / `ToolServerHandle` / `ToolCatalog` | `riglite::tool::{server, registry, catalog}` | shared mutable tool set via message passing; `agent.tool_server_handle()` |
+| `Extractor` / `ExtractorBuilder` | `riglite::extractor::{Extractor, ExtractorBuilder}` | `ExtractorBuilder::<T>::new(model).retries(n).build()`, `extract(..).await?.output` |
+| `Embed` (derive / trait) | `#[derive(riglite::Embed)]` / `riglite::embeddings::Embed` | `fn embed(&self, &mut TextEmbedder) -> Result<(), EmbedError>` |
+| `EmbeddingsBuilder` | `riglite::embeddings::EmbeddingsBuilder` | `.new(model: impl Into<DynModel<op::Embedding>>)` / `.document(s)?` / `.build().await?` |
+| `Embedding` / `EmbeddingResponse` | `riglite::embeddings::{Embedding, EmbeddingResponse}` | normalized embedding reply + `vec` |
+| `VectorStoreIndex` / `VectorSearchResult` | `riglite::vector_store::{VectorStoreIndex, VectorSearchResult, VectorSearchIdResult, InsertDocuments}` | `top_n(req)` → `Vec<VectorSearchResult<T>> { score, id, document }`; `top_n_ids` → ids only |
+| `InMemoryVectorStore` | `riglite::vector_store::in_memory_store::InMemoryVectorStore` | `from_documents`/`from_documents_with_ids`/`…_with_id_f`, `.index(model)` |
+| `VectorSearchRequest` | `riglite::vector_store::request::VectorSearchRequest` | typestate builder: `.builder().query(..).samples(n).build()` |
+| `AsyncStore` / `MemoryStore` / `DirStore` / `Session` / `Writer` | `rig_memory::{AsyncStore, MemoryStore, DirStore, Session, Writer, load, save}` | where a session is kept (moved out of `riglite` in 0.45); wired via `AgentBuilder::memory(store).conversation(log)` |
+| `Conversation` / `Change` / `pairing` | `riglite::conversation::{Conversation, Entry, Change, TurnRecord, pairing}` | one conversation model for all of rig: stable entry ids, edits as changes, tool call/result pairing |
 | `recent` | `rig_memory::recent::{Recent, LastMessages, TokenBudget, view}` | which newest messages a request sends (`view` keeps every kept result after its call) |
 | `CompactionPolicy` / `apply_summary` | `rig_memory::{CompactionPolicy, apply_summary, undo_summary, Summarizer}` | managed forgetting: summarize, clear old tool outputs, roll summaries forward |
-| `test_utils` | `rig_core::test_utils` / `rig_agent::test_utils` (feature `test-utils`) | mock completion models/embeddings/memory/relay plus streaming and trace conformance helpers |
-| `schemars` / `serde` / `serde_json` | `rig_core::{schemars, serde, serde_json}` | re-exports so macro-generated code resolves through rig; **schemars v1.0** |
+| `test_utils` | `riglite::test_utils` / `riglite::test_utils` (feature `test-utils`) | mock completion models/embeddings/memory/relay plus streaming and trace conformance helpers |
+| `schemars` / `serde` / `serde_json` | `riglite::{schemars, serde, serde_json}` | re-exports so macro-generated code resolves through rig; **schemars v1.0** |
 
-## Provider List (rig-core 0.46)
+## Provider List (riglite 0.46)
 
-Modules under `rig_core::providers::*`, each with its own client/section unless marked: `openai` (`OpenAI`), `anthropic` (`Anthropic`), `gemini` (`Gemini`), `ollama` (`Ollama`), `cohere` (`Cohere`), `voyageai` (`VoyageAi`, embeddings/rerank only), `copilot` (dialect + auth + its own catalogue wire — the client is `openai::OpenAI`), `chatgpt` (dialect + auth — the client is `openai::OpenAI`), `azure` (OpenAI-shaped resource routing — client is `openai::OpenAI`), and OpenAI/Anthropic-shaped **vendors** whose constructors build the shared client: `deepseek`, `doubleword`, `groq`, `huggingface`, `hyperbolic`, `llamacpp`, `minimax`, `mira`, `mistral`, `moonshot`, `openrouter`, `perplexity`, `together`, `venice`, `xai` (`xai::DIALECT`), `xiaomimimo`, `zai`. `providers::registry::ProviderRef` builds clients from data when the provider is chosen programmatically.
+Modules under `riglite::providers::*`, each with its own client/section unless marked: `openai` (`OpenAI`), `anthropic` (`Anthropic`), `gemini` (`Gemini`), `ollama` (`Ollama`), `cohere` (`Cohere`), `voyageai` (`VoyageAi`, embeddings/rerank only), `copilot` (dialect + auth + its own catalogue wire — the client is `openai::OpenAI`), `chatgpt` (dialect + auth — the client is `openai::OpenAI`), `azure` (OpenAI-shaped resource routing — client is `openai::OpenAI`), and OpenAI/Anthropic-shaped **vendors** whose constructors build the shared client: `deepseek`, `doubleword`, `groq`, `huggingface`, `hyperbolic`, `llamacpp`, `minimax`, `mira`, `mistral`, `moonshot`, `openrouter`, `perplexity`, `together`, `venice`, `xai` (`xai::DIALECT`), `xiaomimimo`, `zai`. `providers::registry::ProviderRef` builds clients from data when the provider is chosen programmatically.
 
 OpenAI-compatible vendors are reachable generically via `OpenAIConfig::with_key(&openai::wire::<DIALECT>, key).with_base_url(url).client()` when you need an endpoint override.
 
 ## Conventions for This Repo
 
-- **Import shape**: `use rig_core::providers::{openai, anthropic, gemini, ollama, …};` / `use rig_agent::agent::{AgentBuilder, …};` inside `shuvarie-llm` only. The root binary never imports `rig`.
+- **Import shape**: `use riglite::providers::{openai, anthropic, gemini, ollama, …};` / `use riglite::agent::{AgentBuilder, …};` inside `shuvarie-llm` only. The root binary never imports `rig`.
 - **Provider abstraction**: `shuvarie-llm` collapses rig's per-provider client types into its own `ListImpl` enum (7 client families + the OAuth-pending gate) keyed by `shuvarie_llm::ProviderKind` — the Selune protocol kind plus an optional vendor dialect (Selune 0.4 folds the OpenAI-compatible vendors under `openai-compat` + `dialect`); the TUI never names a provider concretely. Follow that boundary for any new provider.
 - **Typed errors**: `shuvarie-llm` uses `thiserror`; map rig's `ProviderError`/`PromptError`/`StructuredOutputError` into `LlmError::Provider`/`LlmError::Model` rather than bubbling them.
 - **No comments** unless explicitly requested (project-wide convention; `cargo fmt` defaults; empty `rustfmt.toml`).
@@ -290,21 +295,21 @@ OpenAI-compatible vendors are reachable generically via `OpenAIConfig::with_key(
 13. **Counting streamed tool calls twice** — `MultiTurnStreamItem::ToolCall` reports the committed model calls while `StreamEvent::End` parts are for transcript/replay; count one. Likewise, tool-call arguments arriving as `StreamEvent::Arguments` are partial and lossy to assemble. A `ToolExecutionCommitted` is not a start notification; the whole batch surfaces together.
 14. **Assuming `from_env()` works without the API key env var** — each provider reads a specific var (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `COHERE_API_KEY`, …); Ollama needs none.
 15. **Using `schemars` 0.8 idioms** — v1.0 is required; descriptions are `///` doc comments and the macro is `schemars::schema_for!`.
-16. **Building `rig-reqwest`-backed clients without the `reqwest` feature** — `Config::…client()` is behind `rig-core/reqwest`; without it you must `.connect(http)` with an HTTP transport of your own.
+16. **Building `riglite (the `reqwest` feature)`-backed clients without the `reqwest` feature** — `Config::…client()` is behind `riglite/reqwest`; without it you must `.connect(http)` with an HTTP transport of your own.
 17. **Assuming `observes()` only gates outcomes** — since 0.44 a hook that returns `false` for `StepEventKind::ToolDispatch` stops seeing tool results, and the same gate covers the run lifecycle and delta events.
 18. **Setting a typed option the model does not take** — `OnUnsupported::Error` is the default, so the call fails; validate with `ModelSpec::validate` (or the catalog) or opt into `OnUnsupported::Ignore`.
 19. **Expecting `additional_params` to be replaced wholesale** — it now deep-merges into the body and raw keys beat typed options (precedence: mapped options → `provider_options` → `additional_params`).
 20. **Reaching for `#[non_exhaustive]` types with an exhaustive `match`** — `CompletionRequest` and the invalid-tool-call policy types require a `_` arm.
-21. **Ignoring malformed tool arguments** — they reach `on_invalid_tool_call` (`InvalidToolCallReason::MalformedArguments`) and are subject to `max_consecutive_malformed_tool_calls`; the default path answers the call with corrective feedback (`rig_core::tool::feedback::invalid_arguments_feedback`) rather than failing the run.
+21. **Ignoring malformed tool arguments** — they reach `on_invalid_tool_call` (`InvalidToolCallReason::MalformedArguments`) and are subject to `max_consecutive_malformed_tool_calls`; the default path answers the call with corrective feedback (`riglite::tool::feedback::invalid_arguments_feedback`) rather than failing the run.
 22. **Reaching for `Client::authenticate` / `CopilotConfig` / `DynamicTool::execute_with` / `ToolSet::from_dynamic_tools`** — gone since 0.45. Resolve an `AuthContext` instead, build Copilot as `OpenAIConfig::with_key(&copilot::DIALECT, ..)`, run a dynamic tool with `run_with`, and register dynamic tools one by one with `add_dynamic_tool`.
 23. **Cloning the history in a hook** — hooks take `&[Arc<Message>]`; clone the `Arc`, never the message.
-24. **Expecting `rig_core::memory`** — memory lives in the `rig-memory` crate (since 0.45), and `rig_core::transcript` is `rig_core::tool::feedback`.
+24. **Expecting `riglite::memory`** — memory lives in the `riglite::memory` crate (since 0.45), and `riglite::transcript` is `riglite::tool::feedback`.
 25. **Leaving `serde_json`'s features to rig** — since 0.46 rig forces neither `preserve_order` nor `float_roundtrip`, so an outgoing request's key order and number text are only stable if the application asks for them (see "What 0.46 changed").
 
 ## External Resources
 
 - **Rig website / guide**: https://rig.rs/docs
-- **Rig API docs (0.46)**: https://docs.rs/rig-core/0.46.0/rig_core/ · https://docs.rs/rig-agent/0.46.0/rig_agent/
+- **Rig API docs (0.46)**: `vendor/riglite/src/` (the vendored source is the API reference; upstream docs at https://rig.rs/docs)
 - **GitHub**: https://github.com/0xPlaygrounds/rig
 - **Examples**: https://github.com/0xPlaygrounds/rig/tree/main/examples
 - **awesome-rig**: https://github.com/0xPlaygrounds/awesome-rig

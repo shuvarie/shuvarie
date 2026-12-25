@@ -2,20 +2,20 @@
 
 An `Agent` is Rig's primary building block. It bundles an erased completion model (`DynModel<Completion>`, registered as a handler on the agent's own effect bus) with a system prompt (`preamble`), optional context documents, tools, and (optionally) conversation memory, then runs the **agent loop** for you: send the prompt, execute any tools the model calls, feed results back, repeat until the model answers.
 
-Official docs: https://rig.rs/docs/concepts/agent · API: https://docs.rs/rig-agent/latest/rig_agent/agent/index.html (pinned to **0.46**: the crate sources under `rig-agent-0.46.0/src/agent/` are authoritative).
+Official docs: https://rig.rs/docs/concepts/agent · API: `vendor/riglite/src/agent/` (pinned to **0.46**: the crate sources under `vendor/riglite/src/agent/` are authoritative).
 
 > **Changed in 0.44** — this file documents 0.46 (with the 0.44/0.45-era detail it inherited). Headlines: the builder is *tool-state* generic (`AgentBuilder<ToolState = NoToolConfig>`, no model parameter); generation options are typed (`GenerationOptions`, `ProviderOptions`, `ModelSpec`); `PromptResponse::output()` is a **method returning `String`** (0.43 exposed an `output: String` field) and `PromptResponse::messages` is a plain `Vec<Message>` (0.43: `Option<Vec<Message>>`); the max-turns error is `PromptError::MaxTurns` (0.43: `MaxTurnsError`), and `StreamingError` is gone (see `agent-runner.md`).
 
 ## Minimal agent
 
 ```rust
-use rig_agent::AgentBuilder;
-use rig_core::{Model, providers::openai::{self, OpenAI}};
+use riglite::AgentBuilder;
+use riglite::{Model, providers::openai::{self, OpenAI}};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let openai = OpenAI::from_env()?;
-    let agent = rig_agent::AgentBuilder::new(openai.completion(openai::GPT_5_2))
+    let agent = riglite::AgentBuilder::new(openai.completion(openai::GPT_5_2))
         .preamble("You are a helpful assistant.")
         .temperature(0.7)
         .build();
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `AgentBuilder::new(model)` takes `impl Into<DynModel<Completion>>` — pass a client-built `Model<..>` directly (it erases on the way in) or an already-erased `DynModel<Completion>` — and registers the model on the agent's bus under the label `"default"`.
 
-> **`Agent` is non-generic.** The built `rig_agent::Agent` is a concrete, model-agnostic type — write `Agent` (never `Agent<M>`) in signatures. Re-point one later with `agent.set_model(model)` / `agent.set_model_label(label)` / `agent.register_model(label, model)`, or per run with the runner's `.using_model_value(model)` / `.using_model(label)`.
+> **`Agent` is non-generic.** The built `riglite::Agent` is a concrete, model-agnostic type — write `Agent` (never `Agent<M>`) in signatures. Re-point one later with `agent.set_model(model)` / `agent.set_model_label(label)` / `agent.register_model(label, model)`, or per run with the runner's `.using_model_value(model)` / `.using_model(label)`.
 
 ## What an agent is made of
 
@@ -121,7 +121,7 @@ Two precedence rules worth knowing (documented on the source):
 - **Builder order matters**: `options(opts)` *replaces every field*, so a `seed(..)` called before it is lost, while one called after it sets its single field on top. The runner's `options(opts)` instead **overlays** the agent's fields (each field `opts` sets wins, the rest keep the agent's).
 - **Provider options differ too**: `AgentBuilder::provider_options` replaces every provider entry; `AgentRunner::provider_options` overlays. Both `provider_option(o)` variants replace their own provider's entry.
 
-`model_spec(spec: ModelSpec)` (the built-in catalog entry — `rig_core::catalog::Catalog::builtin()`) makes every model call check the options it is about to send against what that model actually takes: under `OnUnsupported::Error` a refused option fails the run with `ProviderError::UnsupportedOption` *before* the call is sent; under `Ignore` it is dropped from that call with a warning. Calls to a model the catalog does not list (a host's key, a `model_route_handler`) are not checked and log a warning.
+`model_spec(spec: ModelSpec)` (the built-in catalog entry — `riglite::catalog::Catalog::builtin()`) makes every model call check the options it is about to send against what that model actually takes: under `OnUnsupported::Error` a refused option fails the run with `ProviderError::UnsupportedOption` *before* the call is sent; under `Ignore` it is dropped from that call with a warning. Calls to a model the catalog does not list (a host's key, a `model_route_handler`) are not checked and log a warning.
 
 ## The built agent
 
@@ -186,7 +186,7 @@ Set it per run with `.max_turns(n)` on the runner, or `AgentBuilder::default_max
 - `AgentBuilder::dynamic_context(samples, index)` — fetch up to `samples` relevant docs from a vector store per request (RAG), via a generated retrieval handler + the dynamic-context hook. `dynamic_context_handler(samples, handler)` does the same over a retrieval-family handler you supply (a replayer, say).
 
 ```rust
-let agent = rig_agent::AgentBuilder::new(openai.completion(openai::GPT_5_2))
+let agent = riglite::AgentBuilder::new(openai.completion(openai::GPT_5_2))
     .preamble("You are a knowledge base assistant.")
     .dynamic_context(3, index) // top 3 relevant docs per request
     .temperature(0.3)
@@ -203,7 +203,7 @@ See `rag-and-vector-stores.md`.
 - `AgentBuilder::tool_server_handle(handle)` — build over a pre-existing shared registry instead of the builder's own (`AgentBuilder<WithToolServerHandle>`).
 
 ```rust
-let agent = rig_agent::AgentBuilder::new(openai.completion(openai::GPT_5_2))
+let agent = riglite::AgentBuilder::new(openai.completion(openai::GPT_5_2))
     .preamble("You are a tool-using assistant.")
     .tool(calculator)
     .dynamic_tool(worker_tool)
@@ -216,7 +216,7 @@ See `tools.md`.
 ### Steering tool use with `ToolChoice`
 
 ```rust
-use rig_core::message::ToolChoice;
+use riglite::message::ToolChoice;
 
 let agent = AgentBuilder::new(model)
     .preamble("You are a calculator. Always compute with tools.")
@@ -289,7 +289,7 @@ let response = chat_agent.chat("Hello!", &mut previous_messages).await?;
 ```rust
 use rig_memory::MemoryStore;
 
-let agent = rig_agent::AgentBuilder::new(model)
+let agent = riglite::AgentBuilder::new(model)
     .preamble("You are a helpful assistant.")
     .memory(MemoryStore::default())
     .conversation("user-42")
@@ -344,7 +344,7 @@ let forecast = agent
 ```
 
 - `TypedOutput<T>` is the output marker (`TypedRun<T> = AgentRunner<TypedOutput<T>>`), `TypedPromptResponse<T>` the response; `completion_calls()` / `requests()` read the accepted attempt's calls.
-- `Extractor<T>` / `ExtractorBuilder<T>` (`rig_agent::extractor`) is the same machinery with everything fixed for one job — see `structured-output.md`.
+- `Extractor<T>` / `ExtractorBuilder<T>` (`riglite::extractor`) is the same machinery with everything fixed for one job — see `structured-output.md`.
 
 ## Additional parameters
 

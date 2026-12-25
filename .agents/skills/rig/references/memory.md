@@ -2,7 +2,7 @@
 
 Memory is an agent's ability to retain and reuse information from earlier in a conversation (and across conversations). Without it, every prompt starts from scratch. Rig gives you both ends of the spectrum — attach a store and history is loaded/appended for you, or own the `Vec<Message>` yourself and decide exactly what the model sees.
 
-Official docs: https://rig.rs/docs/concepts/memory · API: https://docs.rs/rig-memory/latest/rig_memory/ — **changed in 0.45**: `rig_core::memory` is gone. Conversations over time live in the **`rig-memory` crate** (sessions, compaction, stores), over the `rig_core::conversation` model; `AgentBuilder::memory` takes a **store**, not a `ConversationMemory` trait object.
+Official docs: https://rig.rs/docs/concepts/memory · API: `vendor/riglite/src/memory/` — **since upstream 0.45** the old `ConversationMemory` trait object is gone: conversations over time live in the **`riglite::memory` module** (sessions, compaction, stores) over the `riglite::conversation` model, and `AgentBuilder::memory` takes a **store**.
 
 > **Migrating from 0.44:** `ConversationMemory` / `InMemoryConversationMemory` / `MessageFilter` / `DemotionHook` / `Compactor` / `MemoryError` / `MemoryAppend` no longer exist. `AgentBuilder::memory(impl rig_memory::AsyncStore)` + `AgentBuilder::conversation(log)` replaces them: a *log name* (a `&str`) replaces `ConversationId`, `rig_memory::MemoryStore` replaces `InMemoryConversationMemory`, `rig_memory::DirStore` (feature `fs`) is the durable file store, `recent::{Recent, LastMessages, TokenBudget, view}` replaces `MessageFilter`, and `CompactionPolicy`/`apply_summary`/`undo_summary` replace `Compactor`. `PromptResponse::memory_append` is gone too — the writer owns persistence.
 
@@ -15,7 +15,7 @@ Two layers:
 Give the agent a memory backend + conversation id and Rig loads stored history before each prompt and appends the committed turn (the prompt, the assistant response, and tool-call/result pairs) after the run succeeds:
 
 ```rust
-use rig_agent::AgentBuilder;
+use riglite::AgentBuilder;
 use rig_memory::MemoryStore;
 
 let agent = AgentBuilder::new(model)
@@ -40,7 +40,7 @@ Rules:
 
 | Piece | Where | What it is |
 |-------|-------|-----------|
-| `Conversation` | `rig_core::conversation` | the one conversation model rig shares: entries with stable ids, edits as `Change`s, `TurnRecord`s kept as asides, and `pairing` of tool calls with their results |
+| `Conversation` | `riglite::conversation` | the one conversation model rig shares: entries with stable ids, edits as `Change`s, `TurnRecord`s kept as asides, and `pairing` of tool calls with their results |
 | `Files` / `Store` / `AsyncStore` | `rig_memory::{Files, Store, AsyncStore}` | where a session is kept: `Files` by name, `Store` also holds each log with a length-checked append (a stale write is `LogWriteError::Changed`), `AsyncStore` the same storage reached asynchronously (a database, an object store, IndexedDB) |
 | `MemoryStore` / `DirStore` / `PluginFiles` | `rig_memory` | in-process store; `DirStore` = one directory per session (`feature = "fs"`); `PluginFiles` for a host's own named files |
 | `Session` / `SavedAgent` | `rig_memory::{Session, SavedAgent}` | a session as its logs left it: agents in start order with their `Conversation`, the session's saved values, and what reading it repaired (`repairs`) |
@@ -92,7 +92,7 @@ For managed forgetting of a whole conversation, `rig_memory` ships the compactio
 Own the history yourself for custom storage/shaping. History is a `Vec<Message>` (message content is a plain `Vec<T>` — `OneOrMany` was removed):
 
 ```rust
-use rig_core::message::{AssistantContent, AssistantMessage, Message, Text, UserContent};
+use riglite::message::{AssistantContent, AssistantMessage, Message, Text, UserContent};
 
 let mut conversation_history: Vec<Message> = Vec::new();
 conversation_history.push(Message::User {
@@ -114,11 +114,11 @@ history.push(Message::assistant("A systems programming language..."));
 > **`.history(..)` on a runner does not append** the new user message or response to the history you pass (and it bypasses memory). Record the new turn yourself — the messages the run committed arrive on `PromptResponse::messages()`, a `Vec<Message>` (no longer an `Option`). (`chat(prompt, &mut history)` is the exception — it **does** append the committed turn, including tool calls, so don't push messages again.)
 
 ```rust
-use rig_agent::AgentBuilder;
-use rig_core::message::Message;
+use riglite::AgentBuilder;
+use riglite::message::Message;
 
 async fn call_agent_with_chat_history(
-    model: rig_core::DynModel<rig_core::operation::Completion>,
+    model: riglite::DynModel<riglite::operation::Completion>,
     prompt: &str,
     history: &mut Vec<Message>,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -141,12 +141,12 @@ Interactive REPL example: https://rig.rs/docs/guides/cli_chatbot
 Once hand-managed history grows past a threshold, ask the model for a summary and start a fresh history seeded with it:
 
 ```rust
-use rig_core::completion::{CompletionRequest, Message};
-use rig_core::driver::DynModel;
-use rig_core::message::{AssistantContent, UserContent};
+use riglite::completion::{CompletionRequest, Message};
+use riglite::driver::DynModel;
+use riglite::message::{AssistantContent, UserContent};
 
 async fn compact_history(
-    model: DynModel<rig_core::operation::Completion>,
+    model: DynModel<riglite::operation::Completion>,
     history: &[Message],
 ) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
     let transcript = history
@@ -183,4 +183,4 @@ Bounded history keeps a single conversation healthy; many apps need memory survi
 - **User observations / profile** — persistent facts about the user (preferences, location, communication style). Keep separate from conversation history; update incrementally; re-verify before use.
 - **Grounded facts** — objectively verifiable data pulled from external sources during a session (retrieved docs, computed results, API responses), stored with source + timestamp.
 
-The mechanics are the same for all three: after a significant exchange, use an `Extractor` (see `structured-output.md`) or a plain prompt to distill the relevant info, then persist it. When a new conversation starts, retrieve the most relevant items and add them to the system prompt or opening messages. For semantic retrieval, use a vector store (see `rag-and-vector-stores.md`), and keep the distilled facts there rather than in the session log — `rig-memory` keeps the conversation, not a fact store.
+The mechanics are the same for all three: after a significant exchange, use an `Extractor` (see `structured-output.md`) or a plain prompt to distill the relevant info, then persist it. When a new conversation starts, retrieve the most relevant items and add them to the system prompt or opening messages. For semantic retrieval, use a vector store (see `rag-and-vector-stores.md`), and keep the distilled facts there rather than in the session log — `riglite::memory` keeps the conversation, not a fact store.

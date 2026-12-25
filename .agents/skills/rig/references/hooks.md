@@ -2,7 +2,7 @@
 
 Hooks let your code observe and steer the agent loop while `AgentRunner` drives the model and tool IO. Use them for logging, metrics, audit trails, approval flows, guardrails, request shaping, invalid-tool-call recovery, and streaming UI integration.
 
-Official docs: https://rig.rs/docs/concepts/hooks (the surface below is read from the crate sources: `rig-agent-0.46.0/src/agent/hook.rs`, `src/run/policy.rs`, `src/run/patch.rs` — the docs site may lag).
+Official docs: https://rig.rs/docs/concepts/hooks (the surface below is read from the crate sources: `vendor/riglite/src/agent/hook.rs`, `src/run/policy.rs`, `src/run/patch.rs` — the docs site may lag).
 
 A hook implements the `AgentHook` trait — a set of **typed methods, one per boundary**, each returning an event-specific action. Model calls and tool dispatches are *effects* on the run's bus, so the tool-call/tool-result boundaries are `on_dispatch` (before) / `on_outcome` (after); there is no `on_tool_call`/`on_tool_result`, and no `ToolResultAction`. Hooks live on the `AgentRunner` (driver) layer — the lower-level `AgentRun` state machine stays sans-IO. `AgentHook` is not generic over a model.
 
@@ -17,7 +17,7 @@ let response = agent
     .await?;
 
 // Every run from an agent (default hooks — appended on top of runner hooks):
-let agent = rig_agent::AgentBuilder::new(my_model)
+let agent = riglite::AgentBuilder::new(my_model)
     .add_hook(ToolAudit)
     .build();
 ```
@@ -27,7 +27,7 @@ let agent = rig_agent::AgentBuilder::new(my_model)
 ## A minimal hook
 
 ```rust
-use rig_agent::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
+use riglite::agent::{AgentHook, HookContext, OutcomeAction, OutcomeEvent};
 
 struct ToolAudit;
 
@@ -122,17 +122,17 @@ A returned action an event cannot honor terminates the run with a diagnostic —
 | `DispatchEvent<'a>` | `id: EffectId`, `kind: &EffectKind` (after earlier patches), `turn: usize`, `call_id: Option<&CallId>`, `context: Option<&ToolContext>`; helpers `tool_name()/tool_args()/tool_context()/completion_request()` |
 | `OutcomeEvent<'a>` | `id: EffectId`, `kind: &EffectKind`, `outcome: &Result<Outcome, ErrorReport>` (after earlier replacements), `turn: usize`, `call_id: Option<&CallId>`, `context: Option<&ToolContext>`; helpers `tool_result()/tool_name()/tool_args()/tool_context()/completion()` |
 
-`call_id`/`context` are `Some(..)` for a model-emitted tool call and `None` for completion, memory and retrieval effects. `Part` is `rig_core::streaming::Part`; read a streaming call's partial argument JSON with `rig_core::streaming::parse_partial_arguments(event.aggregated)`.
+`call_id`/`context` are `Some(..)` for a model-emitted tool call and `None` for completion, memory and retrieval effects. `Part` is `riglite::streaming::Part`; read a streaming call's partial argument JSON with `riglite::streaming::parse_partial_arguments(event.aggregated)`.
 
 ## Request patches
 
 `CompletionCallAction::Patch(RequestPatch)` shapes one turn without mutating the agent — phased agents: force a search on turn 1, lower temperature for a critical step, shrink the advertised tool list, swap the history for a trimmed one:
 
 ```rust
-use rig_agent::agent::{
+use riglite::agent::{
     AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, RequestPatch
 };
-use rig_core::message::{ToolChoice, ToolName};
+use riglite::message::{ToolChoice, ToolName};
 
 struct ForceSearchFirst;
 
@@ -173,7 +173,7 @@ If you narrow `active_tools`, make sure any `tool_choice` still names an adverti
 ## Guardrails and approvals (dispatch boundaries)
 
 ```rust
-use rig_agent::agent::{AgentHook, DispatchAction, DispatchEvent, HookContext};
+use riglite::agent::{AgentHook, DispatchAction, DispatchEvent, HookContext};
 
 struct TransferPolicy { max_auto_transfer: u64 }
 
@@ -214,12 +214,12 @@ This is a guardrail, not a security boundary. Enforce real authorization inside 
 
 `InvalidToolCallAction` is `Fail | Retry { feedback } | Repair { tool_name } | Skip { reason } | Stop { reason }` and is **`#[non_exhaustive]`** — match it with a `_ =>` arm. `None` from every hook defers to the run policy. Two paths:
 
-**Unknown / disallowed name.** `Fail` fails the run with `PromptError::UnknownToolCall { tool_name, available_tools, allowed_tools, chat_history }`; `Retry { feedback }` appends the rejected turn plus corrective feedback and re-asks while `max_invalid_tool_call_retries` remains (default `0`; each retry also consumes the total model-call budget, and an exhausted budget fails as `UnknownToolCall`); `Repair { tool_name }` renames the call and revalidates the name against the turn's allowed tools (a disallowed name fails as `UnknownToolCall`); `Skip { reason }` answers with a synthetic skipped result without executing and is **rejected under `ToolChoice::None`**; `Stop { reason }` cancels the run. In a `HookStack` the **first `Some(..)` wins** and later hooks are not called. If every hook returns `None`, the run's `UnhandledInvalidToolCall` policy applies — `Fail` (default) or `Ignore`, which drops the call and continues the turn without suppressing sibling calls or response hooks. Set it with `AgentRunner::unhandled_invalid_tool_call(rig_agent::run::UnhandledInvalidToolCall::{Fail, Ignore})` (`run` only; `agent` does not re-export it) or `RunSpec.unhandled_invalid_tool_call`; a resumed run keeps the policy it persisted.
+**Unknown / disallowed name.** `Fail` fails the run with `PromptError::UnknownToolCall { tool_name, available_tools, allowed_tools, chat_history }`; `Retry { feedback }` appends the rejected turn plus corrective feedback and re-asks while `max_invalid_tool_call_retries` remains (default `0`; each retry also consumes the total model-call budget, and an exhausted budget fails as `UnknownToolCall`); `Repair { tool_name }` renames the call and revalidates the name against the turn's allowed tools (a disallowed name fails as `UnknownToolCall`); `Skip { reason }` answers with a synthetic skipped result without executing and is **rejected under `ToolChoice::None`**; `Stop { reason }` cancels the run. In a `HookStack` the **first `Some(..)` wins** and later hooks are not called. If every hook returns `None`, the run's `UnhandledInvalidToolCall` policy applies — `Fail` (default) or `Ignore`, which drops the call and continues the turn without suppressing sibling calls or response hooks. Set it with `AgentRunner::unhandled_invalid_tool_call(riglite::run::UnhandledInvalidToolCall::{Fail, Ignore})` (`run` only; `agent` does not re-export it) or `RunSpec.unhandled_invalid_tool_call`; a resumed run keeps the policy it persisted.
 
-**Malformed arguments** (**new in 0.44:** the call is offered to this hook and always answered with a tool result). The call is offered **in the tool step, after its turn committed**: `None` answers with `rig_core::tool::feedback::invalid_arguments_feedback(name, raw)` (**moved in 0.45**; `rig_core::transcript` is gone), `Retry { feedback }` with its feedback, `Skip { reason }` with `ToolResult::skipped(reason)`, `Stop { reason }` cancels the run, and `Fail` **or** `Repair { .. }` fails the run naming the tool and the parse error (renaming cannot fix arguments). Consecutive malformed calls are bounded by `AgentRunner::max_consecutive_malformed_tool_calls(impl Into<Option<usize>>)` (`RunSpec.max_consecutive_malformed_tool_calls`; `None`, the default, sets no limit): the counter increments per tool step that answers a malformed call and resets when a step's calls all parse — past the limit the run fails. `UnhandledInvalidToolCall` never applies to malformed arguments.
+**Malformed arguments** (**new in 0.44:** the call is offered to this hook and always answered with a tool result). The call is offered **in the tool step, after its turn committed**: `None` answers with `riglite::tool::feedback::invalid_arguments_feedback(name, raw)` (**moved in 0.45**; `riglite::transcript` is gone), `Retry { feedback }` with its feedback, `Skip { reason }` with `ToolResult::skipped(reason)`, `Stop { reason }` cancels the run, and `Fail` **or** `Repair { .. }` fails the run naming the tool and the parse error (renaming cannot fix arguments). Consecutive malformed calls are bounded by `AgentRunner::max_consecutive_malformed_tool_calls(impl Into<Option<usize>>)` (`RunSpec.max_consecutive_malformed_tool_calls`; `None`, the default, sets no limit): the counter increments per tool step that answers a malformed call and resets when a step's calls all parse — past the limit the run fails. `UnhandledInvalidToolCall` never applies to malformed arguments.
 
 ```rust
-use rig_agent::agent::{
+use riglite::agent::{
     AgentHook, HookContext, InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason,
 };
 
@@ -288,7 +288,7 @@ The default `observes` is `!matches!(kind, EmbedDispatch | RerankDispatch | Memo
 - `impl AgentHook for ()` answers `false` for every kind (a stack of only `()` observes nothing).
 
 ```rust
-use rig_agent::agent::{AgentHook, StepEventKind};
+use riglite::agent::{AgentHook, StepEventKind};
 
 struct ToolOnlyHook;
 
@@ -310,7 +310,7 @@ The delta events fire only on the streaming surface (`run()` never emits them); 
 - **`Scratchpad`** — typed run-scoped storage, `Clone + Default` sharing in-process state: `insert<T>(value) -> Option<T>`, `get<T>() -> Option<T>`, `contains<T>() -> bool`, `remove<T>() -> Option<T>`, `update<T, R>(impl FnOnce(&mut T) -> R) -> R` — where `T: Clone + Send + Sync + 'static`, plus `Default` for `update`. Entries are never serialized and are not rewound when a run is forked, so use `append_entry` for state that must travel with the run.
 - **`RunEntry`** — `{ kind: String, turn: usize, value: serde_json::Value }`, stored verbatim, excluded from provider requests, flushed into the run at step boundaries (not a disk write). Entries appended during `on_run_settled` stay local. The persisted envelope is `RUN_FORMAT = 2`; an unknown key or another format is refused on load.
 - **`RunHandle<'ctx, F: Family>`** — `dispatch(F::Request)`, `key() -> &HandlerKey`, `descriptor() -> HandlerDescriptor`, `is_closed() -> bool`; on `family::Retrieve` also `top_n<T: DeserializeOwned>(VectorSearchRequest<Filter<Value>>) -> bus::Retrieval<T>`; on `family::Completion` also `call(CompletionRequest) -> bus::Completion` and `label() -> ModelRef`. It borrows the context (`PhantomData<&'ctx HookContext>`): not `'static`, not storable, not spawnable. A request future it returns may outlive the view but only runs while the run's driver serves; dropping it cancels that dispatch.
-- **`RunId`** — process-local counter id (`rig_core::id`), serde-transparent, `RunId::new()` / `RunId::from_raw(u64) -> Option<Self>`; one per run.
+- **`RunId`** — process-local counter id (`riglite::id`), serde-transparent, `RunId::new()` / `RunId::from_raw(u64) -> Option<Self>`; one per run.
 - **`HookStack`** — `new()`, `with(hook)`, `push(hook)`, `names() -> Vec<String>`, `len()`, `is_empty()`; `Clone + Default`, and it implements `AgentHook` itself.
 
 ## Non-exhaustive enums
@@ -328,6 +328,6 @@ The delta events fire only on the streaming surface (`run()` never emits them); 
 
 ## Project boundary (shuvarie)
 
-- Hooks live in `shuvarie-llm`: `crates/llm/src/tool.rs` (`FileChangeHook`) implements `on_outcome` — imported as `rig_agent::agent::hook::{HookContext, OutcomeEvent}` plus `rig_agent::agent::{AgentHook, OutcomeAction}` — reading `event.tool_result()/call_id/tool_name/tool_context()`, using `ToolResult::is_error()` and returning `OutcomeAction::Proceed`.
+- Hooks live in `shuvarie-llm`: `crates/llm/src/tool.rs` (`FileChangeHook`) implements `on_outcome` — imported as `riglite::agent::hook::{HookContext, OutcomeEvent}` plus `riglite::agent::{AgentHook, OutcomeAction}` — reading `event.tool_result()/call_id/tool_name/tool_context()`, using `ToolResult::is_error()` and returning `OutcomeAction::Proceed`.
 - `crates/llm/src/context_hook.rs` (`ContextHook` / `ContextBudget`) uses `on_completion_call` with `CompletionCallAction::Patch(RequestPatch::new().history(..))`, `on_outcome` with `OutcomeAction::rewrite_tool_result(..)`, and narrows `observes` to `StepEventKind::ToolDispatch` (its completion-call hook is not dispatch-gated, so nothing else is lost).
-- Both import paths — `rig_agent::agent::hook::{..}` and the `rig_agent::agent::{..}` re-exports (`AgentHook`, `HookContext`, `StepEventKind`, `RequestPatch`, `RunEntry`, …) — exist unchanged in 0.44. `UnhandledInvalidToolCall` is only at `rig_agent::run`.
+- Both import paths — `riglite::agent::hook::{..}` and the `riglite::agent::{..}` re-exports (`AgentHook`, `HookContext`, `StepEventKind`, `RequestPatch`, `RunEntry`, …) — exist unchanged in 0.44. `UnhandledInvalidToolCall` is only at `riglite::run`.

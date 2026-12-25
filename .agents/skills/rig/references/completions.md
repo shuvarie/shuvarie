@@ -2,7 +2,7 @@
 
 Completions are the layer beneath agents: the call to send a single request to a language model and handle what comes back. There are no completion *traits* — a model is a concrete `Model<Wire, Transport>` value (or a `DynModel<Op>` handle) and the response types are portable. One-line prompting lives on the **agent** (`agent.prompt(..)`); full request control is building a `CompletionRequest` and calling the model.
 
-Official docs: https://rig.rs/docs/concepts/completion · API: https://docs.rs/rig-core/latest/rig_core/completion/index.html (0.46: `rig-core-0.46.0/src/completion/`)
+Official docs: https://rig.rs/docs/concepts/completion · API: `vendor/riglite/src/completion/` (0.46: `vendor/riglite/src/completion/`)
 
 > Not in 0.44: the `Prompt`/`Chat`/`TypedPrompt` traits, the `CompletionModel` trait and `CompletionRequestBuilder`; `Sealed<Reasoning>` (an assistant reasoning block is plain `Reasoning { text, redacted, native }`); `ProviderError::MalformedToolInput` and `ProviderError::DuplicateCallId` (malformed arguments are kept on `ToolFunction::invalid_arguments`, a duplicate call id gets one rig issues); `ToolChoice::Specific { names }` (the field is now `function_names: Vec<ToolName>`).
 
@@ -10,7 +10,7 @@ Official docs: https://rig.rs/docs/concepts/completion · API: https://docs.rs/r
 
 | You want… | Use |
 |-----------|-----|
-| a text answer through the agent loop | `agent.prompt("...").await` → `PromptResponse` (`rig_agent`; `.await` folds the run) |
+| a text answer through the agent loop | `agent.prompt("...").await` → `PromptResponse` (`riglite`; `.await` folds the run) |
 | a conversation that carries caller-owned history | `agent.chat(prompt, &mut history).await` (appends committed turns) or `.prompt(..).history(h)` + `PromptResponse.messages` |
 | a typed struct instead of a string | `agent.prompt_typed::<T>(..).await?.output` or `ExtractorBuilder` (see `structured-output.md`) |
 | tokens as they arrive | `agent.prompt(..).stream()` (see `streaming.md`) |
@@ -19,11 +19,11 @@ Official docs: https://rig.rs/docs/concepts/completion · API: https://docs.rs/r
 ## The model layer
 
 ```rust
-use rig_core::completion::{CompletionRequest, CompletionResponse};
-use rig_core::driver::{DynModel, Model};
-use rig_core::operation::Completion;
-use rig_core::providers::openai::{self, OpenAI, wire::OpenAiWire};
-use rig_core::streaming::CompletionStream;
+use riglite::completion::{CompletionRequest, CompletionResponse};
+use riglite::driver::{DynModel, Model};
+use riglite::operation::Completion;
+use riglite::providers::openai::{self, OpenAI, wire::OpenAiWire};
+use riglite::streaming::CompletionStream;
 
 let openai = OpenAI::from_env()?;                     // or openai::OpenAIConfig::from_env()?.connect(http)
 let model: Model<OpenAiWire> = openai.completion(openai::GPT_5_2); // the dialect's default route
@@ -345,7 +345,7 @@ pub struct ToolResult {
 ## Streaming
 
 ```rust
-pub type CompletionStream = Streamed<Completion>;                       // rig_core::streaming
+pub type CompletionStream = Streamed<Completion>;                       // riglite::streaming
 pub enum StreamEvent {                                                  // serde tag "event"
     Start { part: Part, kind: PartKind, name: Option<ToolName> },       // a call opens once its tool is named
     Text { part: Part, text: String },
@@ -388,7 +388,7 @@ pub enum ProviderError {                     // #[non_exhaustive], Clone; one va
 - Response accessors: `provider_response()`, `provider_response_body()`, `provider_response_json()`, `provider_response_status()`, `provider_request_id()`, `provider_response_headers()` (`Retry-After`), plus `with_provider_request_id/status/code/headers/transient` to enrich a preserved reply.
 - `ErrorReport` is the serde-able wire form: `kind: ErrorKind`, `retryable: bool`, `message: String`, `code: Option<String>`, `http_status: Option<u16>`, `refusal: bool`, `source_chain: Vec<String>`, `request_id: Option<String>`, `provider_response: Option<ProviderResponseError>`, with `new(kind, message)`, `with_retryable/with_code/with_http_status/with_request_id`, `refused()`, `is_retryable()` and the same provider-response accessors. `ErrorKind` (snake-case `code()`) is `Http | Json | Url | Request | Response | Provider | ProviderResponse | Tool(ToolErrorKind) | MemoryBackend | MemoryPolicy | Internal | Cancelled | Timeout | BusClosed | HandlerUnavailable | Divergence | Denied | Other`.
 - `EncodeError` is what `Wire::encode` returns: a transparent `ProviderError` that converts only into `Request`/`UnsupportedOption` (both `ErrorKind::Request`), with `EncodeError::request(..)`, `EncodeError::unsupported(UnsupportedOption)` and `unsupported_option()`. That is the error that carries `additional_params` shape failures, `OptionsError`s and refused generation options — before anything is sent.
-- Runtime prompt failures wrap into `rig_agent::completion::PromptError` (`#[non_exhaustive]`): `Provider(ProviderError)`, `Report(ErrorReport)`, `Memory(MemoryError)`, `MaxTurns { max_turns, chat_history, prompt }`, `Cancelled { chat_history, reason }`, `UnknownToolCall { tool_name, available_tools, allowed_tools, chat_history }`; typed-output paths add `rig_agent::completion::StructuredOutputError { Prompt(PromptError), Deserialization { output, error }, EmptyResponse }`. See https://rig.rs/docs/concepts/error_handling for transient-vs-fatal handling and retry.
+- Runtime prompt failures wrap into `riglite::completion::PromptError` (`#[non_exhaustive]`): `Provider(ProviderError)`, `Report(ErrorReport)`, `Memory(MemoryError)`, `MaxTurns { max_turns, chat_history, prompt }`, `Cancelled { chat_history, reason }`, `UnknownToolCall { tool_name, available_tools, allowed_tools, chat_history }`; typed-output paths add `riglite::completion::StructuredOutputError { Prompt(PromptError), Deserialization { output, error }, EmptyResponse }`. See https://rig.rs/docs/concepts/error_handling for transient-vs-fatal handling and retry.
 
 ## Catalog (what a completion caller needs)
 
@@ -400,4 +400,4 @@ The built-in catalog is model facts keyed by provider and model id; a request co
 
 ## Project boundary (shuvarie)
 
-`shuvarie-llm` exposes its own async completion/streaming API and maps `ProviderError`/`PromptError` into `LlmError::Provider`/`LlmError::Model` (thiserror). The root binary never imports `rig_core`'s completion types directly; `crates/llm/src/retry.rs` matches `PromptError::Provider(ProviderError::Http | ProviderError::Provider)` into its own `ConnectionFailure` and classifies context-length rejections (`is_context_length_error`).
+`shuvarie-llm` exposes its own async completion/streaming API and maps `ProviderError`/`PromptError` into `LlmError::Provider`/`LlmError::Model` (thiserror). The root binary never imports `riglite`'s completion types directly; `crates/llm/src/retry.rs` matches `PromptError::Provider(ProviderError::Http | ProviderError::Provider)` into its own `ConnectionFailure` and classifies context-length rejections (`is_context_length_error`).

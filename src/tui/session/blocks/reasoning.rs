@@ -228,6 +228,10 @@ mod tests {
 
     #[test]
     fn expanded_big_body_renders_sliced_and_matches_materialized() {
+        // The comparison holds fg/bg colors, which come from the process-wide
+        // palette: another test swapping it mid-test would change one render
+        // and not the other.
+        let _guard = crate::tui::theme::lock_for_tests();
         let mut block = ReasoningBlock::finished(body(300), 1_000);
         block.toggle();
         let width = 80u16;

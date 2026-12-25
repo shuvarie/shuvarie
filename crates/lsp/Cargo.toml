@@ -8,6 +8,10 @@ repository.workspace = true
 keywords.workspace = true
 categories = ["development-tools", "text-editors"]
 
+# The helper server lives under `examples/` but is declared as a `[[bin]]`
+# below; auto-discovery would build it twice.
+autoexamples = false
+
 [dependencies]
 async-lsp = { version = "0.2", default-features = false, features = ["omni-trait", "client-monitor", "tracing"] }
 serde.workspace = true
@@ -18,3 +22,21 @@ tower = "0.5"
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Enables `test-util` for this package's own test builds, which is what the
+# helper binary below is gated on.
+[dev-dependencies.shuvarie-lsp]
+path = "."
+features = ["test-util"]
+
+[features]
+# Gates the `fake-lsp-server` helper binary the end-to-end tests spawn, so no
+# published build ships it.
+test-util = []
+
+# The stdio server `tests/e2e.rs` spawns. `cargo test` builds it and passes
+# its path as `CARGO_BIN_EXE_fake-lsp-server`.
+[[bin]]
+name = "fake-lsp-server"
+path = "examples/fake-lsp-server.rs"
+required-features = ["test-util"]

@@ -40,6 +40,11 @@ yaml_serde.workspace = true
 base64.workspace = true
 chrono.workspace = true
 
+[features]
+# Compiles the manual harnesses that need a real external tool (the GPG
+# loopback smoke test); off so a normal test run does not carry them.
+smoke = []
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

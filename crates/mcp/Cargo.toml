@@ -8,6 +8,10 @@ repository.workspace = true
 keywords.workspace = true
 categories = ["api-bindings", "development-tools"]
 
+# The helper server lives under `examples/` but is declared as a `[[bin]]`
+# below; auto-discovery would build it twice.
+autoexamples = false
+
 [dependencies]
 http.workspace = true
 rmcp = { workspace = true, features = [
@@ -27,3 +31,17 @@ test-util = ["rmcp/server", "rmcp/transport-io"]
 
 [dev-dependencies]
 rmcp = { workspace = true, features = ["server", "transport-io"] }
+
+# Enables `test-util` for this package's own test builds, which is what the
+# helper binary below is gated on.
+[dev-dependencies.shuvarie-mcp]
+path = "."
+features = ["test-util"]
+
+# The stdio test server `tests/stdio.rs` spawns. Gated on `test-util` so no
+# published build ships it; `cargo test` builds it and passes its path as
+# `CARGO_BIN_EXE_mcp-test-server`.
+[[bin]]
+name = "mcp-test-server"
+path = "examples/mcp-test-server.rs"
+required-features = ["test-util"]

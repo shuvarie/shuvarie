@@ -1,5 +1,8 @@
 # Compaction: from splice-and-summarize to budgeted checkpoints
 
+> File references in this document are module-level. Line numbers drift
+> and were dropped; grep the module for the symbol named beside them.
+
 Today our compaction is one operation: walk back from the newest message until
 `keep_recent_tokens` is met, floor the tail at four messages, serialize the head,
 have a model summarize it, then **rewrite the message tree** — append a
@@ -15,22 +18,22 @@ own and can be reverted on its own.
 
 | # | Behaviour | Evidence | Consequence |
 | --- | --- | --- | --- |
-| 1 | Tail is a flat `keep_recent_tokens` (default 20 000) | `crates/config/src/lib.rs:792`, `crates/core/src/compaction.rs:87` | 3 % of a 600 k window, 44 % of a 65 k one. A rounding error on large models, most of the budget on small ones |
-| 2 | No ceiling on the kept tail, no share invariant | `compaction.rs:103-124` | A small-history overflow keeps 4 messages and summarizes 3: the checkpoint replaces less than it keeps |
-| 3 | Cut is chosen by token walk + message-count floor, not by turns | `compaction.rs:93`, `MIN_TAIL_MESSAGES = 4` | The kept tail routinely starts mid-turn: the model resumes on an assistant reply whose user request is already summarized |
-| 4 | Summarizer request is unbudgeted | `compaction.rs:314-328` (`context_budget: None`, no `max_turns`/token cap) | A summarizer on a nearly-full session is rejected for being too long — the failure compaction exists to prevent |
-| 5 | Region is sent whole | `core_task.rs:2727` | Providers that truncate rather than reject silently write a checkpoint that never saw most of what it replaced |
-| 6 | Compaction rewrites the tree | `core_task.rs:2735-2749` | No undo, no preview, no way back to the exact text; the only recovery is navigating a branch, and the model gets no pointer |
-| 7 | Summary carries no machine-readable provenance | `append_summary` (`crates/db/src/store.rs:768`) | Counts and "what was replaced" exist only as prose the next summarizer re-summarizes |
-| 8 | Stale tool output is only capped, never pruned | `crates/llm/src/context_policy.rs:126`, `tool_output_max_chars: 16_000` | Every result is truncated to 16 k chars forever; nothing reclaims the ones that stopped mattering |
-| 9 | Token measure is `chars/4` over text plus tool records | `crates/llm/src/context_policy.rs:36`, `compaction.rs:106` | No framing cost per call/result, no image cost, no measured system-prompt/tool overhead |
-| 10 | `riglite`'s `TrimPlan` silently drops the oldest messages when stubbing is not enough | `vendor/riglite/src/context/trim.rs:65` | A second, unreported rewrite path that the tree does not record and no event surfaces — **fixed in P5**: `Budget::allow_drop(false)` stops the run instead |
+| 1 | Tail is a flat `keep_recent_tokens` (default 20 000) | `crates/config/src/`, `crates/core/src/compaction.rs` | 3 % of a 600 k window, 44 % of a 65 k one. A rounding error on large models, most of the budget on small ones |
+| 2 | No ceiling on the kept tail, no share invariant | `compaction.rs` | A small-history overflow keeps 4 messages and summarizes 3: the checkpoint replaces less than it keeps |
+| 3 | Cut is chosen by token walk + message-count floor, not by turns | `compaction.rs`, `MIN_TAIL_MESSAGES = 4` | The kept tail routinely starts mid-turn: the model resumes on an assistant reply whose user request is already summarized |
+| 4 | Summarizer request is unbudgeted | `compaction.rs` (`context_budget: None`, no `max_turns`/token cap) | A summarizer on a nearly-full session is rejected for being too long — the failure compaction exists to prevent |
+| 5 | Region is sent whole | `core_task/` | Providers that truncate rather than reject silently write a checkpoint that never saw most of what it replaced |
+| 6 | Compaction rewrites the tree | `core_task/` | No undo, no preview, no way back to the exact text; the only recovery is navigating a branch, and the model gets no pointer |
+| 7 | Summary carries no machine-readable provenance | `append_summary` (`crates/db/src/store/`) | Counts and "what was replaced" exist only as prose the next summarizer re-summarizes |
+| 8 | Stale tool output is only capped, never pruned | `crates/llm/src/context_policy.rs`, `tool_output_max_chars: 16_000` | Every result is truncated to 16 k chars forever; nothing reclaims the ones that stopped mattering |
+| 9 | Token measure is `chars/4` over text plus tool records | `crates/llm/src/context_policy.rs`, `compaction.rs` | No framing cost per call/result, no image cost, no measured system-prompt/tool overhead |
+| 10 | `riglite`'s `TrimPlan` silently drops the oldest messages when stubbing is not enough | `vendor/riglite/src/context/trim.rs` | A second, unreported rewrite path that the tree does not record and no event surfaces — **fixed in P5**: `Budget::allow_drop(false)` stops the run instead |
 
 What already works and should not be touched: measured trigger from
-`last_usage` (`core_task.rs:3171`), the reactive overflow path with
-`MAX_OVERFLOW_RETRIES` and turn replay (`core_task.rs:1892`, `4499-4560`), the
+`last_usage` (`core_task/`), the reactive overflow path with
+`MAX_OVERFLOW_RETRIES` and turn replay (`core_task/`, `4499-4560`), the
 `<read-files>`/`<modified-files>` ground truth derived from tool records
-(`compaction.rs:218`), and `/compact <instruction>` focus (`compaction.rs:48`).
+(`compaction.rs`), and `/compact <instruction>` focus (`compaction.rs`).
 
 ## The seven rules
 
@@ -86,12 +89,12 @@ returns no matches. It already provides:
 
 | What | Where | Gap against Crush |
 | --- | --- | --- |
-| `cut_at` — token walk that never splits a call from its result | `compaction.rs:184` | No turn boundary, ceiling, share, or split-turn reporting |
-| `keep_recent` = `min(20 000, input_limit / 4)` | `compaction.rs:403` | A flat floor, not a share of the window |
-| `Summarizer::request` — region sizing, `AFTER_OVERFLOW`, snippets | `compaction.rs:1086` | `summary_tokens: 32 000` is 4× the useful cap; reserve is a constant |
-| `ClearToolOutputs` — placeholder for stale tool output | `compaction.rs:1333` | No protected turns/tools, no batching, drops error text |
-| `SummaryState` + `TrackArgument` — tracked tool arguments carried across compactions | `compaction.rs:39`, `:126` | — |
-| `apply_summary` / `undo_summary` / `Compacted` | `compaction.rs:577` | Coupled to `Conversation`'s log, not our message tree |
+| `cut_at` — token walk that never splits a call from its result | `compaction.rs` | No turn boundary, ceiling, share, or split-turn reporting |
+| `keep_recent` = `min(20 000, input_limit / 4)` | `compaction.rs` | A flat floor, not a share of the window |
+| `Summarizer::request` — region sizing, `AFTER_OVERFLOW`, snippets | `compaction.rs` | `summary_tokens: 32 000` is 4× the useful cap; reserve is a constant |
+| `ClearToolOutputs` — placeholder for stale tool output | `compaction.rs` | No protected turns/tools, no batching, drops error text |
+| `SummaryState` + `TrackArgument` — tracked tool arguments carried across compactions | `compaction.rs` | — |
+| `apply_summary` / `undo_summary` / `Compacted` | `compaction.rs` | Coupled to `Conversation`'s log, not our message tree |
 
 So P0 and P2 below belong **in the fork**, not in a new `crates/llm` module, and
 P5 and the tracked-file lists of P3 should reuse what is there rather than
@@ -135,7 +138,7 @@ Still to do in shuvarie: re-export from `crates/llm` and use it — see P1.
   and an unknown window never stops. The old test subtracted the preamble as
   well as the reserve, double-counting a system prompt the measured usage
   already includes; that is gone.
-- `context_budget()` (`core_task.rs`) sizes `reserved` from `reserve(window, 0)`
+- `context_budget()` (`core_task/`) sizes `reserved` from `reserve(window, 0)`
   unless configured, and the tail from `tail_budget(window, configured)` — never
   a bare `0` into `Budget::tail`, which means "keep nothing" there.
 - `compaction::summarize` takes `CompactionLimits { keep_recent_tokens, window }`:
@@ -382,7 +385,7 @@ Settled along the way:
 
 - **Tests no longer write into the data directory.** The spill root comes from
   `context.transcript-dir`, and every test config points it at its own scratch
-  directory (`empty_config` in `crates/core/tests/core_task.rs`); the integration
+  directory (`empty_config` in `crates/core/tests/core_task/`); the integration
   test asserts the region landed there.
 - **A repeated compaction resumes from the previous checkpoint.** The resume point
   is passed into `select_plan` rather than inferred from a `summary` row, because a

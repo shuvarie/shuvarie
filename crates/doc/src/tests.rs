@@ -565,47 +565,6 @@ fn synthetic_pdf(pages: &[&str]) -> Vec<u8> {
     bytes
 }
 
-/// Opt-in smoke harness for files produced by REAL office tools (pandoc,
-/// LibreOffice). Usage: generate files under /tmp/docsmoke, then run
-/// `cargo test -p shuvarie-doc --lib -- --ignored smokes_real_tool_output`.
-#[test]
-#[ignore]
-fn smokes_real_tool_output() {
-    let dir = std::path::PathBuf::from("/tmp/docsmoke");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        eprintln!("skip: {dir:?} missing");
-        return;
-    };
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let path = entry.path();
-        if path.extension().is_none() {
-            continue;
-        }
-        let bytes = std::fs::read(&path).unwrap();
-        let extension = path.extension().and_then(std::ffi::OsStr::to_str);
-        let Some(format) = detect(&bytes, extension) else {
-            println!(
-                "=== {} skipped (no signature and unsupported extension) ===",
-                path.display()
-            );
-            continue;
-        };
-        match to_markdown(format, &bytes) {
-            Ok(markdown) => {
-                assert!(
-                    !markdown.trim().is_empty(),
-                    "{}: empty result",
-                    path.display()
-                );
-                let mut head = markdown.lines().take(14).collect::<Vec<_>>().join("\n");
-                head.truncate(600);
-                println!("=== {} ({format:?}) ===\n{head}", path.display());
-            }
-            Err(error) => panic!("{}: {error}", path.display()),
-        }
-    }
-}
-
 #[test]
 fn all_scan_pages_report_needs_ocr() {
     let bytes = synthetic_pdf(&[""]);

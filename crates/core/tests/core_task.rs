@@ -3985,79 +3985,80 @@ async fn a_retried_turn_carries_the_interrupted_reply() {
             }
         }
     }
-    let bodies = bodies.lock().expect("request sink poisoned");
-    let chats: Vec<&str> = bodies
-        .iter()
-        .map(String::as_str)
-        .filter(|body| body.contains("\"messages\""))
-        .collect();
-    assert!(
-        saw_retry,
-        "the failed attempt must schedule a turn retry: {seen:?} chat requests: {chats:?}"
-    );
-    assert!(finished, "the retried attempt must finish the turn");
-    assert!(
-        !reloaded_pane,
-        "a retry must keep the pane's in-flight turn (no session reload): {seen:?}"
-    );
-    assert_eq!(
-        done_text, "HALFWAY-THROUGH-THE-TASKthe finished reply",
-        "the retry finishes the interrupted reply as one uninterrupted-looking reply: the \
-         partial is re-sent as an assistant prefill, so the continuation is byte-continuous \
-         and nothing (no cue, no separator) is inserted between the two halves"
-    );
-    assert_eq!(
-        chats.len(),
-        2,
-        "the interrupted attempt and its retry: {chats:?}"
-    );
-    assert!(
-        !chats[0].contains("HALFWAY-THROUGH-THE-TASK"),
-        "the interrupted attempt could not have known its own reply: {}",
-        chats[0]
-    );
-    assert!(
-        chats[1].contains("carry out the task"),
-        "the retried request still carries the turn's prompt: {}",
-        chats[1]
-    );
-    assert!(
-        chats[1].contains("HALFWAY-THROUGH-THE-TASK"),
-        "the retried request must carry the interrupted reply instead of replaying \
-         the turn from its prompt: {}",
-        chats[1]
-    );
-    // The retried request is the conversation itself: it ends on the model's
-    // own partial reply, re-sent as an assistant prefill, so the model just
-    // carries on writing it.
-    let retried_body: serde_json::Value =
-        serde_json::from_str(chats[1]).expect("the retried request is JSON");
-    let messages = retried_body["messages"]
-        .as_array()
-        .expect("the request carries messages");
-    let last = messages.last().expect("the request carries the turn");
-    assert_eq!(
-        last["role"], "assistant",
-        "the request ends on the model's own turn"
-    );
-    assert_eq!(last["content"], "HALFWAY-THROUGH-THE-TASK");
-    // Nothing in the retried request may tell the model that anything went
-    // wrong: the resume appends no cue and no repeated prompt.
-    let retried = chats[1].to_lowercase();
-    for cue in [
-        "cut off",
-        "connection failure",
-        "connection reset",
-        "previous attempt",
-        "continue from",
-    ] {
+    {
+        let bodies = bodies.lock().expect("request sink poisoned");
+        let chats: Vec<&str> = bodies
+            .iter()
+            .map(String::as_str)
+            .filter(|body| body.contains("\"messages\""))
+            .collect();
         assert!(
-            !retried.contains(cue),
-            "the retried request must not mention the interruption (`{cue}`): {}",
+            saw_retry,
+            "the failed attempt must schedule a turn retry: {seen:?} chat requests: {chats:?}"
+        );
+        assert!(finished, "the retried attempt must finish the turn");
+        assert!(
+            !reloaded_pane,
+            "a retry must keep the pane's in-flight turn (no session reload): {seen:?}"
+        );
+        assert_eq!(
+            done_text, "HALFWAY-THROUGH-THE-TASKthe finished reply",
+            "the retry finishes the interrupted reply as one uninterrupted-looking reply: the \
+             partial is re-sent as an assistant prefill, so the continuation is byte-continuous \
+             and nothing (no cue, no separator) is inserted between the two halves"
+        );
+        assert_eq!(
+            chats.len(),
+            2,
+            "the interrupted attempt and its retry: {chats:?}"
+        );
+        assert!(
+            !chats[0].contains("HALFWAY-THROUGH-THE-TASK"),
+            "the interrupted attempt could not have known its own reply: {}",
+            chats[0]
+        );
+        assert!(
+            chats[1].contains("carry out the task"),
+            "the retried request still carries the turn's prompt: {}",
             chats[1]
         );
+        assert!(
+            chats[1].contains("HALFWAY-THROUGH-THE-TASK"),
+            "the retried request must carry the interrupted reply instead of replaying \
+             the turn from its prompt: {}",
+            chats[1]
+        );
+        // The retried request is the conversation itself: it ends on the model's
+        // own partial reply, re-sent as an assistant prefill, so the model just
+        // carries on writing it.
+        let retried_body: serde_json::Value =
+            serde_json::from_str(chats[1]).expect("the retried request is JSON");
+        let messages = retried_body["messages"]
+            .as_array()
+            .expect("the request carries messages");
+        let last = messages.last().expect("the request carries the turn");
+        assert_eq!(
+            last["role"], "assistant",
+            "the request ends on the model's own turn"
+        );
+        assert_eq!(last["content"], "HALFWAY-THROUGH-THE-TASK");
+        // Nothing in the retried request may tell the model that anything went
+        // wrong: the resume appends no cue and no repeated prompt.
+        let retried = chats[1].to_lowercase();
+        for cue in [
+            "cut off",
+            "connection failure",
+            "connection reset",
+            "previous attempt",
+            "continue from",
+        ] {
+            assert!(
+                !retried.contains(cue),
+                "the retried request must not mention the interruption (`{cue}`): {}",
+                chats[1]
+            );
+        }
     }
-    drop(bodies);
 
     drop(cmd_tx);
     let _ = handle.await;
