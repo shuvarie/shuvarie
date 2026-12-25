@@ -42,9 +42,12 @@ pub enum StreamItem {
         call_id: String,
     },
     /// The main agent called the `subagent` tool: a spawn opened. `instruction`
-    /// is what the main agent asked for; `call_id` is the spawn's identity
-    /// (every inner activity item of the run carries it as `parent`).
+    /// is what the main agent asked for, `title` the short label it gave the
+    /// spawn for the UI (empty when the model left it out); `call_id` is the
+    /// spawn's identity (every inner activity item of the run carries it as
+    /// `parent`).
     SubagentStart {
+        title: String,
         instruction: String,
         call_id: String,
     },

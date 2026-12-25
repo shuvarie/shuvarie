@@ -380,6 +380,7 @@ fn commit_done_keeps_running_subagent_and_its_inner_tool() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::SubagentStarted {
+        title: "Find it".into(),
         instruction: "find it".into(),
         call_id: Some("w1".into()),
         waiting: false,
@@ -435,6 +436,7 @@ fn late_tool_finished_finishes_committed_block() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::SubagentStarted {
+        title: "Find it".into(),
         instruction: "find it".into(),
         call_id: Some("w1".into()),
         waiting: false,
@@ -585,6 +587,7 @@ fn a_late_promotion_rebuilds_the_committed_turn() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::SubagentStarted {
+        title: "Map it".into(),
         instruction: "map it".into(),
         call_id: Some("w1".into()),
         waiting: true,
@@ -3945,6 +3948,7 @@ fn subagent_inner_activity_stays_inside_its_block() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::SubagentStarted {
+        title: "Look around".into(),
         instruction: "look around".into(),
         call_id: Some("call-1".into()),
         waiting: false,
@@ -4013,6 +4017,7 @@ fn expanding_a_subagent_opens_the_drawer_and_esc_closes_it() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::SubagentStarted {
+        title: "Look around".into(),
         instruction: "look around".into(),
         call_id: Some("call-1".into()),
         waiting: false,
@@ -4063,7 +4068,8 @@ fn reloaded_subagent_record_is_one_block_with_its_transcript() {
     session.push_assistant("done");
     session.tool_records.push(ToolRecord {
         name: shuvarie_llm::SUBAGENT_TOOL_NAME.into(),
-        args_json: serde_json::json!({ "instruction": "look around" }).to_string(),
+        args_json: serde_json::json!({ "title": "Look around", "instruction": "look around" })
+            .to_string(),
         output: "summary".into(),
         stderr: String::new(),
         ok: true,
@@ -4109,6 +4115,11 @@ fn reloaded_subagent_record_is_one_block_with_its_transcript() {
         .expect("a subagent block");
     assert_eq!(subagent.status(), SubagentStatus::Ok);
     assert_eq!(subagent.inner_len(), 2);
+    assert_eq!(
+        subagent.title(),
+        "Look around",
+        "the record keeps the title"
+    );
 }
 
 /// Clicking a subagent block's header row opens the drawer holding the
@@ -4123,6 +4134,7 @@ fn click_on_a_subagent_block_opens_the_drawer() {
         attachments: Vec::new(),
     });
     chat.update(ChatMessage::SubagentStarted {
+        title: "Look around".into(),
         instruction: "look around".into(),
         call_id: Some("call-1".into()),
         waiting: false,

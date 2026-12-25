@@ -335,15 +335,17 @@ pub(super) fn map_agent_stream(
             let call_id = tool_call.id.clone();
             tool_names.insert(call_id.clone(), name.clone());
             if has_subagent && name == crate::agent::SUBAGENT_TOOL_NAME {
-                let instruction = tool_call
-                    .function
-                    .arguments_value()
-                    .get("instruction")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                let args = tool_call.function.arguments_value();
+                let text_arg = |key: &str| {
+                    args.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                };
                 Some(StreamItem::SubagentStart {
-                    instruction,
+                    title: text_arg("title"),
+                    instruction: text_arg("instruction"),
                     call_id: call_id.to_string(),
                 })
             } else {

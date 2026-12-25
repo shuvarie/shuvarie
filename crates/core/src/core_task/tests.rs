@@ -1166,6 +1166,7 @@ fn main_tool_result(name: &str, call_id: &str) -> StreamItem {
 /// A `subagent` spawn opened by the main agent under `call_id`.
 fn subagent_start(call_id: &str) -> StreamItem {
     StreamItem::SubagentStart {
+        title: "Look around".into(),
         instruction: "look around".into(),
         call_id: call_id.into(),
     }
@@ -3699,6 +3700,11 @@ async fn a_cut_worker_call_is_persisted_as_killed() {
         "the record keeps the call's arguments: {}",
         call.args_json
     );
+    assert!(
+        call.args_json.contains("Look around"),
+        "the record keeps the spawn's title too: {}",
+        call.args_json
+    );
 }
 
 #[tokio::test]
@@ -4418,6 +4424,7 @@ async fn side_question_stream_maps_tools_and_subagents() {
             call_id: "c1".into(),
         },
         StreamItem::SubagentStart {
+            title: "Check".into(),
             instruction: "check".into(),
             call_id: "s1".into(),
         },
@@ -4481,8 +4488,8 @@ async fn side_question_stream_maps_tools_and_subagents() {
     ));
     assert!(matches!(
         iter.next(),
-        Some(SideQuestionEvent::SubagentStarted { instruction, call_id, waiting: false })
-            if instruction == "check" && call_id == "s1"
+        Some(SideQuestionEvent::SubagentStarted { title, instruction, call_id, waiting: false })
+            if title == "Check" && instruction == "check" && call_id == "s1"
     ));
     assert!(matches!(
         iter.next(),

@@ -172,11 +172,13 @@ pub(super) async fn stream_side_question_to_events(
                 }
             }
             shuvarie_llm::StreamItem::SubagentStart {
+                title,
                 instruction,
                 call_id,
             } => {
                 let started = std::time::Instant::now();
-                let args_json = serde_json::json!({ "instruction": instruction }).to_string();
+                let args_json =
+                    serde_json::json!({ "title": title, "instruction": instruction }).to_string();
                 pending_subagents.insert(call_id.clone(), PendingSubagent { args_json, started });
                 let waiting = !tool_gate.start(
                     ToolBatch::Manager,
@@ -190,6 +192,7 @@ pub(super) async fn stream_side_question_to_events(
                     .send(Event::SideQuestion {
                         id,
                         event: SideQuestionEvent::SubagentStarted {
+                            title,
                             instruction,
                             call_id,
                             waiting,
@@ -902,6 +905,7 @@ pub(super) async fn stream_stream_to_events(
                 };
             }
             shuvarie_llm::StreamItem::SubagentStart {
+                title,
                 instruction,
                 call_id,
             } => {
@@ -909,7 +913,8 @@ pub(super) async fn stream_stream_to_events(
                 // agent's own batch (so it queues against the same concurrency
                 // budget) and its inner chat is tracked under its call id.
                 let started = std::time::Instant::now();
-                let args_json = serde_json::json!({ "instruction": instruction }).to_string();
+                let args_json =
+                    serde_json::json!({ "title": title, "instruction": instruction }).to_string();
                 ensure_assistant_row(
                     &mut assistant_message_id,
                     &mut assistant_seq,
@@ -943,6 +948,7 @@ pub(super) async fn stream_stream_to_events(
                 pending_subagents.insert(call_id.clone(), PendingSubagent { args_json, started });
                 let _ = event_tx
                     .send(Event::SubagentStarted {
+                        title,
                         instruction,
                         call_id,
                         waiting,

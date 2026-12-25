@@ -238,11 +238,13 @@ impl SideQuestionPanel {
                 });
             }
             SideQuestionEvent::SubagentStarted {
+                title,
                 instruction,
                 call_id,
                 waiting,
             } => {
                 self.chat.update(ChatMessage::SubagentStarted {
+                    title,
                     instruction,
                     call_id: Some(call_id),
                     waiting,

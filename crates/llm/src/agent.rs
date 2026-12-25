@@ -34,10 +34,10 @@ fn local_spawn_id() -> String {
 }
 
 /// The generic subagent tool: one dynamic tool the main agent calls with a
-/// self-contained instruction, whatever the purpose. Each call runs a nested
-/// agent with the subagent preamble and a fresh conversation, streams its
-/// inner activity (text, reasoning, tool calls) to the main turn's merged
-/// stream under the spawning call's id, and returns the subagent's final
+/// self-contained instruction and a short title, whatever the purpose. Each
+/// call runs a nested agent with the subagent preamble and a fresh conversation,
+/// streams its inner activity (text, reasoning, tool calls) to the main turn's
+/// merged stream under the spawning call's id, and returns the subagent's final
 /// report as the tool result.
 ///
 /// The tool declares itself `Unbounded` to rig, so several spawns in one
@@ -168,6 +168,12 @@ impl Tool for SubagentTool {
         json!({
             "type": "object",
             "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "A short title for the spawn (a few words, no trailing punctuation) \
+                        naming what it is for: the UI shows it in place of the instruction on the \
+                        subagent's row and drawer. E.g. 'Find the config loader'."
+                },
                 "instruction": {
                     "type": "string",
                     "description": "The complete, self-contained instruction for the subagent: what to do, \
@@ -175,7 +181,7 @@ impl Tool for SubagentTool {
                         see this conversation and does not remember any other subagent run."
                 }
             },
-            "required": ["instruction"]
+            "required": ["instruction", "title"]
         })
     }
 
@@ -306,7 +312,8 @@ mod tests {
     }
 
     /// The whole interface is a required `instruction`; an empty one is
-    /// refused before any roster or request is built.
+    /// refused before any roster or request is built. `title` is declared
+    /// required to the model but stays optional at runtime.
     #[tokio::test]
     async fn call_requires_an_instruction() {
         let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -327,7 +334,17 @@ mod tests {
             "no roster is built for a refused call"
         );
         let params = tool.parameters();
-        assert_eq!(params["required"], json!(["instruction"]));
+        assert_eq!(params["required"], json!(["instruction", "title"]));
+        // A missing title is not a refusal: the spawn still runs, and the UI
+        // falls back to the instruction's first line for its row.
+        let err = tool
+            .call(
+                &mut ToolContext::new(),
+                json!({ "instruction": "look around" }),
+            )
+            .await
+            .expect_err("no completion model on this provider");
+        assert!(err.to_string().contains("embeddings"), "{err}");
     }
 
     /// Wrapped as a dynamic tool (the way the main run registers it) the

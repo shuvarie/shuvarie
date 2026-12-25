@@ -400,6 +400,9 @@ pub enum ChatMessage {
     /// activity (text, reasoning, tool calls) carries the spawn's call id as
     /// its `parent`.
     SubagentStarted {
+        /// The short title the main agent gave the spawn, shown on its block
+        /// row in place of the instruction (empty when the model left it out).
+        title: String,
         instruction: String,
         call_id: Option<String>,
         /// The spawn is queued behind the batch's concurrency limit, like a
@@ -1247,6 +1250,7 @@ impl Chat {
                 }
             }
             ChatMessage::SubagentStarted {
+                title,
                 instruction,
                 call_id,
                 waiting,
@@ -1256,6 +1260,7 @@ impl Chat {
                 let turn = in_flight.get_or_insert_with(|| TurnData::new(Role::Assistant));
                 turn.push_block(Block::Subagent(Box::new(SubagentBlock::new(
                     instruction,
+                    title,
                     call_id.unwrap_or_default(),
                     waiting,
                 ))));
@@ -3811,8 +3816,7 @@ fn evict_turns(
     }
 }
 
-/// The drawer's border title: the subagent's state and a preview of its
-/// instruction.
+/// The drawer's border title: the subagent's state and its title.
 fn drawer_title(subagent: &SubagentBlock) -> String {
     let status = match subagent.status() {
         SubagentStatus::Waiting => "queued",
@@ -3821,7 +3825,7 @@ fn drawer_title(subagent: &SubagentBlock) -> String {
         SubagentStatus::Failed => "failed",
         SubagentStatus::Killed => "killed",
     };
-    format!(" subagent · {status} · {} ", subagent.instruction_preview())
+    format!(" subagent · {status} · {} ", subagent.title())
 }
 
 /// Rebuild the turns of a stored session: user/system messages become their

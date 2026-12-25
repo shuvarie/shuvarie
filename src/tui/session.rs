@@ -120,8 +120,7 @@ pub enum FocusMessage {
     ToggleFocused,
 }
 
-/// A one-line, width-bounded preview of a subagent instruction for the status
-/// row.
+/// A one-line, width-bounded preview of a subagent title for the status row.
 fn preview(text: &str) -> String {
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= 40 {
@@ -2160,13 +2159,19 @@ impl SessionScreen {
                 self.retry = None;
             }
             ChatMessage::SubagentStarted {
+                title,
                 instruction,
                 waiting,
                 ..
             } => {
                 self.busy_kind = BusyKind::Tool;
                 if !waiting {
-                    self.status = Some(format!("Spawning subagent: {}", preview(instruction)));
+                    let label = if title.trim().is_empty() {
+                        instruction.as_str()
+                    } else {
+                        title.as_str()
+                    };
+                    self.status = Some(format!("Spawning subagent: {}", preview(label)));
                 }
                 self.retry = None;
             }

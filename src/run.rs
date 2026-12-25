@@ -73,12 +73,18 @@ pub async fn run_cli(args: RunArgs, mut core: CoreHandle) -> color_eyre::Result<
                 );
             }
             Event::SubagentStarted {
+                title,
                 instruction,
                 waiting,
                 ..
             } => {
                 let suffix = if waiting { ", queued" } else { "" };
-                let preview: String = instruction.split_whitespace().collect::<Vec<_>>().join(" ");
+                let label = if title.trim().is_empty() {
+                    instruction
+                } else {
+                    title
+                };
+                let preview: String = label.split_whitespace().collect::<Vec<_>>().join(" ");
                 let preview: String = preview.chars().take(60).collect();
                 eprintln!("  ◆ subagent ({preview}{suffix})");
             }

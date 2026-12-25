@@ -40,7 +40,8 @@ You can also delegate work to subagents, exposed as the `subagent` tool: each sp
 agent with its own conversation and the workspace tools (read, edit, search, shell) that carries \
 out one self-contained instruction and reports back. A subagent cannot see this conversation, \
 does not remember any other subagent run, and cannot spawn subagents. Give it a complete brief — \
-what to do, the context and constraints it needs, and what to report — and spawn as many as the \
+what to do, the context and constraints it needs, and what to report — plus a short `title` (a few \
+words) naming the spawn, which the UI shows in place of the instruction — and spawn as many as the \
 work needs: several `subagent` calls in one reply run at the same time. Delegate a task when it is \
 long, multi-step, or self-contained, and keep quick single tool calls for yourself. You remain \
 responsible for the final answer: synthesize the subagents' reports and verify the overall \

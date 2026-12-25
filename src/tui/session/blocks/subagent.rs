@@ -25,15 +25,17 @@ pub enum SubagentStatus {
 }
 
 /// One subagent spawn on the main chat: a single borderless header row (like a
-/// reasoning block) naming the instruction, with the subagent's own chat —
+/// reasoning block) naming the spawn's title, with the subagent's own chat —
 /// reasoning, text, tool calls — kept inside and shown in the right-hand
 /// drawer when expanded (Ctrl+O, Enter on a focused block, or a click).
 pub struct SubagentBlock {
     /// The brief the main agent wrote for the subagent, rendered at the top of
     /// the drawer.
     instruction: TextBlock,
-    /// The instruction's first line, kept for the one-row header preview.
-    preview: String,
+    /// The short title the main agent gave the spawn, shown on the header row
+    /// and the drawer's border. Falls back to the instruction's first line when
+    /// the model left the title out (or the record predates it).
+    title: String,
     /// The id of the main agent's call that spawned this subagent: every inner
     /// activity item carries it as its parent.
     call_id: String,
@@ -107,12 +109,17 @@ pub enum SubagentMessage {
 
 impl SubagentBlock {
     /// A spawn that just opened: running, or queued behind its batch.
-    pub fn new(instruction: impl Into<String>, call_id: String, queued: bool) -> Self {
+    pub fn new(
+        instruction: impl Into<String>,
+        title: impl Into<String>,
+        call_id: String,
+        queued: bool,
+    ) -> Self {
         let instruction = instruction.into();
-        let preview = first_line(&instruction);
+        let title = header_title(&title.into(), &instruction);
         Self {
             instruction: TextBlock::new(instruction),
-            preview,
+            title,
             call_id,
             status: if queued {
                 SubagentStatus::Waiting
@@ -129,15 +136,15 @@ impl SubagentBlock {
     /// A spawn rebuilt from storage: its status, duration, and inner chat
     /// from the persisted transcript.
     pub fn from_record(record: &ToolRecord) -> Self {
-        let instruction = serde_json::from_str::<serde_json::Value>(&record.args_json)
-            .ok()
-            .and_then(|args| {
-                args.get("instruction")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| record.args_json.clone());
-        let preview = first_line(&instruction);
+        let args = serde_json::from_str::<serde_json::Value>(&record.args_json).ok();
+        let str_arg = |key: &str| {
+            args.as_ref()
+                .and_then(|args| args.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let instruction = str_arg("instruction").unwrap_or_else(|| record.args_json.clone());
+        let title = header_title(&str_arg("title").unwrap_or_default(), &instruction);
         let status = if record.killed {
             SubagentStatus::Killed
         } else if record.ok {
@@ -148,7 +155,7 @@ impl SubagentBlock {
         let chat = inner_blocks(&record.transcript);
         Self {
             instruction: TextBlock::new(instruction),
-            preview,
+            title,
             call_id: String::new(),
             status,
             started_at: None,
@@ -163,8 +170,10 @@ impl SubagentBlock {
         &self.call_id
     }
 
-    pub fn instruction_preview(&self) -> &str {
-        &self.preview
+    /// The short label the spawn shows on the main chat and the drawer's
+    /// border: its title, or the instruction's first line when it has none.
+    pub fn title(&self) -> &str {
+        &self.title
     }
 
     pub fn status(&self) -> SubagentStatus {
@@ -400,8 +409,8 @@ impl SubagentBlock {
         };
         let used = 2 + "subagent".len() + tail.len();
         let avail = inner_w.saturating_sub(used);
-        if avail > 0 && !self.preview.is_empty() {
-            let preview = shuvarie_types::text::truncate_display(&self.preview, avail);
+        if avail > 0 && !self.title.is_empty() {
+            let preview = shuvarie_types::text::truncate_display(&self.title, avail);
             spans.push(Span::raw(format!(" {preview}")).fg(theme::text_muted()));
         }
         spans.push(Span::raw(tail).fg(theme::text_muted()).italic());
@@ -515,8 +524,19 @@ fn with_inner_tool(
     }
 }
 
+/// The title the header row shows: the spawn's own title collapsed to one
+/// line, or the instruction's first line when the model left the title out.
+fn header_title(title: &str, instruction: &str) -> String {
+    let flat = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        first_line(instruction)
+    } else {
+        flat
+    }
+}
+
 /// The instruction's first non-empty line, collapsed and trimmed for the
-/// header preview.
+/// header fallback.
 fn first_line(text: &str) -> String {
     let line = text
         .lines()
@@ -575,11 +595,15 @@ mod tests {
     }
 
     /// The main-chat block is one borderless row: a diamond spinner while it
-    /// runs, the instruction preview, and no background — like a thinking
-    /// block.
+    /// runs, the spawn's title, and no background — like a thinking block.
     #[test]
     fn header_is_one_borderless_row_with_a_diamond_spinner() {
-        let block = SubagentBlock::new("map the parser, then report", "call-1".into(), false);
+        let block = SubagentBlock::new(
+            "map the parser, then report",
+            "Map the parser",
+            "call-1".into(),
+            false,
+        );
         let segments = block.view(80);
         assert_eq!(segments.len(), 1);
         assert!(
@@ -592,8 +616,12 @@ mod tests {
         let header = &rows[1];
         assert!(header.contains("subagent"), "header: {header}");
         assert!(
-            header.contains("map the parser, then report"),
-            "preview: {header}"
+            header.contains("Map the parser"),
+            "the title stands in for the instruction: {header}"
+        );
+        assert!(
+            !header.contains("map the parser, then report"),
+            "the instruction itself stays in the drawer: {header}"
         );
         assert!(
             ["◇", "◈", "◆"].iter().any(|d| header.starts_with(d)),
@@ -602,11 +630,24 @@ mod tests {
         assert_eq!(block.est().deco_rows, 1 + 2 * u32::from(BLOCK_PADDING.1));
     }
 
+    /// A spawn without a title (an older record, or a model that left it out)
+    /// falls back to the instruction's first line for its row.
+    #[test]
+    fn header_falls_back_to_the_instructions_first_line() {
+        let block = SubagentBlock::new(
+            "  find the config loader\n\nand report the flags ",
+            "  ",
+            "call-1".into(),
+            false,
+        );
+        assert_eq!(block.title(), "find the config loader");
+    }
+
     /// A queued spawn holds the still hollow diamond; its promotion starts the
     /// spinning diamond.
     #[test]
     fn queued_spawn_holds_the_hollow_diamond_until_promoted() {
-        let mut block = SubagentBlock::new("look around", "call-1".into(), true);
+        let mut block = SubagentBlock::new("look around", "Look around", "call-1".into(), true);
         assert_eq!(block.status(), SubagentStatus::Waiting);
         assert!(!block.is_running());
         let queued_header = {
@@ -625,7 +666,7 @@ mod tests {
     /// duration, and marks the outcome.
     #[test]
     fn finished_header_shows_diamond_duration_and_outcome() {
-        let mut ok = SubagentBlock::new("look around", "call-1".into(), false);
+        let mut ok = SubagentBlock::new("look around", "Look around", "call-1".into(), false);
         ok.update(SubagentMessage::Finish {
             ok: true,
             duration_ms: 12_400,
@@ -637,7 +678,7 @@ mod tests {
         assert!(r[1].contains("12.4s"), "{:?}", r[1]);
         assert!(r[1].contains('▸'), "opens the drawer: {:?}", r[1]);
 
-        let mut failed = SubagentBlock::new("look around", "call-2".into(), false);
+        let mut failed = SubagentBlock::new("look around", "Look around", "call-2".into(), false);
         failed.update(SubagentMessage::Finish {
             ok: false,
             duration_ms: 500,
@@ -647,7 +688,7 @@ mod tests {
             !failed.update(SubagentMessage::Kill),
             "a finished spawn stays finished"
         );
-        let mut killed = SubagentBlock::new("look around", "call-3".into(), false);
+        let mut killed = SubagentBlock::new("look around", "Look around", "call-3".into(), false);
         killed.update(SubagentMessage::Kill);
         assert_eq!(killed.status(), SubagentStatus::Killed);
         assert!(!killed.update(SubagentMessage::Finish {
@@ -660,7 +701,12 @@ mod tests {
     /// subagent's own text, reasoning and tool calls interleaved in order.
     #[test]
     fn drawer_shows_the_instruction_and_the_inner_chat() {
-        let mut block = SubagentBlock::new("FIND the bug in parser.rs", "call-1".into(), false);
+        let mut block = SubagentBlock::new(
+            "FIND the bug in parser.rs",
+            "Find the bug",
+            "call-1".into(),
+            false,
+        );
         block.update(SubagentMessage::Reasoning("thinking it over".into()));
         block.update(SubagentMessage::Text("looking now".into()));
         block.update(SubagentMessage::ToolStarted {
@@ -704,7 +750,7 @@ mod tests {
     /// still be running.
     #[test]
     fn finishing_kills_running_inner_tools() {
-        let mut block = SubagentBlock::new("run it", "call-1".into(), false);
+        let mut block = SubagentBlock::new("run it", "Run it", "call-1".into(), false);
         block.update(SubagentMessage::ToolStarted {
             name: "run_shell".into(),
             args: r#"{"command":"cargo test"}"#.into(),
@@ -727,7 +773,11 @@ mod tests {
     fn from_record_rebuilds_the_block_and_its_chat() {
         let record = ToolRecord {
             name: "subagent".into(),
-            args_json: serde_json::json!({ "instruction": "map the repo" }).to_string(),
+            args_json: serde_json::json!({
+                "title": "Map the repo",
+                "instruction": "map the repo",
+            })
+            .to_string(),
             output: "summary".into(),
             stderr: String::new(),
             ok: true,
@@ -761,7 +811,7 @@ mod tests {
         };
         let block = SubagentBlock::from_record(&record);
         assert_eq!(block.status(), SubagentStatus::Ok);
-        assert_eq!(block.instruction_preview(), "map the repo");
+        assert_eq!(block.title(), "Map the repo");
         assert_eq!(block.inner_len(), 3, "reasoning + tool + text");
         let text = drawer_text(&block, 70);
         assert!(text.contains("map the repo"), "{text}");
@@ -779,5 +829,29 @@ mod tests {
         let killed = SubagentBlock::from_record(&killed_record);
         assert_eq!(killed.status(), SubagentStatus::Killed);
         assert!(!killed.is_active());
+    }
+
+    /// A record written before `title` existed reloads with the instruction's
+    /// first line standing in for it.
+    #[test]
+    fn from_record_without_a_title_falls_back_to_the_instruction() {
+        let record = ToolRecord {
+            name: "subagent".into(),
+            args_json: serde_json::json!({ "instruction": "map the repo\nin detail" }).to_string(),
+            output: "summary".into(),
+            stderr: String::new(),
+            ok: true,
+            killed: false,
+            worker: None,
+            message_id: 3,
+            message_seq: 1,
+            file_change: None,
+            original_content: None,
+            new_content: None,
+            duration_ms: 1_000,
+            transcript: Vec::new(),
+        };
+        let block = SubagentBlock::from_record(&record);
+        assert_eq!(block.title(), "map the repo");
     }
 }

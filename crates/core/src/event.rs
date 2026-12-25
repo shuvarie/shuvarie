@@ -144,12 +144,15 @@ pub enum Event {
         duration_ms: u64,
     },
     /// The main agent called the `subagent` tool: a spawn opened and the chat
-    /// shows its block. `call_id` is the spawn's identity — its inner activity
+    /// shows its block. `title` is the short label the main agent gave the
+    /// spawn (empty when it left one out: consumers fall back to the
+    /// instruction's first line). `call_id` is the spawn's identity — its inner activity
     /// ([`Event::SubagentText`], [`Event::SubagentReasoning`], and the
     /// [`Event::ToolStarted`] / [`Event::ToolFinished`] items carrying
     /// `parent: Some(call_id)`) is grouped onto it, and [`Event::SubagentFinished`]
     /// closes it.
     SubagentStarted {
+        title: String,
         instruction: String,
         call_id: String,
         /// The spawned call is queued behind the batch's tool-concurrency
@@ -585,6 +588,7 @@ pub enum SideQuestionEvent {
         waiting_for: String,
     },
     SubagentStarted {
+        title: String,
         instruction: String,
         call_id: String,
         waiting: bool,

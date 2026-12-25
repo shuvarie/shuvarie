@@ -1856,11 +1856,13 @@ impl App {
                 },
             ))),
             CoreEvent::SubagentStarted {
+                title,
                 instruction,
                 call_id,
                 waiting,
             } => Some(AppMessage::Session(SessionMessage::Chat(
                 ChatMessage::SubagentStarted {
+                    title,
                     instruction,
                     call_id: Some(call_id),
                     waiting,

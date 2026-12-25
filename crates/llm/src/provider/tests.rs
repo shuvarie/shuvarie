@@ -171,6 +171,7 @@ async fn merge_streams_emits_worker_items_even_when_main_pending() {
     let (worker_tx, worker_rx) = tokio::sync::mpsc::channel(8);
     let mut merged = merge_streams(pending_stream(), vec![worker_rx]);
     let item = StreamItem::SubagentStart {
+        title: "run the tests".into(),
         instruction: "run the tests".into(),
         call_id: "w3".into(),
     };
@@ -597,7 +598,7 @@ mod early_tool_results {
     }
 
     /// The main agent calling the `subagent` tool maps to `SubagentStart`
-    /// (carrying the instruction, keyed by the spawning call's id) and its
+    /// (carrying the title and instruction, keyed by the spawning call's id) and its
     /// result surfaces as a regular `ToolResult` of the `subagent` tool.
     #[tokio::test]
     async fn subagent_tool_call_maps_to_subagent_start() {
@@ -606,7 +607,7 @@ mod early_tool_results {
                 MockStreamEvent::tool_call(
                     "call-sub",
                     crate::agent::SUBAGENT_TOOL_NAME,
-                    json!({ "instruction": "look around" }),
+                    json!({ "title": "Look around", "instruction": "look around" }),
                 ),
                 MockStreamEvent::final_response_with_default_usage(),
             ],
@@ -628,13 +629,21 @@ mod early_tool_results {
             .iter()
             .find_map(|item| match item {
                 StreamItem::SubagentStart {
+                    title,
                     instruction,
                     call_id,
-                } => Some((instruction.clone(), call_id.clone())),
+                } => Some((title.clone(), instruction.clone(), call_id.clone())),
                 _ => None,
             })
             .expect("a SubagentStart item");
-        assert_eq!(start, ("look around".to_string(), "call-sub".to_string()));
+        assert_eq!(
+            start,
+            (
+                "Look around".to_string(),
+                "look around".to_string(),
+                "call-sub".to_string(),
+            )
+        );
         assert!(
             !items
                 .iter()

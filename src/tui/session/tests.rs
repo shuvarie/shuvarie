@@ -2680,6 +2680,7 @@ fn search_tooltip_paints_over_the_history_top_right() {
 fn subagent_drawer_opens_swallows_keys_and_closes_on_escape() {
     let mut screen = SessionScreen::new();
     screen.update(SessionMessage::Chat(ChatMessage::SubagentStarted {
+        title: "Map the parser".into(),
         instruction: "map the parser".into(),
         call_id: Some("call-1".into()),
         waiting: false,
@@ -2713,6 +2714,10 @@ fn subagent_drawer_opens_swallows_keys_and_closes_on_escape() {
     assert!(
         drawer_text.contains("subagent · done"),
         "drawer title visible: {drawer_text:?}"
+    );
+    assert!(
+        drawer_text.contains("Map the parser"),
+        "the drawer's border names the spawn by its title: {drawer_text:?}"
     );
     let (inner_row, inner_text) = find_row(&buf, "found the parser");
     assert!(
@@ -2768,6 +2773,7 @@ fn subagent_drawer_opens_swallows_keys_and_closes_on_escape() {
 fn clicking_the_dimmed_strip_closes_the_subagent_drawer() {
     let mut screen = SessionScreen::new();
     screen.update(SessionMessage::Chat(ChatMessage::SubagentStarted {
+        title: "Map the parser".into(),
         instruction: "map the parser".into(),
         call_id: Some("call-1".into()),
         waiting: false,
@@ -2837,6 +2843,7 @@ fn clicking_the_dimmed_strip_closes_the_subagent_drawer() {
 fn ctrl_o_opens_the_subagent_drawer() {
     let mut screen = SessionScreen::new();
     screen.update(SessionMessage::Chat(ChatMessage::SubagentStarted {
+        title: "Map the parser".into(),
         instruction: "map the parser".into(),
         call_id: Some("call-1".into()),
         waiting: false,

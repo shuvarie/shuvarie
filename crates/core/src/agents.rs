@@ -27,8 +27,8 @@ pub const SUBAGENT_DESCRIPTION: &str = "Spawn a subagent: a fresh agent with its
 workspace tools (read, edit, search, shell) that carries out one self-contained instruction and reports \
 back. The subagent cannot see this conversation, does not remember any other subagent run, and cannot \
 spawn subagents. Give it a complete brief — what to do, the context and constraints it needs, and what \
-to report — and spawn as many as the work needs: several `subagent` calls in one reply run at the same \
-time.";
+to report — plus a short title naming the spawn the user sees in the UI, and spawn as many as the work \
+needs: several `subagent` calls in one reply run at the same time.";
 
 /// The subagent's system prompt.
 pub const SUBAGENT_PREAMBLE: &str = "You are a subagent for Shuvarie, an agentic coding assistant. \
@@ -197,9 +197,13 @@ mod tests {
             shuvarie_llm::Scheduling::Unbounded,
             "spawns run at the same time regardless of the batch's tool_concurrency"
         );
-        // The instruction is the whole interface, and it is required.
+        // The instruction and the UI title are the whole interface, and both
+        // are declared required to the model.
         let params = tool.parameters();
-        assert_eq!(params["required"], serde_json::json!(["instruction"]));
+        assert_eq!(
+            params["required"],
+            serde_json::json!(["instruction", "title"])
+        );
         // A call with no instruction is refused before any run starts.
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let err = runtime
