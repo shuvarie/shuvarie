@@ -6620,6 +6620,8 @@ dependencies = [
 [[package]]
 name = "riglite"
 version = "0.48.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38df30386e48559cfbda3ef97ab09c11a2f266363acbdb731c100e1d101fe2dd"
 dependencies = [
  "async-stream",
  "base64 0.23.1",

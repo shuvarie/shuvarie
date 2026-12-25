@@ -17,7 +17,7 @@
 
 `./vendor/` holds crates pulled in as path dependencies.
 
-Editing vendor Riglite is allowed when it's necessary to change its behavior to fit Shuvarie's needs.
+For Riglite, when it's necessary to change its behavior, you can create a submodule in `vendor/` for it and change the code there. The human user will eventually merge the code into upstream.
 
 ## Architecture
 

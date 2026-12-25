@@ -2,7 +2,3 @@
 	path = vendor/turso
 	url = git@github.com:shuvarie/turso.git
 	branch = vendor/0.8.4
-[submodule "vendor/riglite"]
-	path = vendor/riglite
-	url = git@github.com:shuvarie/riglite.git
-	branch = main
