@@ -423,9 +423,12 @@ fn spawn_with_loopback_tty(
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // `TIOCSCTTY` is a `c_uint` on Apple platforms but `ioctl` wants a
-            // `c_ulong` request on every Unix.
-            if libc::ioctl(slave_raw, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+            // `ioctl`'s request argument is `c_ulong` on the BSDs, `c_int` on
+            // musl/Android and `Ioctl` (`c_ulong`) on glibc, while
+            // `TIOCSCTTY`'s own type does not always match (`c_uint` on Apple).
+            // Cast to whatever this platform's `ioctl` expects instead of
+            // naming a concrete type.
+            if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
