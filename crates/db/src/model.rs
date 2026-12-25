@@ -66,85 +66,6 @@ pub fn join_text_segments(segments: &[TextSegment]) -> String {
     text
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_reasoning_round_trips_segments() {
-        let segments = vec![
-            ReasoningSegment {
-                after_tool: 0,
-                text: "before".to_string(),
-                duration_ms: 0,
-            },
-            ReasoningSegment {
-                after_tool: 2,
-                text: "after".to_string(),
-                duration_ms: 0,
-            },
-        ];
-        let raw = encode_reasoning(&segments);
-        assert_eq!(parse_reasoning(&raw), segments);
-    }
-
-    #[test]
-    fn parse_reasoning_falls_back_to_single_start_segment() {
-        let raw = "plain streamed thinking";
-        assert_eq!(
-            parse_reasoning(raw),
-            vec![ReasoningSegment {
-                after_tool: 0,
-                text: raw.to_string(),
-                duration_ms: 0,
-            }]
-        );
-    }
-
-    #[test]
-    fn parse_text_segments_round_trips_and_ignores_garbage() {
-        let segments = vec![
-            TextSegment {
-                after_tool: 0,
-                text: "before".to_string(),
-            },
-            TextSegment {
-                after_tool: 2,
-                text: "after".to_string(),
-            },
-        ];
-        let raw = encode_text_segments(&segments);
-        assert_eq!(parse_text_segments(&raw), segments);
-        assert!(parse_text_segments("").is_empty());
-        assert!(parse_text_segments("   ").is_empty());
-        assert!(parse_text_segments("plain text").is_empty());
-        assert_eq!(encode_text_segments(&[]), "");
-    }
-
-    #[test]
-    fn join_text_segments_concatenates_the_separator_bearing_runs() {
-        let segments = vec![
-            TextSegment {
-                after_tool: 0,
-                text: "start".to_string(),
-            },
-            TextSegment {
-                after_tool: 1,
-                text: "\n\nresumed".to_string(),
-            },
-        ];
-        assert_eq!(join_text_segments(&segments), "start\n\nresumed");
-        assert_eq!(join_text_segments(&[]), "");
-    }
-
-    #[test]
-    fn parse_reasoning_empty_is_empty() {
-        assert!(parse_reasoning("").is_empty());
-        assert!(parse_reasoning("   ").is_empty());
-        assert_eq!(encode_reasoning(&[]), "");
-    }
-}
-
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, toasty::Embed, serde::Serialize, serde::Deserialize,
 )]
@@ -427,3 +348,82 @@ impl From<MessageAttachment> for shuvarie_types::Attachment {
 /// SHA-256 of `content` as lowercase hex — the format of the blob address
 /// ([`AttachmentBlob::sha256`] / [`shuvarie_types::Attachment::sha256`]).
 pub use shuvarie_types::sha256_hex;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_reasoning_round_trips_segments() {
+        let segments = vec![
+            ReasoningSegment {
+                after_tool: 0,
+                text: "before".to_string(),
+                duration_ms: 0,
+            },
+            ReasoningSegment {
+                after_tool: 2,
+                text: "after".to_string(),
+                duration_ms: 0,
+            },
+        ];
+        let raw = encode_reasoning(&segments);
+        assert_eq!(parse_reasoning(&raw), segments);
+    }
+
+    #[test]
+    fn parse_reasoning_falls_back_to_single_start_segment() {
+        let raw = "plain streamed thinking";
+        assert_eq!(
+            parse_reasoning(raw),
+            vec![ReasoningSegment {
+                after_tool: 0,
+                text: raw.to_string(),
+                duration_ms: 0,
+            }]
+        );
+    }
+
+    #[test]
+    fn parse_text_segments_round_trips_and_ignores_garbage() {
+        let segments = vec![
+            TextSegment {
+                after_tool: 0,
+                text: "before".to_string(),
+            },
+            TextSegment {
+                after_tool: 2,
+                text: "after".to_string(),
+            },
+        ];
+        let raw = encode_text_segments(&segments);
+        assert_eq!(parse_text_segments(&raw), segments);
+        assert!(parse_text_segments("").is_empty());
+        assert!(parse_text_segments("   ").is_empty());
+        assert!(parse_text_segments("plain text").is_empty());
+        assert_eq!(encode_text_segments(&[]), "");
+    }
+
+    #[test]
+    fn join_text_segments_concatenates_the_separator_bearing_runs() {
+        let segments = vec![
+            TextSegment {
+                after_tool: 0,
+                text: "start".to_string(),
+            },
+            TextSegment {
+                after_tool: 1,
+                text: "\n\nresumed".to_string(),
+            },
+        ];
+        assert_eq!(join_text_segments(&segments), "start\n\nresumed");
+        assert_eq!(join_text_segments(&[]), "");
+    }
+
+    #[test]
+    fn parse_reasoning_empty_is_empty() {
+        assert!(parse_reasoning("").is_empty());
+        assert!(parse_reasoning("   ").is_empty());
+        assert_eq!(encode_reasoning(&[]), "");
+    }
+}
