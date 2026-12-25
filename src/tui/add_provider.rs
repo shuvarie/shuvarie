@@ -258,6 +258,16 @@ impl SelectRow {
     }
 }
 
+/// The text a provider row's query matches against: the display name and the
+/// catalog id, so typing either finds the row.
+fn provider_search_text(name: &str, id: &str) -> String {
+    if name == id {
+        name.to_string()
+    } else {
+        format!("{name} {id}")
+    }
+}
+
 pub struct AddProviderForm {
     pub stage: AddProviderStage,
     pub registries: RegistryManager,
@@ -363,7 +373,9 @@ impl AddProviderForm {
         for registry in self.registries.registries() {
             let providers = registry.providers();
             let matched: Vec<usize> = if filtering {
-                filter_indices(&query, providers.len(), |i| providers[i].name.clone())
+                filter_indices(&query, providers.len(), |i| {
+                    provider_search_text(&providers[i].name, &providers[i].id.0)
+                })
             } else {
                 (0..providers.len()).collect()
             };
@@ -1113,6 +1125,12 @@ impl AddProviderForm {
                             Some(provider) => {
                                 let mut line =
                                     vec![Span::raw(provider.name.clone()).fg(theme::text())];
+                                if provider.id.0 != provider.name {
+                                    line.push(
+                                        Span::raw(format!("  {}", provider.id.0))
+                                            .fg(theme::text_muted()),
+                                    );
+                                }
                                 if self.existing_catalog_ids.contains(&provider.id.0) {
                                     line.push(Span::raw("  ✓ configured").fg(theme::text_muted()));
                                 }
@@ -1707,6 +1725,61 @@ mod tests {
 
         assert!(text.contains("Scan environment for keys…"), "{text}");
         assert!(text.contains("Add custom provider…"), "{text}");
+    }
+
+    /// The select-stage list painted into a buffer, one string per row.
+    fn select_paint(form: &AddProviderForm) -> (ratatui::buffer::Buffer, Vec<String>) {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| form.view(frame, frame.area(), false, false))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let rows = (0..buffer.area().height)
+            .map(|y| {
+                (0..buffer.area().width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        (buffer, rows)
+    }
+
+    #[test]
+    fn provider_rows_paint_the_id_dimmed_behind_the_display_name() {
+        let form = form();
+        let (buffer, rows) = select_paint(&form);
+        let row = rows
+            .iter()
+            .find(|row| row.contains("OpenAI"))
+            .expect("the OpenAI row is painted");
+        assert!(row.contains("OpenAI  openai"), "row: {row:?}");
+
+        let y = rows.iter().position(|r| r.contains("OpenAI")).unwrap() as u16;
+        // The name carries the normal text color; the id behind it is dimmed.
+        let name_x = (0..buffer.area().width)
+            .find(|&x| buffer[(x, y)].symbol() == "O")
+            .unwrap();
+        let id_x = name_x + "OpenAI  ".len() as u16;
+        assert_eq!(buffer[(name_x, y)].fg, theme::text());
+        assert_eq!(buffer[(id_x, y)].fg, theme::text_muted());
+    }
+
+    #[test]
+    fn a_provider_is_found_by_display_name_and_by_id() {
+        for query in ["Ollama", "ollama"] {
+            let mut form = form();
+            for c in query.chars() {
+                form.update(AddProviderMessage::Search(SearchMessage::Input(c)));
+            }
+            assert_eq!(
+                list_strings(&form),
+                vec!["HEADER:Selune", "Ollama", "scan", "custom"],
+                "query {query:?} must find the Ollama row"
+            );
+        }
     }
 
     #[test]
