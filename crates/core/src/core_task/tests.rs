@@ -3331,7 +3331,7 @@ async fn failed_turn_state() -> (Store, uuid::Uuid, shuvarie_db::StoredMessage) 
     (store, sid, partial)
 }
 
-/// Codemode is offered by default, and `disabled "auto"` narrows it to the
+/// Code Mode is offered by default, and `disabled "auto"` narrows it to the
 /// turn's configured sources: the tool is then offered exactly when a script
 /// would have a configured tool to orchestrate. `disabled #true` ignores the
 /// roster and rules it out.

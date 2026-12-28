@@ -1,8 +1,8 @@
-# Codemode
+# Code Mode
 
 An LLM writes code better than it emits tool calls: it has seen millions of real
 programs and only a contrived corpus of tool-call formats. So instead of
-presenting the roster as N schemas and N round trips, codemode presents **one**
+presenting the roster as N schemas and N round trips, Code Mode presents **one**
 tool that runs a script, and the script calls the other tools. Intermediate
 results never enter the context window, N dependent calls become one round trip,
 and the model reads back only what it asked for.
@@ -187,7 +187,7 @@ sources (MCP servers and `tool` entries) go script-only, tools written in Rust
 stay declared.
 
 That split is the default, and the tool is **offered by default** with it: an
-absent `disabled` node means on, so codemode is there without the user asking,
+absent `disabled` node means on, so Code Mode is there without the user asking,
 and the configured sources it would otherwise flood the roster with are already
 behind it. `disabled "auto"` remains the narrower opt-in — offered only on the
 turns that have a configured source to hide — and reads the config rather than

@@ -363,7 +363,7 @@ pub fn default_commands() -> Vec<CommandEntry> {
             CommandAction::PeakTable,
         ),
         CommandEntry::builtin(
-            "Codemode",
+            "Code Mode",
             "Offer the Rhai scripting tool, and how it presents the roster",
             CommandAction::OpenCodemode,
         ),

@@ -207,7 +207,7 @@ impl CodemodeEditor {
             return;
         }
         let popup_area = centered_rect(64, 50, area);
-        popup::dialog(frame, popup_area, "Codemode", dimmed, |inner, buf| {
+        popup::dialog(frame, popup_area, "Code Mode", dimmed, |inner, buf| {
             let [list_area, note_area, hint_area] =
                 Layout::vertical([Min(0), Length(2), Length(1)]).areas(inner);
 

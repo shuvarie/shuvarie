@@ -771,8 +771,8 @@ Ok(())
         },
     },
     CodemodeEnabled => {
-        section: "Codemode",
-        label: "Codemode offered",
+        section: "Code Mode",
+        label: "Code Mode offered",
         description: "Whether the scripting tool is offered: on, auto, or off.",
         kind: SettingKind::Choice {
             choices: CODEMODE_ENABLED_CHOICES,
@@ -804,8 +804,8 @@ Ok(())
         },
     },
     CodemodeMode => {
-        section: "Codemode",
-        label: "Codemode mode",
+        section: "Code Mode",
+        label: "Code Mode mode",
         description: "How tools stay in the model's roster: declared, builtins, only.",
         kind: SettingKind::Choice {
             choices: CODEMODE_MODE_CHOICES,
@@ -828,7 +828,7 @@ Ok(())
         },
     },
     CodemodeInlineBudget => {
-        section: "Codemode",
+        section: "Code Mode",
         label: "Inline budget",
         description: "Estimated tokens of inlined tool declarations.",
         kind: SettingKind::Number {
@@ -843,7 +843,7 @@ Ok(())
         },
     },
     CodemodeTimeoutMs => {
-        section: "Codemode",
+        section: "Code Mode",
         label: "Timeout (ms)",
         description: "Wall-clock budget for one script in ms; 0 is none.",
         kind: SettingKind::Number {
@@ -857,7 +857,7 @@ Ok(())
         },
     },
     CodemodeMaxOperations => {
-        section: "Codemode",
+        section: "Code Mode",
         label: "Operation limit",
         description: "Rhai operations per script; 0 is unlimited.",
         kind: SettingKind::Number {
@@ -871,7 +871,7 @@ Ok(())
         },
     },
     CodemodeMaxToolCalls => {
-        section: "Codemode",
+        section: "Code Mode",
         label: "Tool calls per script",
         description: "Nested tool calls per script; 0 is unlimited.",
         kind: SettingKind::Number {
@@ -886,7 +886,7 @@ Ok(())
         },
     },
     CodemodeStore => {
-        section: "Codemode",
+        section: "Code Mode",
         label: "Keep script state",
         description: "Expose `store`/`load` so script state survives between scripts.",
         kind: SettingKind::Bool,

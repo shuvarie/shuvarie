@@ -1,6 +1,6 @@
 //! `shuvarie-codemode`: Rhai as the codemode scripting language.
 //!
-//! Codemode presents the roster as **one** tool that runs a script, and the
+//! Code Mode presents the roster as **one** tool that runs a script, and the
 //! script calls the other tools. Intermediate results never enter the context
 //! window, several dependent calls become one round trip, and the model reads
 //! back only what it asked for. See `docs/designs/codemode.md`.

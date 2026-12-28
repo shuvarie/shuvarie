@@ -9,7 +9,7 @@
 //! skips -- a rule worth keeping, because teaching a footgun means writing
 //! something that must not run.
 
-/// What codemode is for, in the tool's own words.
+/// What Code Mode is for, in the tool's own words.
 pub const INTRO: &str = "\
 Run a Rhai script that calls the tools below. Intermediate results stay in the \
 script, so several dependent calls cost one round trip and one summary — filter, \
