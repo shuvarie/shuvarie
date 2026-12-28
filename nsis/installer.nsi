@@ -8,7 +8,8 @@
 ;
 ; Silent install:
 ;   shuvarie-setup.exe /S [/AllUsers | /CurrentUser]
-; A silent install always adds shuvarie to PATH.
+; A silent install adds shuvarie to PATH and creates the Start Menu shortcut and
+; the folder right-click entry, but no desktop shortcut.
 
 ; ---------------------------------------------------------------------------
 ; Compile-time configuration (overridable with /D switches)
@@ -21,9 +22,18 @@
 !define /IfNDef EXE_FILE_NAME "shuvarie.exe"
 !define /IfNDef PUBLISHER "Charles Dong"
 !define /IfNDef APP_URL "https://github.com/shuvarie/shuvarie"
+!define /IfNDef APP_DESCRIPTION "Blazingly fast AI coding TUI"
 !define /IfNDef SOURCE_ROOT ".."
 !define /IfNDef BINARY "${SOURCE_ROOT}/target/release/shuvarie.exe"
 !define /IfNDef OUT_FILE "${APP_NAME}-setup-${VERSION}.exe"
+
+; Folder right-click verbs. The command prefers Windows Terminal (opened in the
+; selected folder) and falls back to a plain console window when `wt.exe` is not
+; on PATH. `%V` is the background folder of a Directory\Background verb, `%1`
+; the folder itself in a Directory verb. `cmd /s /c` is used so the shell strips
+; exactly the outer pair of quotes; the inner quoting stays intact.
+!define CONTEXT_CMD_BG 'cmd.exe /s /c "where wt.exe >nul 2>&1 && (wt.exe -d "%V" "$INSTDIR\${EXE_FILE_NAME}") || (start "" "$INSTDIR\${EXE_FILE_NAME}" "%V")"'
+!define CONTEXT_CMD_DIR 'cmd.exe /s /c "where wt.exe >nul 2>&1 && (wt.exe -d "%1" "$INSTDIR\${EXE_FILE_NAME}") || (start "" "$INSTDIR\${EXE_FILE_NAME}" "%1")"'
 
 ; ---------------------------------------------------------------------------
 ; MultiUser (mixed-mode installer: per-machine or per-user, chosen on a page)
@@ -83,7 +93,8 @@ ShowUninstDetails show
 ; 4. Installation folder
 !insertmacro MUI_PAGE_DIRECTORY
 
-; 5. Additional tasks: add to PATH (custom nsDialogs page, see TasksPageCreate)
+; 5. Additional tasks: PATH, shortcuts, folder right-click menu (custom
+;    nsDialogs page, see TasksPageCreate)
 Page custom TasksPageCreate TasksPageLeave
 
 ; 6. Install
@@ -121,7 +132,14 @@ VIAddVersionKey /LANG=1033 "OriginalFilename" "${OUT_FILE}"
 
 Var Dialog
 Var PathCheckbox
+Var DesktopCheckbox
+Var StartMenuCheckbox
+Var ContextMenuCheckbox
 Var AddToPath ; "1" when the user wants PATH integration, "0" otherwise
+Var CreateDesktopShortcut ; "1" when a desktop shortcut is wanted, "0" otherwise
+Var CreateStartMenuShortcut ; "1" when a Start Menu shortcut is wanted, "0" otherwise
+Var AddContextMenu ; "1" when the folder right-click entry is wanted, "0" otherwise
+Var ShortcutDir ; scratch: target folder for CreateAppShortcut
 
 ; Scratch variables for the PATH helpers (shared by installer / uninstaller)
 Var PathKey
@@ -170,12 +188,40 @@ Function .onInit
     ${If} $AddToPath == ""
       StrCpy $AddToPath "1"
     ${EndIf}
+    ${If} $CreateDesktopShortcut == ""
+      StrCpy $CreateDesktopShortcut "0"
+    ${EndIf}
+    ${If} $CreateStartMenuShortcut == ""
+      StrCpy $CreateStartMenuShortcut "1"
+    ${EndIf}
+    ${If} $AddContextMenu == ""
+      StrCpy $AddContextMenu "1"
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
-; "Additional tasks" page (Add to PATH)
+; "Additional tasks" page (PATH, shortcuts, context menu)
 ; ---------------------------------------------------------------------------
+
+; Applies a task variable ("1"/"0", empty = default on) to a checkbox.
+!macro InitTaskState VAR CONTROL
+  ${If} ${VAR} == "0"
+    ${NSD_SetState} ${CONTROL} ${BST_UNCHECKED}
+  ${Else}
+    ${NSD_SetState} ${CONTROL} ${BST_CHECKED}
+  ${EndIf}
+!macroend
+
+; Reads a checkbox back into its task variable.
+!macro ReadTaskState CONTROL VAR
+  ${NSD_GetState} ${CONTROL} $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy ${VAR} "1"
+  ${Else}
+    StrCpy ${VAR} "0"
+  ${EndIf}
+!macroend
 
 Function TasksPageCreate
   !insertmacro MUI_HEADER_TEXT "Select Additional Tasks" "Choose which additional tasks Setup should perform."
@@ -186,29 +232,33 @@ Function TasksPageCreate
     Abort
   ${EndIf}
 
-  ${NSD_CreateLabel} 0 0 100% 24u "Setup can make ${APP_NAME} available from any terminal (Command Prompt, PowerShell, ...) by adding its installation folder to the PATH environment variable."
+  ${NSD_CreateLabel} 0 0 100% 26u "Setup can make ${APP_NAME} available from any terminal (Command Prompt, PowerShell, ...) by adding its installation folder to the PATH environment variable, and add shortcuts to start it."
   Pop $0
 
-  ${NSD_CreateCheckbox} 0 35u 100% 13u "&Add ${APP_NAME} to the PATH environment variable (recommended)"
+  ${NSD_CreateCheckbox} 0 32u 100% 13u "&Add ${APP_NAME} to the PATH environment variable (recommended)"
   Pop $PathCheckbox
+  !insertmacro InitTaskState $AddToPath $PathCheckbox
 
-  ; Restore the state when the user navigates back to this page
-  ${If} $AddToPath == "0"
-    ${NSD_SetState} $PathCheckbox ${BST_UNCHECKED}
-  ${Else}
-    ${NSD_SetState} $PathCheckbox ${BST_CHECKED}
-  ${EndIf}
+  ${NSD_CreateCheckbox} 0 50u 100% 13u "Create a &desktop shortcut"
+  Pop $DesktopCheckbox
+  !insertmacro InitTaskState $CreateDesktopShortcut $DesktopCheckbox
+
+  ${NSD_CreateCheckbox} 0 68u 100% 13u "Create a &Start Menu shortcut"
+  Pop $StartMenuCheckbox
+  !insertmacro InitTaskState $CreateStartMenuShortcut $StartMenuCheckbox
+
+  ${NSD_CreateCheckbox} 0 86u 100% 13u "Add $\"&Open ${APP_NAME} here$\" to the folder right-click menu"
+  Pop $ContextMenuCheckbox
+  !insertmacro InitTaskState $AddContextMenu $ContextMenuCheckbox
 
   nsDialogs::Show
 FunctionEnd
 
 Function TasksPageLeave
-  ${NSD_GetState} $PathCheckbox $0
-  ${If} $0 == ${BST_CHECKED}
-    StrCpy $AddToPath "1"
-  ${Else}
-    StrCpy $AddToPath "0"
-  ${EndIf}
+  !insertmacro ReadTaskState $PathCheckbox $AddToPath
+  !insertmacro ReadTaskState $DesktopCheckbox $CreateDesktopShortcut
+  !insertmacro ReadTaskState $StartMenuCheckbox $CreateStartMenuShortcut
+  !insertmacro ReadTaskState $ContextMenuCheckbox $AddContextMenu
 FunctionEnd
 
 ; ---------------------------------------------------------------------------
@@ -298,6 +348,34 @@ FunctionEnd
 !macroend
 
 ; ---------------------------------------------------------------------------
+; Shortcuts
+; ---------------------------------------------------------------------------
+
+; Creates a shortcut to shuvarie inside $ShortcutDir.
+Function CreateAppShortcut
+  CreateShortCut "$ShortcutDir\${APP_NAME}.lnk" "$INSTDIR\${EXE_FILE_NAME}" "" "$INSTDIR\${EXE_FILE_NAME}" 0 SW_SHOWNORMAL "" "${APP_DESCRIPTION}"
+FunctionEnd
+
+; ---------------------------------------------------------------------------
+; Folder right-click menu entries
+; ---------------------------------------------------------------------------
+
+; Adds "Open shuvarie here" to a folder's background and to folders themselves.
+!macro WriteContextMenuVerbs ROOT
+  WriteRegStr "${ROOT}" "Software\Classes\Directory\Background\shell\${APP_NAME}" "" "Open ${APP_NAME} here"
+  WriteRegStr "${ROOT}" "Software\Classes\Directory\Background\shell\${APP_NAME}" "Icon" "$INSTDIR\${EXE_FILE_NAME}"
+  WriteRegStr "${ROOT}" "Software\Classes\Directory\Background\shell\${APP_NAME}\command" "" '${CONTEXT_CMD_BG}'
+  WriteRegStr "${ROOT}" "Software\Classes\Directory\shell\${APP_NAME}" "" "Open ${APP_NAME} here"
+  WriteRegStr "${ROOT}" "Software\Classes\Directory\shell\${APP_NAME}" "Icon" "$INSTDIR\${EXE_FILE_NAME}"
+  WriteRegStr "${ROOT}" "Software\Classes\Directory\shell\${APP_NAME}\command" "" '${CONTEXT_CMD_DIR}'
+!macroend
+
+!macro DeleteContextMenuVerbs ROOT
+  DeleteRegKey "${ROOT}" "Software\Classes\Directory\Background\shell\${APP_NAME}"
+  DeleteRegKey "${ROOT}" "Software\Classes\Directory\shell\${APP_NAME}"
+!macroend
+
+; ---------------------------------------------------------------------------
 ; Install section
 ; ---------------------------------------------------------------------------
 
@@ -319,15 +397,35 @@ Section -Install
     Call AddToPath
   ${EndIf}
 
-  ; Add/Remove Programs entry (HKLM for per-machine, HKCU for per-user)
+  ; Shortcuts (skipped when unchecked on the tasks page). MultiUser sets the
+  ; shell var context from the install mode, so $DESKTOP / $SMPROGRAMS already
+  ; resolve to the all-users folders for a per-machine install.
+  ${If} $CreateDesktopShortcut == "1"
+    StrCpy $ShortcutDir "$DESKTOP"
+    Call CreateAppShortcut
+  ${EndIf}
+
+  ${If} $CreateStartMenuShortcut == "1"
+    StrCpy $ShortcutDir "$SMPROGRAMS"
+    Call CreateAppShortcut
+  ${EndIf}
+
+  ; Add/Remove Programs entry and folder right-click entry (HKLM for
+  ; per-machine, HKCU for per-user)
   ${If} $MultiUser.InstallMode == "AllUsers"
     ${If} ${RunningX64}
       SetRegView 64 ; the app is 64-bit: use the native registry view
     ${EndIf}
     !insertmacro WriteARPEntries HKLM
+    ${If} $AddContextMenu == "1"
+      !insertmacro WriteContextMenuVerbs HKLM
+    ${EndIf}
     SetRegView lastused
   ${Else}
     !insertmacro WriteARPEntries HKCU
+    ${If} $AddContextMenu == "1"
+      !insertmacro WriteContextMenuVerbs HKCU
+    ${EndIf}
   ${EndIf}
 SectionEnd
 
@@ -361,6 +459,12 @@ FunctionEnd
 Section "Uninstall"
   Call un.RemoveFromPath
 
+  StrCpy $ShortcutDir "$DESKTOP"
+  Delete "$ShortcutDir\${APP_NAME}.lnk"
+
+  StrCpy $ShortcutDir "$SMPROGRAMS"
+  Delete "$ShortcutDir\${APP_NAME}.lnk"
+
   Delete "$INSTDIR\${EXE_FILE_NAME}"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\README.md"
@@ -373,8 +477,10 @@ Section "Uninstall"
       SetRegView 64
     ${EndIf}
     DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+    !insertmacro DeleteContextMenuVerbs HKLM
     SetRegView lastused
   ${Else}
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+    !insertmacro DeleteContextMenuVerbs HKCU
   ${EndIf}
 SectionEnd

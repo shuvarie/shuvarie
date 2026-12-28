@@ -12,15 +12,20 @@ Modern UI 2 (MUI2) wizard and the bundled `MultiUser.nsh` mixed-mode header.
    requires elevation) or *Install just for me* (per-user)
 4. **Installation Folder** — default `$PROGRAMFILES64\shuvarie` (per-machine)
    or `%LOCALAPPDATA%\Programs\shuvarie` (per-user)
-5. **Additional Tasks** — checkbox to add the install folder to `PATH`
+5. **Additional Tasks** — four checkboxes, all ticked by default:
+   - add the install folder to `PATH`
+   - create a desktop shortcut
+   - create a Start Menu shortcut
+   - add **Open shuvarie here** to the folder right-click menu
 6. **Install** — installs `shuvarie.exe`, `LICENSE`, `README.md` and an
-   uninstaller, registers an Add/Remove Programs entry and updates `PATH`
-   (HKLM for per-machine, HKCU for per-user) when the checkbox is ticked
+   uninstaller, creates the chosen shortcuts and registers the selected
+   entries (HKLM for per-machine, HKCU for per-user): the Add/Remove Programs
+   entry, the `PATH` update and the right-click menu verbs
 7. **Finish** — checkbox to launch shuvarie plus a link to the repository
 
 The uninstaller (`Uninstall.exe`, also reachable through Apps & Features)
-reverses all of the above: it removes the files, the ARP entry, and the
-`PATH` entry, leaving user data untouched.
+reverses all of the above: it removes the files, the shortcuts, the ARP entry,
+the `PATH` entry and the right-click menu verbs, leaving user data untouched.
 
 ## Building
 
@@ -58,8 +63,9 @@ shuvarie-setup.exe /S [/AllUsers | /CurrentUser]
 ```
 
 `/AllUsers` and `/CurrentUser` pick the installation mode without the Choose
-Users page. A silent install always adds shuvarie to `PATH` (there is no task
-page), so a per-machine silent install needs an elevated shell.
+Users page. A silent install has no task page, so the tasks fall back to fixed
+defaults: `PATH` on, Start Menu shortcut on, folder right-click menu on,
+desktop shortcut **off**. A per-machine silent install needs an elevated shell.
 
 ## Implementation notes
 
@@ -76,6 +82,22 @@ page), so a per-machine silent install needs an elevated shell.
 - **64-bit registry**: the per-machine ARP entry is written to (and removed
   from) the native registry view when running on x64, independent of whether
   the installer itself was built as `x86-unicode` or `amd64-unicode`.
+- **Shortcuts** go to `$DESKTOP` and `$SMPROGRAMS`; `MultiUser.nsh` sets the
+  shell var context from the install mode, so a per-machine install lands them
+  in the all-users Desktop / Start Menu and a per-user install in the current
+  user's. There is no `.ico` in the repository and the binary carries no
+  embedded resource, so shortcuts and the verb icon fall back to the default
+  console icon.
+- **Right-click menu verbs** are registered under
+  `Software\Classes\Directory\Background\shell\shuvarie` (right-click on a
+  folder's background, `%V`) and
+  `Software\Classes\Directory\shell\shuvarie` (right-click on a folder, `%1`),
+  labelled *Open shuvarie here*. The command is
+  `cmd.exe /s /c "where wt.exe >nul 2>&1 && (wt.exe -d "<dir>" "<exe>") || (start "" "<exe>" "<dir>")"`:
+  it opens shuvarie in the selected folder through Windows Terminal and falls
+  back to a plain console window when `wt.exe` is not on `PATH`. On Windows 11
+  the verb lives under *Show more options* — the modern top-level menu requires
+  a packaged `IExplorerCommand` handler, which NSIS cannot register.
 - `SetRegView` aside, the script is arch-agnostic; building with
   `makensis /TARGETARCH=amd64` (Windows NSIS distribution only) produces a
   64-bit installer.
