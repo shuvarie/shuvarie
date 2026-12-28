@@ -1786,11 +1786,33 @@ fn unknown_colon_command_is_held_by_the_guardrail() {
 }
 
 #[test]
+fn unknown_slash_command_is_held_by_the_guardrail() {
+    let mut screen = SessionScreen::new();
+    screen.input.buffer.set("/nonexistent-command");
+    assert!(
+        screen
+            .update(SessionMessage::Text(TextAreaMessage::Submit))
+            .is_empty(),
+        "an unmatched slash command is held instead of sent"
+    );
+    assert!(screen.slash_guard.active());
+    assert!(screen.input.buffer.value.is_empty());
+    assert!(
+        matches!(screen.update(SessionMessage::SlashGuard(SlashGuardMessage::Send)).as_slice(), [SessionEffect::SendMessage { content, .. }] if content == "/nonexistent-command")
+    );
+    assert!(!screen.slash_guard.active());
+}
+
+#[test]
 fn an_absolute_path_prompt_sends_without_confirmation() {
-    // Only the beginning is checked, and a leading `/` never holds: a prompt
-    // that opens with an absolute path is prose even when its first word
-    // would have been a plausible command name.
-    for content in ["/tmp/shots is stale", "/tmp/shots", "/home/me/notes.md"] {
+    // Only the beginning is checked, and a path-shaped leading word never
+    // holds: a prompt that opens with an absolute path is prose.
+    for content in [
+        "/tmp/shots is stale",
+        "/tmp/shots",
+        "/home/me/notes.md",
+        "/notes.md",
+    ] {
         let mut screen = SessionScreen::new();
         screen.input.buffer.set(content);
         assert!(

@@ -1306,10 +1306,11 @@ impl SessionScreen {
         let expanded = match self.expand_skill(&content) {
             Ok(Some(expanded)) => expanded,
             Ok(None) => {
-                // Guardrail: the submit opened with the skill trigger yet matched
-                // no command, so it is probably a typo'd invocation rather than
-                // prose. Hold it for confirmation instead of sending it. (A
-                // leading `/` is not held: an absolute path opens with it.)
+                // Guardrail: the submit opened with a trigger char and a
+                // command-shaped first word yet matched no command, so it is
+                // probably a typo'd invocation rather than prose. Hold it for
+                // confirmation instead of sending it. (A path-shaped leading
+                // word sends as prose.)
                 if !slash_confirmed && commands::holds_for_confirmation(&content) {
                     self.slash_guard.hold(content);
                     self.pending = chips;

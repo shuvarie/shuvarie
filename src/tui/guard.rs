@@ -19,12 +19,12 @@ pub enum SlashGuardMessage {
     Edit,
 }
 
-/// The slash-command guardrail: a submit that opens with the skill trigger
-/// (`:`) yet resolves to no builtin, custom, or skill command is more likely a
-/// typo'd invocation than prose, so it is held here instead of being sent. (A
-/// leading `/` is never held — an absolute path opens with it.) The prompt
-/// replaces the composer: `Enter` sends the text anyway, `Esc` aborts the send
-/// and puts the text back to keep editing.
+/// The slash-command guardrail: a submit that opens with a trigger char (`/`,
+/// `:`) and a command-shaped first word yet resolves to no builtin, custom, or
+/// skill command is more likely a typo'd invocation than prose, so it is held
+/// here instead of being sent. (A path-shaped leading word (`/tmp/shots`) sends
+/// as prose.) The prompt replaces the composer: `Enter` sends the text anyway,
+/// `Esc` aborts the send and puts the text back to keep editing.
 pub struct SlashGuard {
     /// The held submit's text; `None` while the prompt is closed.
     held: Option<String>,

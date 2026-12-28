@@ -487,16 +487,30 @@ pub fn unescape(text: &str) -> &str {
 }
 
 /// Whether a submit should be held for confirmation by the slash guardrail: it
-/// opens with the skill trigger (`:`) that is not escaped by a doubled prefix,
-/// yet resolved to no builtin, custom, or skill command.
+/// opens with an unescaped trigger char (`/`, `:`) yet resolved to no builtin,
+/// custom, or skill command.
 ///
-/// Only the beginning of the text is inspected, and a leading `/` never holds: a
-/// prompt often opens with an absolute filesystem path (`/tmp/shots is stale`),
-/// and no shape test tells such a path from a mistyped command, so
-/// slash-leading text always sends as prose.
+/// Only the beginning of the text is inspected. A leading `:` always holds,
+/// but a leading `/` is ambiguous — a prompt often opens with an absolute
+/// filesystem path (`/tmp/shots is stale`). Only a first word shaped like a
+/// command name (no further `/` or `.` after the prefix) is held; path-shaped
+/// text sends as prose.
 pub fn holds_for_confirmation(text: &str) -> bool {
     let text = text.trim();
-    text.starts_with(':') && !is_escaped(text)
+    let Some(first) = text.chars().next() else {
+        return false;
+    };
+    if !TRIGGER_CHARS.contains(&first) || is_escaped(text) {
+        return false;
+    }
+    if first == ':' {
+        return true;
+    }
+    let word = text[first.len_utf8()..]
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or("");
+    !word.is_empty() && !word.contains(['/', '.'])
 }
 
 /// A parsed `<trigger><alias> [args]` submission.
@@ -642,23 +656,30 @@ mod tests {
     }
 
     #[test]
-    fn only_a_leading_colon_holds_a_submit() {
+    fn command_shaped_leading_words_hold_a_submit() {
         assert!(holds_for_confirmation(":model"));
         assert!(
             holds_for_confirmation("  :model"),
             "leading space is trimmed"
         );
-        assert!(
-            !holds_for_confirmation("/model"),
-            "a leading slash is a path, not a command attempt"
-        );
+        assert!(holds_for_confirmation("/nonexistent-command"));
+        assert!(holds_for_confirmation("/model"));
+        assert!(holds_for_confirmation("/skill:foo bar"));
         assert!(!holds_for_confirmation("/tmp/shots is stale"));
+        assert!(!holds_for_confirmation("/tmp/shots"));
+        assert!(!holds_for_confirmation("/home/me/notes.md"));
+        assert!(!holds_for_confirmation("/notes.md"));
         assert!(!holds_for_confirmation("/"));
+        assert!(
+            !holds_for_confirmation("//model"),
+            "the doubled prefix escapes it"
+        );
         assert!(
             !holds_for_confirmation("::model"),
             "the doubled prefix escapes it"
         );
         assert!(!holds_for_confirmation("hello :model"));
+        assert!(!holds_for_confirmation("hello /model"));
         assert!(!holds_for_confirmation(""));
         assert!(!holds_for_confirmation("!ls"));
     }
