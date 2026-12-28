@@ -489,8 +489,8 @@ fn inner_blocks(items: &[SubagentItem]) -> Vec<Block> {
 }
 
 /// Apply a tool update to the active inner block that matches: by call id when
-/// the event carried one, else by name (the fallback for an event without an
-/// id).
+/// the event carried one (never falling back to a sibling), else by name among
+/// blocks that have no call id of their own.
 fn with_inner_tool(
     chat: &mut [Block],
     name: &str,
@@ -498,21 +498,23 @@ fn with_inner_tool(
     apply: impl FnOnce(&mut ToolBlock) -> bool,
 ) -> bool {
     let find = |blocks: &mut [Block]| -> Option<usize> {
-        if let Some(id) = call_id.filter(|id| !id.is_empty())
-            && let Some(index) = blocks.iter().rposition(
+        if let Some(id) = call_id.filter(|id| !id.is_empty()) {
+            return blocks.iter().rposition(
                 |block| matches!(block, Block::Tool(t) if t.is_active() && t.call_id() == Some(id)),
-            )
-        {
-            return Some(index);
+            );
         }
         // Prefer a running call over one still queued for a slot.
         blocks
             .iter()
-            .rposition(|block| matches!(block, Block::Tool(t) if t.is_running() && t.matches(name, None)))
+            .rposition(|block| {
+                matches!(block, Block::Tool(t) if t.is_running() && t.call_id().is_none() && t.matches(name, None))
+            })
             .or_else(|| {
                 blocks
                     .iter()
-                    .rposition(|block| matches!(block, Block::Tool(t) if t.is_active() && t.matches(name, None)))
+                    .rposition(|block| {
+                        matches!(block, Block::Tool(t) if t.is_active() && t.call_id().is_none() && t.matches(name, None))
+                    })
             })
     };
     let Some(index) = find(chat) else {

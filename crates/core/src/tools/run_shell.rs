@@ -19,10 +19,12 @@ pub struct ShellChunk {
     /// The subagent spawn the command ran under (`None` for the main agent):
     /// the spawn's `ShellOutputTx` tag, so a chunk resolves to its own spawn.
     pub parent: Option<String>,
-    /// The exact command line of the call that produced this chunk: with
-    /// several concurrent `run_shell` calls of one agent, this is what
-    /// correlates a streamed chunk back to its own call.
-    pub command: String,
+    /// The provider call id of the `run_shell` call that produced this chunk:
+    /// with several concurrent `run_shell` calls of one agent, this is what
+    /// keeps each chunk on its own call's block. `None` for a call outside
+    /// rig's dispatch (a codemode script's nested shell, or a direct call) —
+    /// such a call has no block of its own and its chunk belongs to none.
+    pub call_id: Option<String>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -36,6 +38,7 @@ pub struct ShellChunk {
 pub struct ShellOutputTx {
     tx: tokio::sync::mpsc::Sender<ShellChunk>,
     parent: Option<String>,
+    call_id: Option<String>,
     raw: bool,
 }
 
@@ -44,6 +47,7 @@ impl ShellOutputTx {
         Self {
             tx,
             parent: None,
+            call_id: None,
             raw: false,
         }
     }
@@ -52,6 +56,7 @@ impl ShellOutputTx {
         Self {
             tx,
             parent: None,
+            call_id: None,
             raw: true,
         }
     }
@@ -61,6 +66,24 @@ impl ShellOutputTx {
         Self {
             tx: self.tx.clone(),
             parent: Some(parent.to_string()),
+            call_id: self.call_id.clone(),
+            raw: self.raw,
+        }
+    }
+
+    /// The same sender bound to the call `ctx` serves: every chunk carries the
+    /// call's provider id so concurrent shells of one agent each stream into
+    /// their own block. A call outside rig's dispatch carries no id and its
+    /// chunks stay unidentified rather than guessing a sibling block.
+    pub fn for_call(&self, ctx: &ToolContext) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            parent: self.parent.clone(),
+            call_id: ctx
+                .get::<shuvarie_llm::CallId>()
+                .ok()
+                .flatten()
+                .map(|id| id.to_string()),
             raw: self.raw,
         }
     }
@@ -73,12 +96,12 @@ impl ShellOutputTx {
         }
     }
 
-    async fn send_streams(&self, command: &str, stdout: &[u8], stderr: &[u8]) {
+    async fn send_streams(&self, stdout: &[u8], stderr: &[u8]) {
         let _ = self
             .tx
             .send(ShellChunk {
                 parent: self.parent.clone(),
-                command: command.to_string(),
+                call_id: self.call_id.clone(),
                 stdout: self.stream_text(stdout),
                 stderr: self.stream_text(stderr),
             })
@@ -253,7 +276,7 @@ async fn run_shell_command_once(
                             let _ = child.kill().await;
                             let status =
                                 child.wait().await.map_err(|e| format!("wait shell: {e}"))?;
-                            shell_tx.send_streams(command, &out, &err).await;
+                            shell_tx.send_streams(&out, &err).await;
                             guard.disarm();
                             return Ok(ShellRun {
                                 status,
@@ -266,7 +289,7 @@ async fn run_shell_command_once(
                         }
                         if last_emit.elapsed() >= interval {
                             last_emit = std::time::Instant::now();
-                            shell_tx.send_streams(command, &out, &err).await;
+                            shell_tx.send_streams(&out, &err).await;
                         }
                     }
                     None => {
@@ -307,7 +330,7 @@ async fn run_shell_command_once(
                 }
                 let _ = child.kill().await;
                 let status = child.wait().await.map_err(|e| format!("wait shell: {e}"))?;
-                shell_tx.send_streams(command, &out, &err).await;
+                shell_tx.send_streams(&out, &err).await;
                 guard.disarm();
                 return Ok(ShellRun {
                     status,
@@ -325,7 +348,7 @@ async fn run_shell_command_once(
     // output (a short command can finish between ticks): always surface the
     // final capture, so a raw-mode consumer sees the whole buffer and a
     // tail-mode one is not left showing a stale prefix.
-    shell_tx.send_streams(command, &out, &err).await;
+    shell_tx.send_streams(&out, &err).await;
     for reader in readers {
         let _ = reader.await;
     }
@@ -598,6 +621,10 @@ impl Tool for RunShell {
         ctx: &mut ToolContext,
         args: Value,
     ) -> Result<ToolOutput, ToolExecutionError> {
+        // Bind the stream sender to this call before spawning the command:
+        // concurrent shells of one agent share one channel, so the call id is
+        // what keeps each chunk from leaking into a sibling's block.
+        let shell_tx = self.shell_tx.for_call(ctx);
         let result: Result<ToolOutput, String> = async move {
             let access = self.access.clone();
             let command = arg_value(&args, "command")?;
@@ -627,7 +654,7 @@ impl Tool for RunShell {
                 &command,
                 &cwd_abs,
                 Some(timeout_secs),
-                &self.shell_tx,
+                &shell_tx,
                 interrupt.as_ref(),
                 self.passphrase.as_ref(),
             )
@@ -871,6 +898,47 @@ mod tests {
             }
         }
         assert!(tagged);
+        drop(dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_shells_with_the_same_command_keep_their_own_call_id() {
+        // One agent runs the identical command twice at once: each call's
+        // chunks carry that call's own provider id, so output cannot leak
+        // between the two blocks.
+        let (dir, _guard) = tempdir();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let tool = RunShell::new(
+            ShellOutputTx::new(tx),
+            crate::shell::resolve(None).shell,
+            crate::test_util::access(),
+            None,
+        );
+        let mut first = new_ctx();
+        first
+            .insert(shuvarie_llm::CallId::from_wire("call-1"))
+            .unwrap();
+        let mut second = new_ctx();
+        second
+            .insert(shuvarie_llm::CallId::from_wire("call-2"))
+            .unwrap();
+        let (a, b) = tokio::join!(
+            tool.call(&mut first, json!({ "command": "echo same-line" })),
+            tool.call(&mut second, json!({ "command": "echo same-line" })),
+        );
+        a.unwrap();
+        b.unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        while let Ok(chunk) = rx.try_recv() {
+            if chunk.stdout.contains("same-line") {
+                ids.extend(chunk.call_id);
+            }
+        }
+        assert_eq!(
+            ids.into_iter().collect::<Vec<_>>(),
+            vec!["call-1".to_string(), "call-2".to_string()],
+            "each call's output carries only its own id"
+        );
         drop(dir);
     }
 

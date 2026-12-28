@@ -54,12 +54,12 @@ pub enum StreamItem {
     /// A live `run_shell` output chunk, merged into the turn stream from the
     /// shared shell-output channel. `parent` tags the owning subagent spawn
     /// (`None` for the main agent — and for a chunk no single spawn owns);
-    /// `command` is the exact command line of the call that produced it, so a
-    /// consumer holding the pending calls' args can resolve the chunk to its
-    /// own call even when an agent runs several shells concurrently.
+    /// `call_id` is the provider call id the producing call carried in its
+    /// context (`None` for a call outside rig's dispatch, which no block owns),
+    /// so concurrent shells each stream onto their own call's block.
     ShellOutput {
         parent: Option<String>,
-        command: String,
+        call_id: Option<String>,
         stdout: String,
         stderr: String,
     },

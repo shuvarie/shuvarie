@@ -91,10 +91,10 @@ pub enum Event {
     ToolOutput {
         tool: String,
         parent: Option<String>,
-        /// The `run_shell` call this streamed chunk belongs to, resolved by
-        /// the core from the chunk's command against the still-running calls;
-        /// `None` when ambiguous or already settled, in which case the UI
-        /// falls back to the parent+name match.
+        /// The `run_shell` call this streamed chunk belongs to: the provider
+        /// call id the tool carried in its context. `None` for a call outside
+        /// rig's dispatch (a codemode script's nested shell), which has no
+        /// block of its own to stream into.
         call_id: Option<String>,
         stdout: String,
         stderr: String,

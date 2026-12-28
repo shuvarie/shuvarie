@@ -371,9 +371,10 @@ pub enum ChatMessage {
     ToolOutput {
         tool: String,
         parent: Option<String>,
-        /// The call id the core resolved for this streamed chunk (the shell
-        /// call it was produced by); `None` when ambiguous, in which case the
-        /// name fallback routes it.
+        /// The call id of the shell call that produced this streamed chunk;
+        /// `None` for a call outside rig's dispatch (a codemode script's
+        /// nested shell), which streams into no block rather than onto a
+        /// running sibling.
         call_id: Option<String>,
         stdout: String,
         stderr: String,
@@ -2530,10 +2531,12 @@ impl Chat {
     }
 
     /// Find the block a finish, a promotion, or a streamed shell chunk belongs
-    /// to and apply it. Both carry the provider's call id when the core could
-    /// resolve it, so batched calls of one tool (all in flight at once — and
-    /// their streamed shell output) each land on their own block; the
-    /// name match is only a fallback for events without an id.
+    /// to and apply it. Each carries the provider's call id, so batched calls
+    /// of one tool (all in flight at once — and their streamed shell output)
+    /// each land on their own block. An event without an id falls back to the
+    /// name match, and only onto a block that itself has no id: an identified
+    /// running call belongs to its own events, so an unresolved chunk never
+    /// leaks into it.
     ///
     /// A call queued for a concurrency slot is in flight like a running one and
     /// takes its own events (the promotion that starts it, and — on a cut turn —
@@ -2550,8 +2553,8 @@ impl Chat {
             }
             let own = block.tool_call_id().unwrap_or_default();
             match call_id.filter(|id| !id.is_empty()) {
-                Some(id) if !own.is_empty() => id == own,
-                _ => block.tool_matches(name, None),
+                Some(id) => id == own,
+                None => own.is_empty() && block.tool_matches(name, None),
             }
         };
         let in_flight = &mut self.in_flight;

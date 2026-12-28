@@ -193,13 +193,8 @@ impl TurnState {
 }
 
 /// A tool call whose result has not arrived yet: the serialized args plus the
-/// moment the call started, so the finished call can record its duration. The
-/// name and owning worker also let a streamed shell chunk resolve back to its
-/// own call.
+/// moment the call started, so the finished call can record its duration.
 pub(super) struct PendingTool {
-    pub(super) name: String,
-    /// The subagent spawn the call belongs to (`None` for the main agent).
-    pub(super) parent: Option<String>,
     pub(super) args_json: String,
     pub(super) started: std::time::Instant,
 }

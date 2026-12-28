@@ -747,8 +747,7 @@ fn concurrent_shell_chunks_stream_into_their_own_blocks() {
 
 #[test]
 fn finish_without_call_id_falls_back_to_name_and_worker() {
-    // Shell-output paths (and legacy flows) have no call id; they match
-    // by name + worker as before.
+    // Legacy flows without a call id still match by name.
     let mut chat = Chat::new();
     chat.update(ChatMessage::BeginUserTurn {
         content: "go".into(),
@@ -776,6 +775,37 @@ fn finish_without_call_id_falls_back_to_name_and_worker() {
     assert!(
         text.contains("Took"),
         "finished blocks show the took meta row: {text}"
+    );
+}
+
+#[test]
+fn unresolved_tool_output_does_not_leak_into_identified_blocks() {
+    // A chunk with no call id (a codemode script's nested shell) belongs to no
+    // block: it must not land on a running `run_shell` block that has its own
+    // id, even when that block is the only candidate by name.
+    let mut chat = Chat::new();
+    chat.update(ChatMessage::BeginUserTurn {
+        content: "go".into(),
+        attachments: Vec::new(),
+    });
+    chat.update(ChatMessage::ToolStarted {
+        name: "run_shell".into(),
+        args: serde_json::json!({"command": "cargo test"}),
+        parent: None,
+        call_id: Some("s1".into()),
+        waiting: false,
+    });
+    chat.update(ChatMessage::ToolOutput {
+        tool: "run_shell".into(),
+        parent: None,
+        call_id: None,
+        stdout: "nested leak".into(),
+        stderr: String::new(),
+    });
+    let text = render_turn_lines(&chat, None, 80).unwrap();
+    assert!(
+        !text.contains("nested leak"),
+        "the unidentified chunk leaked into the running block: {text}"
     );
 }
 

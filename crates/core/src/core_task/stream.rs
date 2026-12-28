@@ -51,15 +51,8 @@ pub(super) async fn stream_side_question_to_events(
                 let args_json = args.to_string();
                 let waiting = match &parent {
                     Some(parent) => {
-                        pending_subagent_tools.insert(
-                            call_id.clone(),
-                            PendingTool {
-                                name: name.clone(),
-                                parent: Some(parent.clone()),
-                                args_json,
-                                started,
-                            },
-                        );
+                        pending_subagent_tools
+                            .insert(call_id.clone(), PendingTool { args_json, started });
                         !tool_gate.start(
                             ToolBatch::Subagent(parent.clone()),
                             QueuedCall {
@@ -70,15 +63,8 @@ pub(super) async fn stream_side_question_to_events(
                         )
                     }
                     None => {
-                        pending_tool_args.insert(
-                            call_id.clone(),
-                            PendingTool {
-                                name: name.clone(),
-                                parent: None,
-                                args_json,
-                                started,
-                            },
-                        );
+                        pending_tool_args
+                            .insert(call_id.clone(), PendingTool { args_json, started });
                         !tool_gate.start(
                             ToolBatch::Manager,
                             QueuedCall {
@@ -202,16 +188,10 @@ pub(super) async fn stream_side_question_to_events(
             }
             shuvarie_llm::StreamItem::ShellOutput {
                 parent,
-                command,
+                call_id,
                 stdout,
                 stderr,
             } => {
-                let call_id = resolve_shell_call(
-                    &parent,
-                    &command,
-                    &pending_tool_args,
-                    &pending_subagent_tools,
-                );
                 let _ = event_tx
                     .send(Event::SideQuestion {
                         id,
@@ -552,8 +532,6 @@ pub(super) async fn stream_stream_to_events(
                         pending_tool_args.insert(
                             call_id.clone(),
                             PendingTool {
-                                name: name.clone(),
-                                parent: None,
                                 args_json: args.to_string(),
                                 started,
                             },
@@ -623,15 +601,7 @@ pub(super) async fn stream_stream_to_events(
                 };
                 subagent_reasoning_started.remove(&parent);
                 subagent_tool_items.insert(call_id.clone(), (parent.clone(), index));
-                pending_subagent_tools.insert(
-                    call_id.clone(),
-                    PendingTool {
-                        name: name.clone(),
-                        parent: Some(parent.clone()),
-                        args_json,
-                        started,
-                    },
-                );
+                pending_subagent_tools.insert(call_id.clone(), PendingTool { args_json, started });
                 let waiting = !tool_gate.start(
                     ToolBatch::Subagent(parent.clone()),
                     QueuedCall {
@@ -958,22 +928,13 @@ pub(super) async fn stream_stream_to_events(
             }
             shuvarie_llm::StreamItem::ShellOutput {
                 parent,
-                command,
+                call_id,
                 stdout,
                 stderr,
             } => {
-                // The chunk belongs to one specific `run_shell` call: resolve
-                // it against the still-running calls' args (keyed by call id)
-                // so concurrent shells of one agent stream into their own
-                // blocks. Ambiguous (two identical commands) or already-settled
-                // calls resolve to `None`; the UI then falls back to the
-                // parent+name match.
-                let call_id = resolve_shell_call(
-                    &parent,
-                    &command,
-                    &pending_tool_args,
-                    &pending_subagent_tools,
-                );
+                // The tool stamped the chunk with its own call id: concurrent
+                // shells of one agent stream into their own blocks, and a call
+                // outside rig's dispatch carries `None` rather than a guess.
                 let _ = event_tx
                     .send(Event::ToolOutput {
                         tool: "run_shell".to_string(),

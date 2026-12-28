@@ -3079,11 +3079,11 @@ async fn delete_branch_of_an_unknown_node_is_a_no_op() {
 }
 
 #[tokio::test]
-async fn shell_chunks_resolve_to_their_own_concurrent_calls() {
-    // One subagent runs two `run_shell` calls: each streamed chunk resolves
-    // against the pending calls' args and must carry its own call id. A
-    // chunk arriving after its call settled (no pending candidate left)
-    // resolves to `None`.
+async fn shell_chunks_carry_their_own_call_to_their_own_block() {
+    // One agent runs two `run_shell` calls with the identical command: the
+    // chunk itself carries the producing call's provider id from the tool's
+    // context, so each streams to its own call even though the commands match,
+    // and a chunk no call owns stays unidentified rather than borrowing one.
     let items = vec![
         subagent_start("w1"),
         StreamItem::ToolStart {
@@ -3094,36 +3094,36 @@ async fn shell_chunks_resolve_to_their_own_concurrent_calls() {
         },
         StreamItem::ToolStart {
             name: "run_shell".into(),
-            args: serde_json::json!({ "command": "cargo clippy" }),
+            args: serde_json::json!({ "command": "cargo test" }),
             parent: Some("w1".into()),
             call_id: "s2".into(),
         },
         StreamItem::ShellOutput {
             parent: Some("w1".into()),
-            command: "cargo clippy".into(),
-            stdout: "clippy tail".into(),
+            call_id: Some("s2".into()),
+            stdout: "second tail".into(),
             stderr: String::new(),
         },
         StreamItem::ShellOutput {
             parent: Some("w1".into()),
-            command: "cargo test".into(),
-            stdout: "test tail".into(),
+            call_id: Some("s1".into()),
+            stdout: "first tail".into(),
+            stderr: String::new(),
+        },
+        StreamItem::ShellOutput {
+            parent: Some("w1".into()),
+            call_id: None,
+            stdout: "nested tail".into(),
             stderr: String::new(),
         },
         StreamItem::ToolResult {
             name: "run_shell".into(),
-            output: "exit 0\ntest tail".into(),
+            output: "exit 0\nfirst tail".into(),
             ok: true,
             parent: Some("w1".into()),
             file_change: None,
             streams: None,
             call_id: "s1".into(),
-        },
-        StreamItem::ShellOutput {
-            parent: Some("w1".into()),
-            command: "cargo test".into(),
-            stdout: "straggler".into(),
-            stderr: String::new(),
         },
         subagent_result("w1"),
         StreamItem::Done {
@@ -3154,51 +3154,12 @@ async fn shell_chunks_resolve_to_their_own_concurrent_calls() {
     assert_eq!(
         chunks,
         vec![
-            (Some("w1".into()), Some("s2".into()), "clippy tail".into()),
-            (Some("w1".into()), Some("s1".into()), "test tail".into()),
-            (Some("w1".into()), None, "straggler".into()),
+            (Some("w1".into()), Some("s2".into()), "second tail".into()),
+            (Some("w1".into()), Some("s1".into()), "first tail".into()),
+            (Some("w1".into()), None, "nested tail".into()),
         ],
-        "each chunk routes to its own call; the settled call's chunk is unresolved"
+        "each chunk rides its own call id; an unidentified chunk stays None"
     );
-}
-
-#[tokio::test]
-async fn ambiguous_shell_chunk_stays_unresolved() {
-    // Two concurrent calls running the identical command cannot be told
-    // apart: the chunk resolves to `None` instead of guessing.
-    let items = vec![
-        subagent_start("w1"),
-        StreamItem::ToolStart {
-            name: "run_shell".into(),
-            args: serde_json::json!({ "command": "cargo test" }),
-            parent: Some("w1".into()),
-            call_id: "s1".into(),
-        },
-        StreamItem::ToolStart {
-            name: "run_shell".into(),
-            args: serde_json::json!({ "command": "cargo test" }),
-            parent: Some("w1".into()),
-            call_id: "s2".into(),
-        },
-        StreamItem::ShellOutput {
-            parent: Some("w1".into()),
-            command: "cargo test".into(),
-            stdout: "tail".into(),
-            stderr: String::new(),
-        },
-        StreamItem::Done {
-            text: "done".into(),
-            usage: TokenUsage::default(),
-        },
-    ];
-    let (_session, mut event_rx, _done_rx) =
-        spawn_preempt_stream(items, SteerSignal::default(), DenyCut::default(), 1).await;
-
-    while let Some(event) = event_rx.recv().await {
-        if let Event::ToolOutput { call_id, .. } = event {
-            assert_eq!(call_id, None, "identical commands stay ambiguous");
-        }
-    }
 }
 
 #[tokio::test]
@@ -3210,7 +3171,7 @@ async fn merged_turn_channels_follow_their_tool_start() {
     let _ = chunk_tx
         .send(crate::tools::ShellChunk {
             parent: Some("w1".into()),
-            command: "cargo test".into(),
+            call_id: Some("s1".into()),
             stdout: "tail".into(),
             stderr: String::new(),
         })
@@ -3244,7 +3205,7 @@ async fn merged_turn_channels_follow_their_tool_start() {
         "the ToolStart is polled first: {items:?}"
     );
     assert!(
-        matches!(&items[1], StreamItem::ShellOutput { command, .. } if command == "cargo test"),
+        matches!(&items[1], StreamItem::ShellOutput { call_id, .. } if call_id.as_deref() == Some("s1")),
         "the chunk follows: {items:?}"
     );
 }

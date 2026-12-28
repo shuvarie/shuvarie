@@ -150,55 +150,10 @@ pub(super) fn push_subagent_reasoning(
     });
 }
 
-/// Resolve a streamed shell chunk to the still-running `run_shell` call it
-/// belongs to. Candidates are the pending calls of the chunk's agent (the main
-/// map for `parent: None`, the subagent-spawn map otherwise) whose name and
-/// serialized command match the chunk; a single match identifies the call, an
-/// ambiguous or already-settled call stays unresolved.
-pub(super) fn resolve_shell_call(
-    parent: &Option<String>,
-    command: &str,
-    pending_tool_args: &std::collections::HashMap<String, PendingTool>,
-    pending_subagent_tools: &std::collections::HashMap<String, PendingTool>,
-) -> Option<String> {
-    let matched: Vec<&String> = match parent {
-        None => pending_tool_args
-            .iter()
-            .filter(|(_, pending)| {
-                pending.name == "run_shell"
-                    && args_command(&pending.args_json).as_deref() == Some(command)
-            })
-            .map(|(id, _)| id)
-            .collect(),
-        Some(_) => pending_subagent_tools
-            .iter()
-            .filter(|(_, pending)| {
-                &pending.parent == parent
-                    && pending.name == "run_shell"
-                    && args_command(&pending.args_json).as_deref() == Some(command)
-            })
-            .map(|(id, _)| id)
-            .collect(),
-    };
-    match matched.as_slice() {
-        [id] => Some((*id).clone()),
-        _ => None,
-    }
-}
-
-pub(super) fn args_command(args_json: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(args_json)
-        .ok()?
-        .get("command")?
-        .as_str()
-        .map(str::to_owned)
-}
-
 /// Merge the turn's live side channels into the turn stream: `run_shell`'s
 /// output chunks become `StreamItem`s the stream loop handles like any other
-/// item. `select_all` polls the LLM/worker sub-streams first, so a call's
-/// `ToolStart` is always processed before its own chunks and the chunk resolves
-/// to its call id.
+/// item. Each chunk carries the producing call's provider id from the tool's
+/// context, so the stream loop routes it to that call's block directly.
 pub(super) fn merge_turn_channels(
     stream: shuvarie_llm::StreamStream,
     shell_rx: tokio::sync::mpsc::Receiver<crate::tools::ShellChunk>,
@@ -209,7 +164,7 @@ pub(super) fn merge_turn_channels(
         Some((
             shuvarie_llm::StreamItem::ShellOutput {
                 parent: chunk.parent,
-                command: chunk.command,
+                call_id: chunk.call_id,
                 stdout: chunk.stdout,
                 stderr: chunk.stderr,
             },
