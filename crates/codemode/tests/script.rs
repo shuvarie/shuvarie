@@ -348,6 +348,39 @@ async fn the_operation_limit_stops_a_runaway_script() {
 }
 
 #[tokio::test]
+async fn the_operation_limit_counts_work_inside_closures() {
+    let limits = Limits {
+        max_operations: Some(10_000),
+        ..Limits::default()
+    };
+    let (outcome, _) = execute_with(
+        "[1].map(|v| { let x = 0; while true { x += 1; } x })",
+        limits,
+        stub(),
+        catalog(),
+    )
+    .await;
+
+    let error = error(&outcome);
+    assert_eq!(error.kind, ErrorKind::Limit);
+    assert!(
+        error.message.contains("operation limit"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn the_map_size_limit_applies_to_index_assignment() {
+    let (outcome, _) =
+        execute_canned("let m = #{}; for i in 0..100_000 { m[`k${i}`] = i; } m.len()").await;
+
+    let error = error(&outcome);
+    assert_eq!(error.kind, ErrorKind::Limit);
+    assert!(error.message.contains("size limit"), "{}", error.message);
+}
+
+#[tokio::test]
 async fn the_timeout_stops_a_runaway_script() {
     let limits = Limits {
         timeout: Some(Duration::from_millis(50)),

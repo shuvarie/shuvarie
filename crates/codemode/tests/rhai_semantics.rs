@@ -32,8 +32,8 @@
 //! - `try`/`catch` is a statement whose value is always `()`, so a fallback has
 //!   to be assigned to a variable declared before it. `throw` is a statement
 //!   too and cannot appear in an expression.
-//! - Not every runtime error carries a position: an arithmetic failure has
-//!   none, while a missing function does.
+//! - Not every runtime error carries a position: a data race raised at the
+//!   native-call boundary has none, while a missing function does.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -82,7 +82,7 @@ fn import_resolves_nothing() {
 /// the turn's permission flow), never elided as an unused effect, never folded
 /// or reused for a second evaluation.
 ///
-/// Rhai 1.27 does none of those even for a naively registered function, so this
+/// Rhai 1.28 does none of those even for a naively registered function, so this
 /// test would pass without the marking. It asserts the guarantee we rely on
 /// rather than Rhai's current optimizer: the naive metadata (pure, cacheable)
 /// is the opposite of what a tool call is, so it stays marked.
@@ -446,6 +446,17 @@ fn mutating_methods_return_nothing_and_the_rest_return_a_value() {
         json!("ab--")
     );
     assert_eq!(eval(&engine, r#"type_of("ab".pad(4, "-"))"#), json!("()"));
+    // An empty padding string is a no-op rather than a hang (fixed in 1.28).
+    assert_eq!(
+        eval(&engine, r#"let s = "ab"; s.pad(4, ""); s"#),
+        json!("ab")
+    );
+    // `append` mutates in place as the table says (fixed in 1.28).
+    assert_eq!(
+        eval(&engine, r#"let s = "ab"; s.append("cd"); s"#),
+        json!("abcd")
+    );
+    assert_eq!(eval(&engine, r#"type_of("ab".append("cd"))"#), json!("()"));
     assert_eq!(
         eval(&engine, r#"let s = "hello"; s.crop(1); s"#),
         json!("ello")
@@ -634,7 +645,7 @@ fn a_closure_cannot_touch_the_value_it_is_iterating() {
             innermost_is_data_race(&err),
             "`{method}` should hold the map: {err}"
         );
-        // 1.27 raises the race at the native-call boundary: no `ErrorInFunctionCall`
+        // 1.28 raises the race at the native-call boundary: no `ErrorInFunctionCall`
         // frames, and no position either -- so the result block renders no
         // `at line`, and can only describe the shape rather than point at it.
         assert!(matches!(*err, EvalAltResult::ErrorDataRace(..)), "{err}");
@@ -755,7 +766,7 @@ fn map_literal_keys_are_literals_not_expressions() {
 /// The skill's tables are a lookup aid, so an entry that does not run costs a
 /// whole round trip. These are the Rhai cheat sheet entries that this engine
 /// does **not** have -- the sheet tracks a newer Rhai than the one codemode
-/// builds (1.27, default features plus `serde`).
+/// builds (1.28, default features plus `serde`).
 ///
 /// Pinned rather than merely omitted: if an upgrade adds one, the reference
 /// should gain the row, and this test is where that shows up.
@@ -897,6 +908,8 @@ fn numbers_have_power_and_bits_but_no_bitwise_not() {
     assert_eq!(eval(&engine, "0o755"), json!(493));
     assert_eq!(eval(&engine, "0xFF"), json!(255));
     assert_eq!(eval(&engine, "1_000_000"), json!(1_000_000));
+    // A sign on a radix literal is accepted and negates it (fixed in 1.28).
+    assert_eq!(eval(&engine, "-0xFF"), json!(-255));
     let err = engine.eval::<Dynamic>("!0").unwrap_err();
     assert!(
         matches!(*err, EvalAltResult::ErrorFunctionNotFound(..)),
@@ -1022,6 +1035,11 @@ fn container_helpers_follow_the_reference() {
         eval(&engine, "let a = [1, 2, 3, 4]; a.retain(|v| v % 2 == 0); a"),
         json!([2, 4])
     );
+    // Keeping none removes every item (fixed in 1.28).
+    assert_eq!(
+        eval(&engine, "let a = [1, 2]; a.retain(|v| false); a"),
+        json!([])
+    );
     assert_eq!(
         eval(
             &engine,
@@ -1030,16 +1048,27 @@ fn container_helpers_follow_the_reference() {
         json!([[2, 3], [1]])
     );
 
-    // Sorting takes a comparator. One parameter is accepted and sorts nothing,
-    // so the second assertion is the one that matters: it pins the silence.
+    // Sorting takes a comparator. The comparator is always called with two
+    // arguments, so a one-parameter closure is not a key extractor: the call
+    // fails with a function-not-found error and leaves the array unchanged.
     assert_eq!(
         eval(&engine, "let a = [3, 1, 2]; a.sort_by(|x, y| x - y); a"),
         json!([1, 2, 3])
     );
+    let err = engine
+        .eval::<Dynamic>("let a = [3, 1, 2]; a.sort_by(|x| x); a")
+        .unwrap_err();
+    assert!(
+        matches!(*err, EvalAltResult::ErrorFunctionNotFound(..)),
+        "a one-parameter closure is called with two arguments: {err}"
+    );
     assert_eq!(
-        eval(&engine, "let a = [3, 1, 2]; a.sort_by(|x| x); a"),
+        eval(
+            &engine,
+            "let a = [3, 1, 2]; try { a.sort_by(|x| x); } catch (e) { } a"
+        ),
         json!([3, 1, 2]),
-        "a one-parameter closure silently sorts nothing"
+        "a failing comparator leaves the array unchanged"
     );
     // `order_by` returns a copy; `sort_by` sorts in place.
     assert_eq!(
@@ -1055,6 +1084,14 @@ fn container_helpers_follow_the_reference() {
     // `get` is total where indexing is not, `split(at)` halves, and `zip`
     // takes its combiner rather than building pairs.
     assert_eq!(eval(&engine, "type_of([1].get(5))"), json!("()"));
+    // A negative index counts from the end; one before the start is still
+    // out of range and changes nothing (fixed in 1.28).
+    assert_eq!(eval(&engine, "[1, 2, 3].get(-1)"), json!(3));
+    assert_eq!(eval(&engine, "type_of([1, 2, 3].get(-9))"), json!("()"));
+    assert_eq!(
+        eval(&engine, "let a = [1, 2]; a.set(-9, 0); a"),
+        json!([1, 2])
+    );
     assert_eq!(eval(&engine, "[1, 2, 3, 4].split(2)"), json!([3, 4]));
     assert_eq!(
         eval(&engine, r#"[1, 2].zip([10, 20], |a, b| a + b)"#),
@@ -1076,5 +1113,21 @@ fn container_helpers_follow_the_reference() {
     assert!(
         err.to_string().contains("expecting map"),
         "a top-level JSON array is rejected: {err}"
+    );
+    // `to_json` round-trips Unicode and a char as valid JSON (fixed in 1.28),
+    // and `parse_json` accepts JSON literal tokens only -- no expressions.
+    assert_eq!(
+        eval(
+            &engine,
+            r#"parse_json(#{ name: "héllo", ch: 'x' }.to_json()).name"#
+        ),
+        json!("héllo")
+    );
+    let err = engine
+        .eval::<Dynamic>(r#"parse_json("{\"a\": 1 + 1}")"#)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Invalid symbol"),
+        "an expression in JSON text is rejected: {err}"
     );
 }

@@ -252,7 +252,7 @@ enabled.
    namespaces without `import`, `Fn`/`FnPtr`, `on_progress` interrupt with
    `set_max_*`, `rhai::serde` JSON ↔ `Dynamic` (null → `()`, integers, `u64`
    beyond `i64::MAX`), top-level `return`, `exit()`. The spike's assertions
-   become `crates/codemode/tests/spike.rs`.
+   become `crates/codemode/tests/rhai_semantics.rs`.
 1. **`crates/codemode`.** `spec` / `render` / `convert` / `script` / `doc`, with
    the `ToolInvoker` trait. Unit tests: schema→signature rendering (optionals,
    enums, arrays, nesting), conversion round-trips, limits, error paths.

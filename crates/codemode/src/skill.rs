@@ -12,15 +12,15 @@
 //! The shape of this document follows the Rhai cheat sheet
 //! (<https://optozorax.github.io/rhai_cheats/>) where a lookup table is the
 //! right form, and the function lists were taken from the Rhai Book
-//! (<https://rhai.rs/book/>), which documents this same 1.27 series.
+//! (<https://rhai.rs/book/>), which documents this same 1.28 series.
 //!
 //! Every claim has been checked against the Rhai this tool actually builds
-//! (1.27, default features plus `serde`) by running it, because both sources
+//! (1.28, default features plus `serde`) by running it, because both sources
 //! describe the language in general and this build is behind in places. A table
 //! entry the engine rejects is worse than no entry, so `round(x, n)`, `substr`,
 //! string `find`, `get(k, d)`, `for key in map`, `this` methods, method-call
 //! sugar on script functions, `let x = try { }`, and BLOBs are all absent here
-//! because they do not run -- and `tests/spike.rs` pins each one that would
+//! because they do not run -- and `tests/rhai_semantics.rs` pins each one that would
 //! otherwise be tempting, so an upgrade that adds one fails the build instead
 //! of leaving this document quietly wrong.
 
@@ -285,10 +285,10 @@ give `()` when nothing matches), `index_of(v)`, `contains(v)`.
 **Sorting** is `sort()` and `sort_desc()` for plain values, and a **comparator**
 closure -- two parameters, negative/zero/positive -- for anything else.
 `sort_by(|a, b| ...)` sorts in place and `order_by(|a, b| ...)` hands back an
-ordered copy, leaving the original alone. A one-parameter closure is accepted
-and sorts nothing at all, which is the trap: it looks like a key extractor and
-silently returns the list in the order it arrived. `order_by` is the one to
-reach for on tool results:
+ordered copy, leaving the original alone. The comparator is always called with
+**two** arguments, so a one-parameter closure is not a key extractor: it fails
+with a function-not-found error and leaves the array unchanged. `order_by` is
+the one to reach for on tool results:
 
 ```rhai
 let rows = [#{ name: "b", n: 2 }, #{ name: "a", n: 3 }];
@@ -343,7 +343,8 @@ builds a new map from the old one's entries. `to_json()` renders a map as a JSON
 string, and `parse_json(text)` turns one back into a map -- useful when a tool
 answers in JSON rather than prose. It insists on an object at the top level: a
 bare JSON array is a type error, so wrap it (`{"rows": [...]}`) or leave the
-text alone.
+text alone. Only JSON literal tokens are accepted: expressions inside the text
+are rejected rather than evaluated.
 
 **A map is not iterable** and its entries do not destructure: walk `m.keys()` and
 index. This is the one place Rhai differs from JavaScript most sharply.
