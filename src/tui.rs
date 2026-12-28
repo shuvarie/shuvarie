@@ -323,6 +323,7 @@ pub async fn run_tui(
         ui,
         config.keys.clone(),
         codemode::CodemodePrefs::from_config(&config.codemode),
+        config.assisted_by.clone(),
         theme,
         theme_set,
         detected,

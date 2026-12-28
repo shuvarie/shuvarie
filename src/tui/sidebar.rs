@@ -1295,7 +1295,7 @@ mod tests {
             "peaks": { "periods": [{ "start": "09:00", "end": "12:00" }] },
             "models": [{
                 "id": "m",
-                "modelCode": "test-org/m",
+                "modelCode": "m",
                 "name": "M",
                 "reasoning": false,
                 "attachment": false,

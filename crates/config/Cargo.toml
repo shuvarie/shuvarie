@@ -11,6 +11,7 @@ categories = ["config", "parser-implementations"]
 [dependencies]
 dirs.workspace = true
 kdl.workspace = true
+minijinja.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

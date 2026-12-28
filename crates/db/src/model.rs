@@ -201,7 +201,7 @@ pub struct Message {
     /// main-request context footprint and cache metrics.
     pub request_json: String,
     /// The assisted-by code of the model that produced this assistant message
-    /// — the catalog's `org/model`, or the configured id for a custom model;
+    /// — the catalog's model code, or the configured id for a custom model;
     /// `None` for user rows, compaction summaries, imported sessions, and
     /// rows written before attribution existed.
     pub model_code: Option<String>,

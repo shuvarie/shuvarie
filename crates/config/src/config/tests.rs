@@ -418,6 +418,58 @@ fn save_and_reload_via_temp_file() {
 }
 
 #[test]
+fn assisted_by_format_parses_and_round_trips() {
+    let template = r#"Assisted-By: {{ agent }}:{{ codes | join(", ") }}"#;
+    let text = format!("assisted-by {{\n    format {template:?}\n}}");
+    let parsed = config_kdl::from_kdl(&text).unwrap();
+    assert_eq!(parsed.assisted_by.format.as_deref(), Some(template));
+
+    let saved = config_kdl::to_kdl(&parsed).unwrap();
+    assert!(saved.contains("assisted-by"), "must serialize: {saved}");
+    assert!(
+        saved.contains("format"),
+        "the format node must serialize: {saved}"
+    );
+    assert_eq!(config_kdl::from_kdl(&saved).unwrap(), parsed);
+}
+
+#[test]
+fn assisted_by_absent_is_default_and_writes_nothing() {
+    let parsed = config_kdl::from_kdl("ui { frame-rate 30 }").unwrap();
+    assert_eq!(parsed.assisted_by, AssistedByConfig::default());
+    let text = config_kdl::to_kdl(&parsed).unwrap();
+    assert!(!text.contains("assisted-by"), "{text}");
+}
+
+#[test]
+fn assisted_by_rejects_malformed_templates_and_shapes() {
+    for text in [
+        r#"assisted-by { format "{{ agent" }"#,
+        r#"assisted-by { format "{{ modle }}" }"#,
+        r#"assisted-by { format "" }"#,
+        r#"assisted-by { format "x" "y" }"#,
+        r#"assisted-by "x""#,
+    ] {
+        let err = config_kdl::from_kdl(text).unwrap_err();
+        assert!(
+            err.to_string().contains("assisted-by") || err.to_string().contains("format"),
+            "{text}: {err}"
+        );
+    }
+}
+
+#[test]
+fn assisted_by_section_overrides_wholesale() {
+    let global = r#"assisted-by { format "{{ agent }}" }"#;
+    let local = "assisted-by { }";
+    let mut config = config_kdl::from_kdl(global).unwrap();
+    assert!(config.assisted_by.format.is_some());
+    let layer = parse_layer(local).unwrap();
+    merge_layer(&mut config, &layer);
+    assert_eq!(config.assisted_by, AssistedByConfig::default());
+}
+
+#[test]
 fn local_config_candidates_paths() {
     let candidates = Config::local_config_candidates(std::path::Path::new("/proj"));
     assert_eq!(

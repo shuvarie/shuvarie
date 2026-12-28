@@ -154,12 +154,13 @@ kdl = "6.7"
 regex = "1"
 reqwest = "0.13"
 rhai = { version = "1.27", features = ["serde"] }
+minijinja = "3"
 # The fork: one package, so one line. `reqwest` is the bundled transport the
 # OAuth paths resolve a credential through before any client exists, and
 # `rustls` is its TLS.
 riglite = { version = "0.48", features = ["typesafeai"] }
 rmcp = { version = "3.4", default-features = false }
-selune = "0.6"
+selune = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.11"

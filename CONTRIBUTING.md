@@ -57,28 +57,29 @@ please add the following text at the top of the commit description (next line of
 > If you use Shuvarie, you can use the `/assisted-by` slash command in an existing session for generating the information with ease.
 
 ```
-Assisted-By: <model vendor>/<model name>[, <other models>...] via <tool name>[, <other models and tools>...]
+Assisted-By: <agent>:<model-code>[,<model-code>...][, <agent>:<model-code>...]
 ```
 
 For example,
 
 ```
-Assisted-By: anthropic/Claude-Fable-5 via OpenCode
+Assisted-By: OpenCode:claude-fable-5
 ```
 
-If multiple models are involved within the same tool:
+If multiple models are involved within the same agent (Shuvarie's model codes are
+listed in first-use order):
 
 ```
-Assisted-By: moonshotai/Kimi-K3, zai-org/GLM-5.3-Flash via Shuvarie
+Assisted-By: Shuvarie:kimi-k3, glm-5.3-flash
 ```
 
-If multiple tools are involved:
+If multiple agents are involved:
 
 ```
-Assisted-By: zai-org/GLM-5.3 via OpenCode, zai-org/GLM-5.3 via Crush
+Assisted-By: OpenCode:glm-5.3, Crush:glm-5.3
 ```
 
-This is **not** a hard-line standard (but better to be uniformed), check the org and model IDs on Hugging Face as a reference.
+This is **not** a hard-line standard (but better to be uniformed), check the model IDs on Hugging Face as a reference.
 The purpose of this rule is to inform other contributors how you have achieved the result.
 
 Disclosure of the model provider (i.e., OpenRouter, Ollama Cloud, OpenCode Zen, Crush Hyper, etc.) is **not required**.

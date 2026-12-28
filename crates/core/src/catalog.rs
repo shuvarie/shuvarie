@@ -695,7 +695,7 @@ pub fn model_display_name<'a>(provider: &'a Provider, model_id: &str) -> Option<
 }
 
 /// The assisted-by code for a resolved model: the catalog's model code
-/// (`org/model[:variant]`) when the provider knows the model, else the model id
+/// (`model[:variant]`) when the provider knows the model, else the model id
 /// exactly as configured. A custom model id — the model picker's free-text row,
 /// or a model a registry does not list — therefore still names the model in the
 /// `Assisted-By:` trailer. `None` only when the id is blank.
@@ -1075,10 +1075,9 @@ mod tests {
     }
 
     fn model_code(id: &str) -> selune::ModelCode {
-        let (body, variant) = id.split_once(':').unwrap_or((id, ""));
-        let (org, model) = body.split_once('/').unwrap_or(("test-org", body));
+        let (model, variant) = id.split_once(':').unwrap_or((id, ""));
         let variant = (!variant.is_empty()).then_some(variant);
-        selune::ModelCode::new(org, model, variant).unwrap()
+        selune::ModelCode::new(model, variant).unwrap()
     }
 
     fn test_provider(id: &str, models: impl IntoIterator<Item = (&'static str, i64)>) -> Provider {
@@ -1111,7 +1110,7 @@ mod tests {
             ("gpt-5.4", 128_000),
             ("gpt-5.4-mini", 400_000),
             ("claude-sonnet-4-5-20250929", 200_000),
-            ("moonshotai/kimi-k2-instruct", 131_072),
+            ("kimi-k2-instruct", 131_072),
         ];
         let provider = test_provider("acme", models);
         fn id_of(m: Option<&selune::Model>) -> Option<&str> {
@@ -1121,7 +1120,7 @@ mod tests {
         assert_eq!(id_of(find_model(&provider, "gpt-5.4")), Some("gpt-5.4"));
         assert_eq!(
             id_of(find_model(&provider, "moonshotai/kimi-k2-instruct")),
-            Some("moonshotai/kimi-k2-instruct")
+            Some("kimi-k2-instruct")
         );
         assert_eq!(
             id_of(find_model(&provider, "moonshotai/gpt-5.4")),
@@ -1198,7 +1197,7 @@ mod tests {
 
         assert_eq!(
             model_code_or_id(Some(&provider), "glm-5.3-flash").as_deref(),
-            Some("test-org/glm-5.3-flash:cloud"),
+            Some("glm-5.3-flash:cloud"),
             "a catalog model resolves to its assisted-by code through its alias"
         );
         assert_eq!(

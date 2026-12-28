@@ -185,4 +185,25 @@ contextually (selection, draft, empty composer). Footer hints reflect the
 configured chords. Overlay-local keys and text-editing/navigation chords are
 not remapped by this section.
 
+### Assisted-By trailer
+
+> *Speak of the hands that forged your work:*
+
+`/assisted-by` renders and copies a disclosure line for the session's models.
+The default format is `Assisted-By: <agent>:<model-code>[,<model-code>...]`
+(`Assisted-By: Shuvarie:glm-5.3-flash, deepseek-v4`). Override it with a
+[Minijinja](https://docs.rs/minijinja) template under a top-level `assisted-by`
+section in `shuvarie.kdl` or the global `config.kdl`:
+
+```kdl
+assisted-by {
+    format "Assisted-By: {{ agent }}:{{ codes | join(\", \") }}"
+}
+```
+
+The template sees `agent` (always `Shuvarie`), `models` (each use as
+`{ code, scene }`, with `scene` none for the built-in Default scene), and `codes`
+(the model codes in first-use order). A malformed template is rejected when the
+config loads.
+
 > The wards are set, the pact is sworn, the dice are cast. Ride forth, True Soul — the dungeon awaits. ⚔️

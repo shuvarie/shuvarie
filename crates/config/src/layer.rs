@@ -47,6 +47,7 @@ pub(crate) fn merge_layer(config: &mut Config, layer: &ConfigLayer) {
             "db" => config.db = layer.config.db.clone(),
             "embedding" => config.embedding = layer.config.embedding.clone(),
             "agent" => config.agent = layer.config.agent.clone(),
+            "assisted-by" => config.assisted_by = layer.config.assisted_by.clone(),
             "attachments" => config.attachments = layer.config.attachments.clone(),
             "skills" => config.skills = layer.config.skills.clone(),
             "default-providers" => {

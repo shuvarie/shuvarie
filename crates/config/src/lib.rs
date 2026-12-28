@@ -1,6 +1,7 @@
 //! Shuvarie configuration: the KDL config schema, its layering, and the
 //! per-user trust, connection and key-binding state.
 
+mod assisted_by;
 mod config;
 mod config_kdl;
 mod connections;
@@ -21,6 +22,9 @@ mod tools;
 mod trusts;
 mod trusts_kdl;
 
+pub use self::assisted_by::{
+    AGENT_NAME, AssistedByConfig, AssistedByModel, DEFAULT_FORMAT, validate_format,
+};
 pub use self::config::*;
 pub use self::connections::{
     Active, Connections, DecisionActive, DecisionProviderConfig, ProviderConfig, normalize_env_name,

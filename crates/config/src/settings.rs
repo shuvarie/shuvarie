@@ -419,6 +419,21 @@ settings_catalogue! {
             Ok(())
         },
     },
+    AssistedByFormat => {
+        section: "Assisted-By",
+        label: "Format",
+        description: "Minijinja template for the Assisted-By trailer: `agent`, `models` (`code`, `scene`), `codes`.",
+        kind: SettingKind::OptionalText,
+        get: |config: &Config| SettingValue::OptionalText(config.assisted_by.format.clone()),
+        set: |config: &mut Config, value: &SettingValue| -> Result<()> {
+            let format = optional_string(value.clone().text().unwrap_or(None))?;
+            if let Some(template) = &format {
+                crate::assisted_by::validate_format(template).map_err(setting_error)?;
+            }
+            config.assisted_by.format = format;
+            Ok(())
+        },
+    },
     UiImageProtocol => {
         section: "Interface",
         label: "Image protocol",
@@ -1220,6 +1235,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(config.shell.path, None);
+        assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn assisted_by_format_setting_validates_and_clears() {
+        let id = SettingId::AssistedByFormat;
+        let template = r#"{{ agent }}:{{ codes | join(", ") }}"#;
+        let mut config = Config::default();
+        id.set(
+            &mut config,
+            &SettingValue::OptionalText(Some(template.to_string())),
+        )
+        .unwrap();
+        assert_eq!(config.assisted_by.format.as_deref(), Some(template));
+
+        let err = id
+            .set(
+                &mut config,
+                &SettingValue::OptionalText(Some("{{ agent".to_string())),
+            )
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::Setting(_)));
+        assert_eq!(
+            config.assisted_by.format.as_deref(),
+            Some(template),
+            "a rejected template changes nothing"
+        );
+
+        id.set(
+            &mut config,
+            &SettingValue::OptionalText(Some("   ".to_string())),
+        )
+        .unwrap();
+        assert_eq!(config.assisted_by.format, None);
         assert_eq!(config, Config::default());
     }
 

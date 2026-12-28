@@ -244,10 +244,11 @@ mod tests {
     }
 
     fn plain_model(id: &str) -> selune::Model {
-        let (org, model) = id.split_once('/').unwrap_or(("test-org", id));
+        let (model, variant) = id.split_once(':').unwrap_or((id, ""));
+        let variant = (!variant.is_empty()).then_some(variant);
         selune::Model {
             id: id.to_string(),
-            model_code: selune::ModelCode::new(org, model, None).expect("model code"),
+            model_code: selune::ModelCode::new(model, variant).expect("model code"),
             name: id.to_string(),
             reasoning: false,
             reasoning_options: Vec::new(),

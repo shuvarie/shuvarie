@@ -822,7 +822,7 @@ impl CoreCtx {
             codemode,
         );
         // The turn's attribution: the resolved model's assisted-by code — the
-        // catalog's `org/model` code when the model is known, else its
+        // catalog's model code when the model is known, else its
         // configured id (a custom model outside the catalog) — plus the scene
         // the request runs under. Persisted with the assistant row and
         // recorded in the session's per-model usage list when the turn

@@ -112,7 +112,7 @@ pub struct FileMessage {
     /// Usage of the turn's last main-stream request.
     #[serde(default)]
     pub request: TokenUsage,
-    /// The model's assisted-by code — the catalog's `org/model`, or the
+    /// The model's assisted-by code — the catalog's model code, or the
     /// configured id for a custom model — that produced this assistant
     /// message; `None` for user rows, summaries, and pre-attribution data.
     #[serde(default)]

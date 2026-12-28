@@ -656,10 +656,9 @@ mod tests {
     use selune::{InferenceProvider, Model as SeluneModel, ModelLimit};
 
     fn model_code(id: &str) -> selune::ModelCode {
-        let (body, variant) = id.split_once(':').unwrap_or((id, ""));
-        let (org, model) = body.split_once('/').unwrap_or(("test-org", body));
+        let (model, variant) = id.split_once(':').unwrap_or((id, ""));
         let variant = (!variant.is_empty()).then_some(variant);
-        selune::ModelCode::new(org, model, variant).unwrap()
+        selune::ModelCode::new(model, variant).unwrap()
     }
 
     fn registry_provider(id: &str, name: &str, models: &[&str]) -> Provider {

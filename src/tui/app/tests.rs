@@ -9,6 +9,7 @@ fn app_with(connections: Connections) -> App {
         UiPrefs::default(),
         KeysConfig::default(),
         CodemodePrefs::default(),
+        AssistedByConfig::default(),
         shuvarie_core::ResolvedTheme::faerun(),
         ThemeSet::default(),
         ThemeVariant::Dark,
@@ -30,6 +31,7 @@ fn app_with_rx(
         UiPrefs::default(),
         KeysConfig::default(),
         CodemodePrefs::default(),
+        AssistedByConfig::default(),
         shuvarie_core::ResolvedTheme::faerun(),
         ThemeSet::default(),
         ThemeVariant::Dark,
@@ -59,6 +61,7 @@ fn app_with_theme_pref(pref: Option<&str>) -> App {
         ui,
         KeysConfig::default(),
         CodemodePrefs::default(),
+        AssistedByConfig::default(),
         theme,
         theme_set,
         detected,
@@ -4440,5 +4443,42 @@ fn settings_loaded_applies_the_ui_prefs_live() {
     assert!(
         take_commands(&mut rx).is_empty(),
         "a snapshot from opening settings does not broadcast a reload"
+    );
+}
+
+#[test]
+fn settings_loaded_updates_the_assisted_by_format() {
+    let (mut app, _rx) = app_with_rx(connected());
+    active_session(&mut app);
+    app.session.models_used = vec![shuvarie_core::ModelUsage {
+        code: "glm-5.3-flash".into(),
+        scene: None,
+    }];
+
+    let mut effective = shuvarie_core::Config::default();
+    effective.assisted_by.format = Some("{{ agent }}/{{ codes | join(\", \") }}".into());
+    let snapshot = shuvarie_core::SettingsSnapshot {
+        global: shuvarie_core::Config::default(),
+        local: shuvarie_core::Config::default(),
+        effective,
+        global_path: PathBuf::from("/tmp/global.kdl"),
+        local_path: PathBuf::from("/tmp/local.kdl"),
+        local_writable: true,
+        local_readonly_reason: None,
+        explicit_config: false,
+    };
+    app.update(AppMessage::SettingsLoaded {
+        snapshot: Box::new(snapshot),
+    });
+
+    app.run_command(CommandAction::AssistedBy, None);
+    let effects = app.update(AppMessage::AssistedBy(AssistedByMessage::Copy));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [AppEffect::CopyToClipboard(content)]
+                if content == "Shuvarie/glm-5.3-flash"
+        ),
+        "the popup renders with the configured format: {effects:?}"
     );
 }

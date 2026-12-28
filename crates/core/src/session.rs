@@ -7,7 +7,7 @@ use shuvarie_llm::{Role, TokenUsage};
 use crate::tool_record::ToolRecord;
 
 /// One entry of the session's per-model usage: the model's assisted-by code
-/// (the catalog's `org/model`, or the configured id for a custom model) plus
+/// (the catalog's model code, or the configured id for a custom model) plus
 /// the non-Default scene that first used it (`None` when the model has only
 /// served the Default scene). Deduped by code, ordered by first use; drives the
 /// `/assisted-by` popup.
@@ -42,7 +42,7 @@ fn request_usage_of(m: &StoredMessage) -> Option<TokenUsage> {
 /// their footer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MessageMeta {
-    /// The model's assisted-by code: the catalog's `org/model`, or the
+    /// The model's assisted-by code: the catalog's model code, or the
     /// configured id for a custom model; `None` when the row predates
     /// attribution.
     pub model_code: Option<String>,

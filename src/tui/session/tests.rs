@@ -433,7 +433,7 @@ fn peak_schedule_fixture() -> shuvarie_core::peaks::PeakSchedule {
         "peaks": { "periods": [{ "start": "09:00", "end": "12:00" }] },
         "models": [{
             "id": "m",
-            "modelCode": "test-org/m",
+            "modelCode": "m",
             "name": "M",
             "reasoning": false,
             "attachment": false,

@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod apply_patch;
+pub mod assisted_by;
 pub mod attachments;
 pub mod catalog;
 pub(crate) mod clipboard;

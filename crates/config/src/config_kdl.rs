@@ -25,6 +25,7 @@ pub(crate) fn from_kdl_with_sections(contents: &str) -> Result<(Config, Vec<Stri
             "db" => config.db = parse_db(node, contents)?,
             "embedding" => config.embedding = parse_embedding(node, contents)?,
             "agent" => config.agent = parse_agent(node, contents)?,
+            "assisted-by" => config.assisted_by = parse_assisted_by(node, contents)?,
             "attachments" => config.attachments = parse_attachments(node, contents)?,
             "lsp" => config.lsp = parse_lsp(node, contents)?,
             "skills" => config.skills = parse_skills(node, contents)?,
@@ -663,6 +664,37 @@ fn parse_agent(node: &KdlNode, input: &str) -> Result<AgentConfig> {
         config.worker_max_turns = value;
     }
     Ok(config)
+}
+
+/// `assisted-by { format "…" }` — the Minijinja template for the `Assisted-By:`
+/// trailer. A malformed template is rejected here rather than at popup time.
+fn parse_assisted_by(node: &KdlNode, input: &str) -> Result<AssistedByConfig> {
+    if node.entries().iter().any(|entry| entry.name().is_none()) {
+        return Err(node_error(
+            input,
+            node,
+            "`assisted-by` takes no positional arguments",
+            None,
+        ));
+    }
+    let mut format = None;
+    for child in child_nodes(node) {
+        if child.name().value() == "format" {
+            let text = parse_prompt_text(input, child, "format")?;
+            if let Some(template) = &text {
+                validate_format(template).map_err(|error| {
+                    node_error(
+                        input,
+                        child,
+                        format!("invalid `format` template: {error}"),
+                        None,
+                    )
+                })?;
+            }
+            set_once(input, child, &mut format, Ok(text))?;
+        }
+    }
+    Ok(AssistedByConfig { format })
 }
 
 /// `attachments { … }` — what the composer's attachments allow:
@@ -3689,6 +3721,7 @@ pub(crate) fn to_kdl(config: &Config) -> Result<String> {
         db_node(&config.db),
         embedding_node(&config.embedding),
         agent_node(&config.agent),
+        assisted_by_node(&config.assisted_by),
         attachments_node(&config.attachments),
         lsp_node(&config.lsp),
         skills_node(&config.skills),
@@ -3918,6 +3951,11 @@ fn agent_node(cfg: &AgentConfig) -> Option<KdlNode> {
         children.push(int_node("worker-max-turns", cfg.worker_max_turns as i128));
     }
     section_node("agent", children)
+}
+
+fn assisted_by_node(cfg: &AssistedByConfig) -> Option<KdlNode> {
+    let format = cfg.format.as_ref()?;
+    section_node("assisted-by", vec![prompt_node("format", format)])
 }
 
 fn lsp_node(cfg: &LspConfigRepr) -> Option<KdlNode> {

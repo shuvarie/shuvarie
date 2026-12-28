@@ -130,7 +130,7 @@ pub struct StoredMessage {
     /// Usage of the turn's last main-stream request, parsed from
     /// `request_json`; all-zero when the row has none.
     pub request: TokenUsage,
-    /// The model's assisted-by code — the catalog's `org/model`, or the
+    /// The model's assisted-by code — the catalog's model code, or the
     /// configured id for a custom model — that produced this assistant
     /// message; `None` for user rows, summaries, and pre-attribution data.
     pub model_code: Option<String>,
@@ -152,7 +152,7 @@ pub struct StoredMessage {
 /// Persisted alongside the row so the `/assisted-by` popup survives restarts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attribution {
-    /// The model's assisted-by code: the catalog's `org/model`, or the
+    /// The model's assisted-by code: the catalog's model code, or the
     /// configured id for a custom model outside the catalog.
     pub model_code: Option<String>,
     /// Scene name; `None` = the built-in Default scene.

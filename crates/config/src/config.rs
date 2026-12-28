@@ -16,6 +16,12 @@ pub struct Config {
 
     pub agent: AgentConfig,
 
+    /// `assisted-by { … }` — the format of the `Assisted-By:` trailer the
+    /// `/assisted-by` command shows and copies. The default is
+    /// `Assisted-By: <agent>:<model-code>[, <model-code>…]`; see
+    /// [`AssistedByConfig`].
+    pub assisted_by: AssistedByConfig,
+
     /// `attachments { … }` — what composing attachments allows and
     /// its external legacy-converter escape hatch (see [`AttachmentsConfig`]).
     pub attachments: AttachmentsConfig,

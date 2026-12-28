@@ -287,7 +287,7 @@ mod tests {
             default_small_model_id: None,
             models: vec![Model {
                 id: "m".to_string(),
-                model_code: ModelCode::new("test-org", "m", None).unwrap(),
+                model_code: ModelCode::new("m", None).unwrap(),
                 name: "M".to_string(),
                 reasoning: false,
                 reasoning_options: Vec::new(),

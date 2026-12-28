@@ -112,7 +112,7 @@ fn catalog_provider_with_model(
         "id": provider_id,
         "models": [{
             "id": model_id,
-            "modelCode": format!("acme/{model_id}"),
+            "modelCode": model_id,
             "name": "Test Model",
             "reasoning": false,
             "attachment": false,

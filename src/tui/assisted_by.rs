@@ -3,9 +3,12 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Paragraph, Wrap};
 use termina::event::{KeyCode, KeyEvent};
 
-use shuvarie_core::ModelUsage;
+use shuvarie_core::{AssistedByConfig, ModelUsage};
 
 use super::{popup, popup::centered_rect, theme};
+
+/// The default trailer's lead, styled apart from the rest of the line.
+const PREFIX: &str = "Assisted-By: ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssistedByMessage {
@@ -21,12 +24,14 @@ pub enum AssistedByEffect {
 }
 
 /// The `/assisted-by` popup: shows the `Assisted-By:` trailer built from the
-/// session's per-model usage (`Enter` copies it, `Escape` closes). The model
-/// list is snapshotted at open; a turn committing while the popup is up
-/// refreshes the content on the next open.
+/// session's per-model usage and the configured `assisted-by` format (`Enter`
+/// copies it, `Escape` closes). The model list is snapshotted and the trailer
+/// rendered at open; a turn committing while the popup is up refreshes the
+/// content on the next open.
 pub struct AssistedByPopup {
     pub open: bool,
-    models: Vec<ModelUsage>,
+    trailer: String,
+    has_models: bool,
     copied: bool,
 }
 
@@ -34,21 +39,25 @@ impl AssistedByPopup {
     pub fn new() -> Self {
         Self {
             open: false,
-            models: Vec::new(),
+            trailer: String::new(),
+            has_models: false,
             copied: false,
         }
     }
 
-    /// Open the popup with the session's deduped per-model usage.
-    pub fn open(&mut self, models: Vec<ModelUsage>) {
+    /// Open the popup with the session's deduped per-model usage, rendered
+    /// through `config`'s assisted-by format.
+    pub fn open(&mut self, config: &AssistedByConfig, models: Vec<ModelUsage>) {
         self.open = true;
-        self.models = models;
+        self.has_models = !models.is_empty();
+        self.trailer = shuvarie_core::assisted_by::render(config, &models);
         self.copied = false;
     }
 
     pub fn close(&mut self) {
         self.open = false;
-        self.models.clear();
+        self.trailer.clear();
+        self.has_models = false;
         self.copied = false;
     }
 
@@ -66,12 +75,12 @@ impl AssistedByPopup {
         }
         match msg {
             AssistedByMessage::Copy => {
-                if self.models.is_empty() {
+                if !self.has_models {
                     return None;
                 }
                 self.copied = true;
                 Some(AssistedByEffect::Copy {
-                    content: self.trailer(),
+                    content: self.trailer.clone(),
                 })
             }
             AssistedByMessage::Cancel => {
@@ -79,21 +88,6 @@ impl AssistedByPopup {
                 Some(AssistedByEffect::Close)
             }
         }
-    }
-
-    /// The trailer line: `Assisted-By: <code>, <code> (Scene) via Shuvarie`.
-    /// Codes appear in first-use order; the first non-Default scene a model
-    /// served is annotated after it.
-    fn trailer(&self) -> String {
-        let parts: Vec<String> = self
-            .models
-            .iter()
-            .map(|usage| match &usage.scene {
-                Some(scene) => format!("{} ({})", usage.code, scene),
-                None => usage.code.clone(),
-            })
-            .collect();
-        format!("Assisted-By: {} via Shuvarie", parts.join(", "))
     }
 
     pub fn view(&self, frame: &mut Frame<'_>, area: Rect, dimmed: bool) {
@@ -109,15 +103,12 @@ impl AssistedByPopup {
             let [body_area, _spacer, help_area] =
                 Layout::vertical([Min(1), Length(1), Length(1)]).areas(inner);
 
-            if self.models.is_empty() {
+            if !self.has_models {
                 Paragraph::new("No models used yet in this session.")
                     .fg(theme::text_muted())
                     .render(body_area, buf);
             } else {
-                let line = Line::from(vec![
-                    Span::styled("Assisted-By: ", Style::new().fg(theme::accent())),
-                    Span::styled(self.trailer_body(), Style::new().fg(theme::text())),
-                ]);
+                let line = self.styled_trailer();
                 Paragraph::new(line)
                     .wrap(Wrap { trim: false })
                     .render(body_area, buf);
@@ -134,18 +125,19 @@ impl AssistedByPopup {
         });
     }
 
-    /// The trailer without the `Assisted-By: ` prefix (the view styles that
-    /// part separately).
-    fn trailer_body(&self) -> String {
-        let parts: Vec<String> = self
-            .models
-            .iter()
-            .map(|usage| match &usage.scene {
-                Some(scene) => format!("{} ({})", usage.code, scene),
-                None => usage.code.clone(),
-            })
-            .collect();
-        format!("{} via Shuvarie", parts.join(", "))
+    /// The rendered trailer line, with the default `Assisted-By: ` lead styled
+    /// in the accent color when the format begins with it.
+    fn styled_trailer(&self) -> Line<'static> {
+        match self.trailer.strip_prefix(PREFIX) {
+            Some(rest) => Line::from(vec![
+                Span::styled(PREFIX, Style::new().fg(theme::accent())),
+                Span::styled(rest.to_string(), Style::new().fg(theme::text())),
+            ]),
+            None => Line::from(Span::styled(
+                self.trailer.clone(),
+                Style::new().fg(theme::text()),
+            )),
+        }
     }
 }
 
@@ -173,25 +165,50 @@ mod tests {
     #[test]
     fn enter_copies_the_trailer_and_keeps_the_popup_open() {
         let mut popup = AssistedByPopup::new();
-        popup.open(vec![
-            usage("zai-org/glm-5.3-flash", None),
-            usage("deepseek-ai/deepseek-v4", Some("Plan")),
-        ]);
+        popup.open(
+            &AssistedByConfig::default(),
+            vec![
+                usage("glm-5.3-flash", None),
+                usage("deepseek-v4", Some("Plan")),
+            ],
+        );
         assert_eq!(
             popup.update(AssistedByMessage::Copy),
             Some(AssistedByEffect::Copy {
-                content: "Assisted-By: zai-org/glm-5.3-flash, \
-                          deepseek-ai/deepseek-v4 (Plan) via Shuvarie"
-                    .into()
+                content: "Assisted-By: Shuvarie:glm-5.3-flash, deepseek-v4".into()
             })
         );
         assert!(popup.open, "copy keeps the popup open");
     }
 
     #[test]
+    fn custom_format_renders_through_the_popup() {
+        let mut popup = AssistedByPopup::new();
+        let config = AssistedByConfig {
+            format: Some("{{ agent }}:{{ codes | join(\", \") }} via {{ agent }}".to_string()),
+        };
+        popup.open(
+            &config,
+            vec![
+                usage("glm-5.3-flash", None),
+                usage("deepseek-v4", Some("Plan")),
+            ],
+        );
+        assert_eq!(
+            popup.update(AssistedByMessage::Copy),
+            Some(AssistedByEffect::Copy {
+                content: "Shuvarie:glm-5.3-flash, deepseek-v4 via Shuvarie".into()
+            })
+        );
+    }
+
+    #[test]
     fn escape_closes_the_popup() {
         let mut popup = AssistedByPopup::new();
-        popup.open(vec![usage("zai-org/glm-5.3-flash", None)]);
+        popup.open(
+            &AssistedByConfig::default(),
+            vec![usage("glm-5.3-flash", None)],
+        );
         assert_eq!(
             popup.update(AssistedByMessage::Cancel),
             Some(AssistedByEffect::Close)
@@ -203,7 +220,7 @@ mod tests {
     #[test]
     fn empty_session_copies_nothing() {
         let mut popup = AssistedByPopup::new();
-        popup.open(Vec::new());
+        popup.open(&AssistedByConfig::default(), Vec::new());
         assert_eq!(popup.update(AssistedByMessage::Copy), None);
         assert!(popup.open, "an empty popup stays open");
     }

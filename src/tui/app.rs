@@ -6,9 +6,9 @@ use std::time::Duration;
 use ratatui::prelude::*;
 use shuvarie_core::catalog::RegistrySource;
 use shuvarie_core::{
-    Connections, DEFAULT_NOTIFY_ERROR_SOUNDS, DEFAULT_NOTIFY_SOUNDS, DetectedProvider,
-    Event as CoreEvent, KeyAction, KeysConfig, Model, NotifyPrefs, RegistriesConfig, ThemeSet,
-    ThemeVariant, UiPrefs,
+    AssistedByConfig, Connections, DEFAULT_NOTIFY_ERROR_SOUNDS, DEFAULT_NOTIFY_SOUNDS,
+    DetectedProvider, Event as CoreEvent, KeyAction, KeysConfig, Model, NotifyPrefs,
+    RegistriesConfig, ThemeSet, ThemeVariant, UiPrefs,
 };
 use termina::escape::csi::{Csi, Mode, ThemeMode};
 use termina::escape::osc::{ColorOrQuery, DynamicColorNumber, Osc};
@@ -380,6 +380,9 @@ pub struct App {
     pub history_search: HistorySearch,
     pub title_popup: TitlePopup,
     pub assisted_by: AssistedByPopup,
+    /// The config's `assisted-by { format … }`, refreshed by `/settings`
+    /// snapshots, so the `/assisted-by` popup renders with the current format.
+    assisted_by_config: AssistedByConfig,
     pub theme_picker: ThemePicker,
     pub codemode_editor: CodemodeEditor,
     /// The `/codemode` switches the overlays last reported, so reopening the
@@ -663,6 +666,7 @@ impl App {
         ui: UiPrefs,
         keys: KeysConfig,
         codemode_prefs: CodemodePrefs,
+        assisted_by_config: AssistedByConfig,
         theme: shuvarie_core::ResolvedTheme,
         theme_set: ThemeSet,
         detected: ThemeVariant,
@@ -781,6 +785,7 @@ impl App {
             history_search: HistorySearch::new(),
             title_popup: TitlePopup::new(),
             assisted_by: AssistedByPopup::new(),
+            assisted_by_config,
             theme_picker: ThemePicker::new(),
             codemode_editor: CodemodeEditor::new(),
             codemode_prefs,
@@ -2817,6 +2822,7 @@ impl App {
                 self.apply_ui_prefs(&snapshot.effective.ui);
                 self.apply_keys(&snapshot.effective.keys);
                 self.codemode_prefs = CodemodePrefs::from_config(&snapshot.effective.codemode);
+                self.assisted_by_config = snapshot.effective.assisted_by.clone();
                 self.settings_editor.accept_snapshot(snapshot, saved);
                 if saved {
                     // The other tabs' cores read per-turn settings from their
@@ -3923,7 +3929,8 @@ impl App {
                 self.session.open_search(args.as_deref());
             }
             CommandAction::AssistedBy => {
-                self.assisted_by.open(self.session.models_used.clone());
+                self.assisted_by
+                    .open(&self.assisted_by_config, self.session.models_used.clone());
                 self.overlay = Overlay::AssistedBy;
             }
             CommandAction::OpenTodos => {

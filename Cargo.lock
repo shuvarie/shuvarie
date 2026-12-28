@@ -4816,6 +4816,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "minijinja"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7037,9 +7043,9 @@ checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "selune"
-version = "0.6.5"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5ddbd80da4b24d94312a8c9cfdb4d1ecff3dc39234c84fa1d852f88545d8c19"
+checksum = "1f83d19c12dcbac4c65e236d2b400093bac8946e14648d2cfb500fba77d3f717"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -7309,6 +7315,7 @@ version = "0.7.0"
 dependencies = [
  "dirs",
  "kdl",
+ "minijinja",
  "tempfile",
  "thiserror 2.0.26",
 ]
