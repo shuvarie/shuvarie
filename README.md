@@ -206,4 +206,31 @@ The template sees `agent` (always `Shuvarie`), `models` (each use as
 (the model codes in first-use order). A malformed template is rejected when the
 config loads.
 
+### Custom commands
+
+> *Cast your own spells:*
+
+A custom prompt command is a directory under `.shuvarie/commands/<name>/` (or
+the global `~/.config/shuvarie/commands/<name>/`) holding a `command.md`. Its
+frontmatter sets an optional `title` and `model` override
+(`<provider_kind>/<model>`); its body is a
+[Minijinja](https://docs.rs/minijinja) template rendered when the command runs:
+
+```md
+---
+title: Commit code
+model: anthropic/claude-sonnet-4-5
+---
+
+Write a commit message for the staged changes.
+
+{% if arguments %}Extra instructions: {{ arguments }}{% endif %}
+```
+
+`/commit [args]` renders the template with `arguments` bound to the supplied
+text (empty when omitted). When the template does not reference `arguments`,
+supplied args are appended after a blank line. Templates are validated when the
+commands load: a syntax error or an unknown variable warns and skips the
+command. Use `{% raw %}…{% endraw %}` for literal template syntax.
+
 > The wards are set, the pact is sworn, the dice are cast. Ride forth, True Soul — the dungeon awaits. ⚔️

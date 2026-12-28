@@ -781,7 +781,7 @@ impl SessionScreen {
         command
             .invocation_content(invocation.args.as_deref())
             .map(|content| Some((content, command.model.clone())))
-            .map_err(|e| format!("failed to read command {}: {e}", invocation.name))
+            .map_err(|e| format!("failed to expand command {}: {e}", invocation.name))
     }
 
     /// Run a slash-menu / command-menu selection: builtins dispatch through
@@ -797,8 +797,8 @@ impl SessionScreen {
         }
     }
 
-    /// Expand and send a custom command by name; `args` feed the
-    /// `{{arguments}}` placeholder (or trail the template).
+    /// Expand and send a custom command by name; `args` bind the template's
+    /// `arguments` variable (or trail the template).
     fn run_custom(&mut self, name: &str, args: Option<String>) -> Option<SessionEffect> {
         let Some(command) = self.custom_commands.iter().find(|c| c.name == name) else {
             self.error = Some(format!("unknown command: {name}"));
@@ -811,7 +811,7 @@ impl SessionScreen {
             // behind it, so an abort simply drops the send.
             Ok(content) => self.send_turn(content, attachments, command.model.clone(), None),
             Err(error) => {
-                self.error = Some(format!("failed to read command {name}: {error}"));
+                self.error = Some(format!("failed to expand command {name}: {error}"));
                 None
             }
         }
@@ -1282,9 +1282,9 @@ impl SessionScreen {
                 args: cmd.args,
             });
         }
-        // A custom command: expand its template (the `{{arguments}}`
-        // placeholder / trailing args) and send it, carrying the command's
-        // `model` override for this turn. An unknown name falls through to
+        // A custom command: render its Minijinja template (with `arguments`
+        // bound / trailing args) and send it, carrying the command's `model`
+        // override for this turn. An unknown name falls through to
         // skill parsing and then to a literal send.
         match self.expand_custom(&content) {
             Ok(Some((expanded, model))) => {

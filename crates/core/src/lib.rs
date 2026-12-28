@@ -36,7 +36,9 @@ pub mod worktree;
 
 pub use command::Command;
 pub use core_task::{StartupSession, run, run_in};
-pub use custom_commands::{CustomCommand, CustomCommandWarning, CustomCommands};
+pub use custom_commands::{
+    CustomCommand, CustomCommandError, CustomCommandWarning, CustomCommands,
+};
 pub use decisions::Decisions;
 pub use event::{Event, SideQuestionEvent};
 pub use goal::{Goal, GoalStatus};

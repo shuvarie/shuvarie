@@ -1,12 +1,47 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use minijinja::{Environment, UndefinedBehavior, context};
 use serde::Deserialize;
 
 use shuvarie_config::WORKSPACE_DIR_NAME;
 
 const COMMAND_FILE_NAME: &str = "command.md";
-/// The placeholder replaced by the invocation's arguments.
-const ARGUMENTS_PLACEHOLDER: &str = "{{arguments}}";
+/// The template variable holding the invocation's arguments.
+pub const ARGUMENTS_VAR: &str = "arguments";
+
+/// Why a custom command could not be expanded into its prompt.
+#[derive(Debug)]
+pub enum CustomCommandError {
+    /// The command's `command.md` could not be read.
+    Io(std::io::Error),
+    /// The command body failed to parse or render as a Minijinja template.
+    Template(String),
+}
+
+impl fmt::Display for CustomCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Template(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CustomCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Template(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for CustomCommandError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
 
 /// A custom command: a prompt template living in
 /// `<workspace .shuvarie(-dev) dir or config_dir>/commands/<name>/command.md`.
@@ -150,6 +185,10 @@ impl CustomCommand {
             .filter(|title| !title.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| name.to_string());
+        if let Err(error) = validate_template(command_body(&content)) {
+            messages.push(format!("invalid {COMMAND_FILE_NAME} template: {error}"));
+            return (None, messages);
+        }
         (
             Some(CustomCommand {
                 name: name.to_string(),
@@ -162,21 +201,69 @@ impl CustomCommand {
     }
 
     /// The command's prompt content: the `command.md` body without
-    /// frontmatter, with every [`ARGUMENTS_PLACEHOLDER`] occurrence replaced
-    /// by `args` (an empty string when no args were given); when the body has
-    /// no placeholder and args are present, they are appended after a blank
-    /// line.
-    pub fn invocation_content(&self, args: Option<&str>) -> std::io::Result<String> {
+    /// frontmatter, rendered as a Minijinja template with `arguments` bound to
+    /// `args` (an empty string when no args were given). When the template
+    /// does not reference `arguments` and args are present, they are appended
+    /// after a blank line.
+    pub fn invocation_content(&self, args: Option<&str>) -> Result<String, CustomCommandError> {
         let content = std::fs::read_to_string(self.path.join(COMMAND_FILE_NAME))?;
         let body = command_body(&content);
-        Ok(match args {
-            Some(args) if body.contains(ARGUMENTS_PLACEHOLDER) => {
-                body.replace(ARGUMENTS_PLACEHOLDER, args)
-            }
-            Some(args) => format!("{body}\n\n{args}"),
-            None => body.replace(ARGUMENTS_PLACEHOLDER, ""),
-        })
+        render_template(body, args).map_err(CustomCommandError::Template)
     }
+}
+
+/// The Minijinja environment command templates render under: strict
+/// undefined so a typo in a variable fails loudly instead of rendering an
+/// empty string.
+fn template_env() -> Environment<'static> {
+    let mut env = Environment::new();
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env
+}
+
+/// Checks a command template at load time: it must parse, and every variable
+/// it reads must be the bound `arguments` (or a built-in global).
+fn validate_template(body: &str) -> Result<(), String> {
+    let env = template_env();
+    let template = env
+        .template_from_str(body)
+        .map_err(|error| format!("failed to parse template: {error}"))?;
+    let mut unknown: Vec<String> = template
+        .undeclared_variables(false)
+        .into_iter()
+        .filter(|name| name != ARGUMENTS_VAR)
+        .filter(|name| !env.globals().any(|(key, _)| key == name))
+        .collect();
+    unknown.sort();
+    if !unknown.is_empty() {
+        let names = unknown
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "unknown template variable {names} (only `{ARGUMENTS_VAR}` is available)"
+        ));
+    }
+    Ok(())
+}
+
+/// Renders the command body with `arguments` bound to `args` (empty when
+/// absent). A body that does not reference `arguments` gets explicit args
+/// appended after a blank line, preserving the original trailing-args form.
+fn render_template(body: &str, args: Option<&str>) -> Result<String, String> {
+    let env = template_env();
+    let template = env
+        .template_from_str(body)
+        .map_err(|error| format!("failed to parse template: {error}"))?;
+    let references_arguments = template.undeclared_variables(false).contains(ARGUMENTS_VAR);
+    let rendered = template
+        .render(context! { arguments => args.unwrap_or("") })
+        .map_err(|error| format!("failed to render template: {error}"))?;
+    Ok(match args {
+        Some(args) if !references_arguments => format!("{rendered}\n\n{args}"),
+        _ => rendered,
+    })
 }
 
 /// Split a `model` spec (`<provider_kind>/<model>`) at its first `/`; the
@@ -437,6 +524,106 @@ mod tests {
             "body\n\nthe args"
         );
         assert_eq!(command.invocation_content(None).unwrap(), "body");
+    }
+
+    #[test]
+    fn invocation_renders_a_minijinja_template() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        write_command(
+            &workspace.join(WORKSPACE_DIR_NAME).join("commands"),
+            "cmd",
+            "{% if arguments %}Args: {{ arguments | upper }} ({{ arguments | split | length }}){% else %}No args{% endif %}\n",
+        );
+
+        let commands = CustomCommands::load_from(&workspace, None);
+        let command = &commands.commands[0];
+        assert_eq!(
+            command.invocation_content(Some("tidy up")).unwrap(),
+            "Args: TIDY UP (2)"
+        );
+        assert_eq!(command.invocation_content(None).unwrap(), "No args");
+    }
+
+    #[test]
+    fn invocation_allows_builtin_globals() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        write_command(
+            &workspace.join(WORKSPACE_DIR_NAME).join("commands"),
+            "cmd",
+            "{{ range(2) | join(\",\") }}\n",
+        );
+
+        let commands = CustomCommands::load_from(&workspace, None);
+        assert!(commands.warnings.is_empty(), "{:?}", commands.warnings);
+        assert_eq!(
+            commands.commands[0].invocation_content(None).unwrap(),
+            "0,1"
+        );
+    }
+
+    #[test]
+    fn malformed_template_warns_and_is_skipped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        write_command(
+            &workspace.join(WORKSPACE_DIR_NAME).join("commands"),
+            "broken",
+            "Hello {{ arguments\n",
+        );
+
+        let commands = CustomCommands::load_from(&workspace, None);
+        assert!(commands.commands.is_empty());
+        assert!(
+            commands
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("template")),
+            "{:?}",
+            commands.warnings
+        );
+    }
+
+    #[test]
+    fn unknown_template_variable_warns_and_is_skipped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = dir.path().join("workspace");
+        write_command(
+            &workspace.join(WORKSPACE_DIR_NAME).join("commands"),
+            "broken",
+            "Hello {{ modle }}\n",
+        );
+
+        let commands = CustomCommands::load_from(&workspace, None);
+        assert!(commands.commands.is_empty());
+        assert!(
+            commands
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("modle")),
+            "{:?}",
+            commands.warnings
+        );
+    }
+
+    #[test]
+    fn invocation_errors_on_a_broken_template() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("cmd");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(COMMAND_FILE_NAME), "Hello {{ arguments\n").unwrap();
+        let command = CustomCommand {
+            name: "cmd".into(),
+            title: "cmd".into(),
+            model: None,
+            path,
+        };
+        let error = command.invocation_content(None).unwrap_err();
+        assert!(
+            matches!(error, CustomCommandError::Template(_)),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -7338,6 +7338,7 @@ dependencies = [
  "image",
  "jiff",
  "libc",
+ "minijinja",
  "regex",
  "reqwest",
  "selune",
