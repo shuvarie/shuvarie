@@ -77,3 +77,4 @@ is only needed to inspect or repair a database by hand.
 
 - Add an end newline when creating a new file
 - When creating test cases, make sure they're reliably reproducible and able to represent typical use cases or edge cases. Update or delete stale test cases after updating the logic if necessary.
+- Use `.clone()` as the final resort to comply with ownerships. Normally use references or just move the value if feasible.
