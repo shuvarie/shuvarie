@@ -153,7 +153,7 @@ jiff = "1"
 kdl = "6.7"
 regex = "1"
 reqwest = "0.13"
-rhai = { version = "1.28", features = ["serde"] }
+rhai = { version = "1.28.0", features = ["serde"] }
 minijinja = "3"
 # The fork: one package, so one line. `reqwest` is the bundled transport the
 # OAuth paths resolve a credential through before any client exists, and
