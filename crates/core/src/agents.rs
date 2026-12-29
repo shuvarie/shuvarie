@@ -51,6 +51,11 @@ pub struct SubagentSet {
 /// search, shell — still gated by the scene's per-tool overrides (`disable-all`
 /// or a disabled `run_shell` keeps the subagent from them too), and rebuilt per
 /// spawn so its shells tag their streamed output with the spawn's id.
+///
+/// `model` is the model every spawn runs on: the `active` block's
+/// `subagent-model` when one is configured, else the turn's own model (see
+/// [`shuvarie_config::Active::subagent_model`]). `context_budget` is sized for
+/// that model. Every spawn streams on `client`, the turn's own connection.
 #[allow(clippy::too_many_arguments)]
 pub fn build_subagent(
     client: ProviderClient,

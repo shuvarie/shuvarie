@@ -767,6 +767,7 @@ mod tests {
             provider: "acme".into(),
             model: None,
             variant: None,
+            subagent_model: None,
         });
         connections
     }

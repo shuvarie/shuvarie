@@ -26,6 +26,7 @@ fn sample_connections() -> Connections {
             provider: "67e55044-10b1-426f-9247-bb680e5fe0c8".to_string(),
             model: Some("gpt-5.5".to_string()),
             variant: None,
+            subagent_model: None,
         }),
         decision_providers: BTreeMap::new(),
         decision: None,

@@ -159,6 +159,7 @@ pub fn apply(connections: &mut Connections, rows: &[(String, ProviderConfig)]) {
             provider,
             model: None,
             variant: None,
+            subagent_model: None,
         });
     }
 }
@@ -459,6 +460,7 @@ mod tests {
             provider: "mine".into(),
             model: Some("gpt-4o".into()),
             variant: None,
+            subagent_model: None,
         });
 
         let rows = plan(&[DetectedProvider {

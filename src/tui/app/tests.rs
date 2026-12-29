@@ -101,6 +101,7 @@ fn connected() -> Connections {
         provider: "anthropic".into(),
         model: Some("claude-sonnet-4-5".into()),
         variant: None,
+        subagent_model: None,
     });
     connections
 }
@@ -178,6 +179,7 @@ fn oauth_connected() -> Connections {
         provider: "chatgpt".into(),
         model: None,
         variant: None,
+        subagent_model: None,
     });
     connections
 }
@@ -725,6 +727,7 @@ fn catalog_context_length_resolves_tagged_ollama_cloud_variant() {
         provider: "ollama-cloud".into(),
         model: Some("glm-5.3-flash".into()),
         variant: None,
+        subagent_model: None,
     });
     assert_eq!(
         catalog_context_length(&connections),
@@ -748,6 +751,7 @@ fn connection_on(provider: &selune::Provider, model: &str) -> Connections {
         provider: id,
         model: Some(model.to_string()),
         variant: None,
+        subagent_model: None,
     });
     connections
 }
@@ -1369,6 +1373,7 @@ fn connect_after_add(app: &mut App, id: &str) {
         provider: id.to_string(),
         model: None,
         variant: None,
+        subagent_model: None,
     });
 }
 
@@ -2550,6 +2555,7 @@ fn connected_variant() -> Connections {
         provider: "ollama-cloud".into(),
         model: Some("glm-5.3-flash".into()),
         variant: None,
+        subagent_model: None,
     });
     connections
 }

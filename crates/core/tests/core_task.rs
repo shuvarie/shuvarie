@@ -50,6 +50,7 @@ fn dead_endpoint_connections() -> Connections {
         provider: "dead".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     connections
 }
@@ -564,6 +565,7 @@ async fn auto_gen_drafts_the_session_title_after_the_first_user_prompt() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     let mut config = empty_config();
     config.ui.title = TitleConfig {
@@ -704,6 +706,7 @@ async fn gen_title_command_drafts_the_title_from_the_first_prompt() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     // Default config: `auto-gen` off, so only the manual command may draft.
     let mut config = empty_config();
@@ -786,6 +789,7 @@ async fn auto_gen_title_survives_a_multi_chunk_streamed_reply() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     let mut config = empty_config();
     config.ui.title = TitleConfig {
@@ -857,6 +861,7 @@ async fn gen_title_reports_a_provider_failure() {
         provider: "dead".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     let mut config = empty_config();
     config.ui.title.model = Some("test-model".into());
@@ -933,6 +938,7 @@ async fn gen_title_command_reports_guards_and_resolve_failures() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     // A configured provider connection that does not exist:
     // `resolve_model` never finds it.
@@ -1189,6 +1195,7 @@ async fn remove_provider_clears_active() {
         provider: "p1".into(),
         model: None,
         variant: None,
+        subagent_model: None,
     });
 
     let handle = tokio::spawn(run(
@@ -1657,6 +1664,7 @@ async fn send_message_persists_session_and_messages() {
         provider: "ollama".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
 
     let store = Store::open_in_memory().await.unwrap();
@@ -2283,6 +2291,7 @@ async fn the_interlude_announces_a_mid_session_switch_once() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     let mut scenes = shuvarie_config::ScenesConfig::default();
     scenes.scenes.insert(
@@ -2678,6 +2687,7 @@ async fn manual_compact_records_a_checkpoint_and_forwards_the_focus() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     let store = Store::open_in_memory().await.unwrap();
     let mut store_handle = store.clone();
@@ -2866,6 +2876,7 @@ async fn a_second_compaction_resumes_from_the_first_checkpoint() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     let store = Store::open_in_memory().await.unwrap();
     let config = empty_config();
@@ -3249,6 +3260,7 @@ async fn manual_compact_without_enough_history_reports_nothing_to_compact() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
@@ -3341,6 +3353,7 @@ async fn attachments_ride_the_request_as_multimodal_parts() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
@@ -3482,6 +3495,7 @@ async fn an_image_send_to_a_text_only_transport_reports_the_capability() {
         provider: "copilot".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
@@ -3923,6 +3937,7 @@ async fn a_retried_turn_carries_the_interrupted_reply() {
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
@@ -4387,6 +4402,7 @@ async fn core_with_mock_config(
         provider: "mock".into(),
         model: Some("test-model".into()),
         variant: None,
+        subagent_model: None,
     });
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
     let (event_tx, event_rx) = tokio::sync::mpsc::channel::<Event>(64);
@@ -5197,4 +5213,115 @@ async fn goal_mode_continues_until_the_goal_tool_completes_it() {
 
     drop(cmd_tx);
     let _ = handle.await;
+}
+
+/// The `active` block's `subagent-model`: when set, every spawn streams on
+/// that model, while the main turn keeps its own; when unset, a spawn runs on
+/// the main model.
+#[tokio::test]
+async fn subagent_runs_on_the_configured_subagent_model() {
+    let spawns = |subagent_model: Option<&str>| {
+        let subagent_model = subagent_model.map(str::to_string);
+        async move {
+            let script = vec![
+                sse_tool_call(
+                    "call_sub",
+                    "subagent",
+                    r#"{"title":"say hi","instruction":"Say hi and report back."}"#,
+                ),
+                sse_text("hi from the subagent"),
+                sse_text("all done"),
+            ];
+            let (addr, bodies) = spawn_scripted_recording_openai(script);
+            let mut connections = empty_connections();
+            connections.providers.insert(
+                "mock".into(),
+                ProviderConfig::new(
+                    "mock",
+                    "openai-compat",
+                    Some("sk-test".into()),
+                    Some(format!("http://{addr}/v1")),
+                ),
+            );
+            connections.active = Some(Active {
+                provider: "mock".into(),
+                model: Some("test-model".into()),
+                variant: None,
+                subagent_model,
+            });
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Command>(8);
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<Event>(64);
+            let handle = tokio::spawn(run(
+                empty_config(),
+                connections,
+                Store::open_in_memory().await.unwrap(),
+                StartupSession::None,
+                None,
+                None,
+                permissions_for_tests(),
+                TrustGrants::all(),
+                Default::default(),
+                cmd_rx,
+                event_tx,
+            ));
+            recv_skills_loaded(&mut event_rx).await;
+            cmd_tx
+                .send(Command::SendMessage {
+                    content: "delegate this".into(),
+                    attachments: Vec::new(),
+                    model: None,
+                })
+                .await
+                .unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let ev = tokio::time::timeout_at(deadline, event_rx.recv())
+                    .await
+                    .expect("timed out waiting for the turn to finish")
+                    .expect("core task ended");
+                if let Event::StreamError { error } = ev {
+                    panic!("unexpected stream error: {error}");
+                }
+                if matches!(ev, Event::StreamDone { .. }) {
+                    break;
+                }
+            }
+            let chats = recorded_chats(&bodies);
+            drop(cmd_tx);
+            let _ = handle.await;
+            chats
+        }
+    };
+
+    // With an override: the main turn, the spawn, and the main turn's
+    // follow-up all go out — the middle one on the subagent's model.
+    let chats = spawns(Some("fast-model")).await;
+    assert_eq!(chats.len(), 3, "one request per model call: {chats:?}");
+    let models: Vec<&str> = chats
+        .iter()
+        .map(|chat| {
+            if chat.contains("\"model\":\"fast-model\"") {
+                "fast-model"
+            } else if chat.contains("\"model\":\"test-model\"") {
+                "test-model"
+            } else {
+                panic!("request names neither model: {chat}");
+            }
+        })
+        .collect();
+    assert_eq!(
+        models,
+        vec!["test-model", "fast-model", "test-model"],
+        "the spawn runs on `subagent-model`, the main turn keeps its own"
+    );
+
+    // Without the override: the spawn runs on the main model.
+    let chats = spawns(None).await;
+    assert_eq!(chats.len(), 3, "one request per model call: {chats:?}");
+    assert!(
+        chats
+            .iter()
+            .all(|chat| chat.contains("\"model\":\"test-model\"")),
+        "with no `subagent-model` every request uses the main model: {chats:?}"
+    );
 }

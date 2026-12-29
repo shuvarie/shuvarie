@@ -25,6 +25,7 @@ fn sample_connections() -> Connections {
             provider: "67e55044-10b1-426f-9247-bb680e5fe0c8".to_string(),
             model: Some("gpt-5.5".to_string()),
             variant: None,
+            subagent_model: None,
         }),
         ..Connections::default()
     }
@@ -57,6 +58,7 @@ fn active_provider_missing_from_map_has_no_connected_providers() {
             provider: "nonexistent".to_string(),
             model: None,
             variant: None,
+            subagent_model: None,
         }),
         ..Connections::default()
     };
@@ -74,6 +76,7 @@ fn active_provider_without_key_has_no_connected_providers() {
             provider: "my-openai".to_string(),
             model: None,
             variant: None,
+            subagent_model: None,
         }),
         ..Connections::default()
     };
@@ -97,6 +100,7 @@ fn ollama_without_key_is_connected() {
             provider: "local".to_string(),
             model: None,
             variant: None,
+            subagent_model: None,
         }),
         ..Connections::default()
     };
@@ -114,6 +118,7 @@ fn ollama_cloud_without_key_is_not_connected() {
             provider: "cloud".to_string(),
             model: None,
             variant: None,
+            subagent_model: None,
         }),
         ..Connections::default()
     };
@@ -131,6 +136,7 @@ fn ollama_cloud_with_key_is_connected() {
             provider: "cloud".to_string(),
             model: None,
             variant: None,
+            subagent_model: None,
         }),
         ..Connections::default()
     };

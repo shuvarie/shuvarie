@@ -9,6 +9,19 @@ pub struct Active {
     pub provider: String,
     pub model: Option<String>,
     pub variant: Option<String>,
+    /// `subagent-model` — the model every spawned subagent runs on, on the same
+    /// `provider`. Absent (the default) means the subagent runs on the main
+    /// agent's model; a model change in the TUI leaves this alone, since it is
+    /// an explicit override.
+    pub subagent_model: Option<String>,
+}
+
+impl Active {
+    /// The model a subagent runs on: the configured `subagent-model` when one
+    /// is set, else `main` — the main agent's model for this turn.
+    pub fn subagent_model_or<'a>(&'a self, main: &'a str) -> &'a str {
+        self.subagent_model.as_deref().unwrap_or(main)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -298,6 +311,7 @@ mod tests {
                 provider: "6f9619ff-8b86-d011-b42d-00cf4fc964ff".into(),
                 model: Some("glm-5.3-flash".into()),
                 variant: Some("high".into()),
+                subagent_model: Some("glm-5.3-flash-lite".into()),
             }),
             ..Connections::default()
         };
@@ -306,8 +320,55 @@ mod tests {
             saved.contains("variant high") || saved.contains("variant \"high\""),
             "expected variant in:\n{saved}"
         );
+        assert!(
+            saved.contains("subagent-model glm-5.3-flash-lite")
+                || saved.contains("subagent-model \"glm-5.3-flash-lite\""),
+            "expected subagent-model in:\n{saved}"
+        );
         let reparsed: Connections = connections_kdl::from_kdl(&saved).unwrap();
         assert_eq!(connections, reparsed);
+    }
+
+    /// The subagent model is an optional override inside `active`: without it
+    /// the subagent runs on the main model, and with it the model applies to
+    /// every spawn.
+    #[test]
+    fn subagent_model_defaults_to_the_main_model() {
+        let without: Connections =
+            connections_kdl::from_kdl("active {\n    provider \"p\"\n    model \"main\"\n}")
+                .unwrap();
+        let active = without.active.as_ref().expect("active");
+        assert!(active.subagent_model.is_none());
+        assert_eq!(active.subagent_model_or("main"), "main");
+
+        let with: Connections = connections_kdl::from_kdl(
+            "active {\n    provider \"p\"\n    model \"main\"\n    subagent-model \"fast\"\n}",
+        )
+        .unwrap();
+        let active = with.active.as_ref().expect("active");
+        assert_eq!(active.subagent_model.as_deref(), Some("fast"));
+        assert_eq!(active.subagent_model_or("main"), "fast");
+    }
+
+    #[test]
+    fn subagent_model_parsing_errors() {
+        for (text, expected) in [
+            (
+                "active {\n    provider \"p\"\n    subagent-model \"\"\n}",
+                "must not be empty",
+            ),
+            (
+                "active {\n    provider \"p\"\n    subagent-model \"a\"\n    subagent-model \"b\"\n}",
+                "duplicate",
+            ),
+            (
+                "active {\n    provider \"p\"\n    subagent-model 5\n}",
+                "must be a string",
+            ),
+        ] {
+            let err = connections_kdl::from_kdl(text).unwrap_err();
+            assert!(err.to_string().contains(expected), "{text}: {err}");
+        }
     }
 
     #[test]
@@ -383,6 +444,7 @@ mod tests {
             "active {\n    provider \"a\"\n    provider \"b\"\n}",
             "active {\n    provider \"a\"\n    model \"m\"\n    model \"m2\"\n}",
             "active {\n    provider \"a\"\n    variant \"v\"\n    variant \"high\"\n}",
+            "active {\n    provider \"a\"\n    subagent-model \"m\"\n    subagent-model \"n\"\n}",
         ] {
             let err = connections_kdl::from_kdl(text).unwrap_err();
             assert!(err.to_string().contains("duplicate"), "{text}");
@@ -609,6 +671,7 @@ mod tests {
             provider: "70b3d8e2-58e1-48a2-9d21-4ef0be7f95c1".to_string(),
             model: Some("llama3".to_string()),
             variant: None,
+            subagent_model: None,
         });
         connections.save_to(&path).unwrap();
         let loaded = Connections::load_from(&path).unwrap();

@@ -187,6 +187,7 @@ fn the_active_connection_resolves_its_catalog_provider() {
         provider: "connection-uuid".into(),
         model: Some("deepseek-v4.1-flash:cloud".into()),
         variant: None,
+        subagent_model: None,
     });
     let providers = vec![
         catalog_provider_with_model("another", "m", 1_000),

@@ -88,8 +88,8 @@ impl CoreCtx {
                 .await;
             return;
         };
-        let provider_name = active.provider;
-        let Some(model) = active.model else {
+        let provider_name = &active.provider;
+        let Some(ref model) = active.model else {
             self.side_question_error(id, "no active model".into()).await;
             return;
         };
@@ -97,7 +97,7 @@ impl CoreCtx {
             &mut self.clients,
             &mut self.connections,
             &self.event_tx,
-            &provider_name,
+            provider_name,
         ) {
             Ok(client) => client.clone(),
             Err(error) => {
@@ -162,13 +162,13 @@ impl CoreCtx {
         let catalog_provider = self
             .connections
             .providers
-            .get(&provider_name)
+            .get(provider_name)
             .and_then(|pc| pc.catalog_id())
             .and_then(|id| crate::catalog::find_provider(&providers, id))
             .cloned();
         let catalog_model = catalog_provider
             .as_ref()
-            .and_then(|p| crate::catalog::find_model(p, &model));
+            .and_then(|p| crate::catalog::find_model(p, model));
         let accepts_tool_images =
             crate::attachments::supports_images(client.provider_type(), catalog_model);
         let has_configured_tools = !self.config.tools.tools.is_empty()
@@ -228,7 +228,7 @@ impl CoreCtx {
         if let Err(error) = crate::attachments::prepare_for_send(
             &mut prior,
             &[],
-            &model,
+            model,
             accepts_tool_images,
             &settings,
         ) {
@@ -237,18 +237,28 @@ impl CoreCtx {
         }
         let blobs = crate::attachments::collect_blobs(&mut self.store, &prior, &[]).await;
         let prior = crate::scenes::inject_history(&scene, &prior, Some(&question), false);
-        let budget = context_budget(&self.config, catalog_provider.as_ref(), &model)
+        let budget = context_budget(&self.config, catalog_provider.as_ref(), model)
             .map(|b| b.preamble(shuvarie_llm::estimate_text_tokens(&preamble)));
+        // Subagents run on `active`'s `subagent-model` when one is configured,
+        // else on this turn's model.
+        let subagent_model = active.subagent_model_or(model);
+        let subagent_budget = subagent_budget(
+            &self.config,
+            catalog_provider.as_ref(),
+            budget,
+            model,
+            &subagent_model,
+        );
         let crate::agents::SubagentSet { subagent, usage: _ } = crate::agents::build_subagent(
             client.clone(),
-            &model,
+            &subagent_model,
             self.lsp.clone(),
             file_locks,
             progress,
             self.worker_turns,
             self.max_output_chars,
             self.max_output_bytes,
-            budget,
+            subagent_budget,
             crate::tools::ShellOutputTx::new(shell_tx),
             self.shell.clone(),
             side_access,
@@ -267,7 +277,7 @@ impl CoreCtx {
         };
         let controlled = client
             .stream_controlled(
-                &model,
+                model,
                 Some(&preamble),
                 &prompt,
                 &prior,
@@ -859,6 +869,21 @@ impl CoreCtx {
             crate::attachments::collect_blobs(&mut self.store, &prior, &prompt_attachments).await;
         let budget = context_budget(&self.config, catalog_provider.as_ref(), &model)
             .map(|b| b.preamble(shuvarie_llm::estimate_text_tokens(&preamble)));
+        // Subagents run on `active`'s `subagent-model` when one is configured,
+        // else on this turn's model.
+        let subagent_model = self
+            .connections
+            .active
+            .as_ref()
+            .map(|active| active.subagent_model_or(&model).to_string())
+            .unwrap_or_else(|| model.clone());
+        let subagent_budget = subagent_budget(
+            &self.config,
+            catalog_provider.as_ref(),
+            budget,
+            &model,
+            &subagent_model,
+        );
         // Point `worker` shell checks at this turn's model and scene: unlike a
         // decision check, whose connection the config fixes once, a worker check
         // runs on the completion path and names a worker the active scene
@@ -869,14 +894,14 @@ impl CoreCtx {
         }
         let worker_set = crate::agents::build_subagent(
             client.clone(),
-            &model,
+            &subagent_model,
             self.lsp.clone(),
             file_locks,
             progress,
             self.worker_turns,
             self.max_output_chars,
             self.max_output_bytes,
-            budget,
+            subagent_budget,
             crate::tools::ShellOutputTx::new(shell_tx),
             self.shell.clone(),
             self.access.clone(),

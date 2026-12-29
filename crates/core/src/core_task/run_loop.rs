@@ -558,6 +558,7 @@ async fn run_inner(
                                     provider: name.clone(),
                                     model: None,
                                     variant: None,
+                                    subagent_model: None,
                                 }
                             });
                             active.provider = name.clone();

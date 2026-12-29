@@ -54,6 +54,27 @@ pub(super) fn context_budget(
     )
 }
 
+/// The context budget the subagent tool runs under: the turn's own when the
+/// spawns stream on the same model, else one sized for the subagent's model —
+/// an `active` `subagent-model` override can name a model with a different
+/// window than the turn's.
+pub(super) fn subagent_budget(
+    config: &Config,
+    provider: Option<&selune::Provider>,
+    turn_budget: Option<shuvarie_llm::ContextBudget>,
+    turn_model: &str,
+    subagent_model: &str,
+) -> Option<shuvarie_llm::ContextBudget> {
+    if subagent_model == turn_model {
+        return turn_budget;
+    }
+    context_budget(config, provider, subagent_model).map(|b| {
+        b.preamble(shuvarie_llm::estimate_text_tokens(
+            crate::agents::SUBAGENT_PREAMBLE,
+        ))
+    })
+}
+
 /// The catalog's context window for `model`, when the catalog lists it with a
 /// usable (positive) window.
 pub(super) fn catalog_window(provider: Option<&selune::Provider>, model: &str) -> Option<u64> {

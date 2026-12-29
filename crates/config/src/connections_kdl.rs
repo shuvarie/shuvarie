@@ -26,7 +26,7 @@ fn from_document(doc: &KdlDocument, input: &str) -> Result<Connections> {
                         "`active` requires a block with a `provider` child",
                         Some(
                             "expected: active { provider \"id\" (model \"id\") (variant \
-                             \"id\") }"
+                             \"id\") (subagent-model \"id\") }"
                                 .into(),
                         ),
                     )
@@ -34,6 +34,7 @@ fn from_document(doc: &KdlDocument, input: &str) -> Result<Connections> {
                 let mut provider = None;
                 let mut model = None;
                 let mut variant = None;
+                let mut subagent_model = None;
                 for child in children.nodes() {
                     let field = match child.name().value() {
                         "provider" => {
@@ -69,10 +70,38 @@ fn from_document(doc: &KdlDocument, input: &str) -> Result<Connections> {
                             }
                             &mut variant
                         }
+                        "subagent-model" => {
+                            if subagent_model.is_some() {
+                                return Err(node_error(
+                                    input,
+                                    child,
+                                    "duplicate `subagent-model` in `active` block",
+                                    None,
+                                ));
+                            }
+                            &mut subagent_model
+                        }
                         _ => continue,
                     };
                     match child.get(0) {
-                        Some(KdlValue::String(value)) => *field = Some(value.clone()),
+                        Some(KdlValue::String(value)) => {
+                            // A blank override would silently send the subagent
+                            // to an empty model: reject it rather than let it
+                            // stand for "unset".
+                            if child.name().value() == "subagent-model" && value.trim().is_empty() {
+                                return Err(node_error(
+                                    input,
+                                    child,
+                                    "`subagent-model` must not be empty",
+                                    Some(
+                                        "expected: subagent-model \"<model id>\" (omit it to \
+                                         reuse the main model)"
+                                            .into(),
+                                    ),
+                                ));
+                            }
+                            *field = Some(value.clone());
+                        }
                         Some(_) => {
                             return Err(node_error(
                                 input,
@@ -103,6 +132,7 @@ fn from_document(doc: &KdlDocument, input: &str) -> Result<Connections> {
                     provider,
                     model,
                     variant,
+                    subagent_model,
                 });
             }
             "providers" => {
@@ -575,6 +605,11 @@ pub(crate) fn to_kdl(connections: &Connections) -> Result<String> {
         if let Some(variant) = &active.variant {
             let mut child = KdlNode::new("variant");
             child.push(KdlEntry::new(variant.as_str()));
+            body.nodes_mut().push(child);
+        }
+        if let Some(model) = &active.subagent_model {
+            let mut child = KdlNode::new("subagent-model");
+            child.push(KdlEntry::new(model.as_str()));
             body.nodes_mut().push(child);
         }
         node.set_children(body);

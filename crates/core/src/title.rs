@@ -450,6 +450,7 @@ mod tests {
             provider: "Anthropic".to_string(),
             model: Some("claude-sonnet-4-5".to_string()),
             variant: None,
+            subagent_model: None,
         });
         let (name, model) = resolve_model(&connections, None, None).unwrap();
         assert_eq!(name, "Anthropic");
@@ -468,6 +469,7 @@ mod tests {
             provider: "Anthropic".to_string(),
             model: Some("claude-sonnet-4-5".to_string()),
             variant: None,
+            subagent_model: None,
         });
         // An explicit provider: its own catalog's default small model.
         let (name, model) = resolve_model(&connections, Some("Openai"), None).unwrap();
@@ -492,6 +494,7 @@ mod tests {
                 provider: "ghost".to_string(),
                 model: None,
                 variant: None,
+                subagent_model: None,
             }),
             ..Connections::default()
         };
