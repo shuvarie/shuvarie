@@ -949,3 +949,112 @@ async fn an_unknown_window_does_not_cut_a_tool_turn_for_compaction() {
         "the turn reached its final answer instead of stopping for compaction"
     );
 }
+
+/// A tool result carrying an image reaches the next model request with the
+/// image block intact: the per-result cap measures its text, never the
+/// image's serialized base64.
+#[tokio::test]
+async fn a_tool_result_image_reaches_the_next_request() {
+    use crate::tool::{Tool, ToolContext, ToolExecutionError, ToolOutput, into_dynamic};
+    use riglite::message::{ImageMediaType, Message, ToolResultContent, UserContent};
+    use riglite::test_utils::{MockCompletionModel, MockStreamEvent};
+
+    struct ShotTool;
+
+    impl Tool for ShotTool {
+        const NAME: &'static str = "shot";
+        type Args = serde_json::Value;
+        type Output = ToolOutput;
+        type Error = ToolExecutionError;
+
+        fn description(&self) -> String {
+            "returns an image".to_string()
+        }
+
+        fn parameters(&self) -> serde_json::Value {
+            json!({"type": "object", "properties": {}})
+        }
+
+        async fn call(
+            &self,
+            _ctx: &mut ToolContext,
+            _args: Self::Args,
+        ) -> std::result::Result<Self::Output, Self::Error> {
+            ToolOutput::content(vec![
+                ToolResultContent::text("Returned image shot.png: image/png, 150 KB"),
+                ToolResultContent::image_base64(
+                    "a".repeat(200_000),
+                    Some(ImageMediaType::PNG),
+                    None,
+                ),
+            ])
+        }
+    }
+
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("call-shot", "shot", json!({})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        vec![
+            MockStreamEvent::text("I saw the image."),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+    ]);
+    // A 16k-character per-result cap: the image's base64 alone is far larger,
+    // so the cap used to rewrite the result to truncated JSON text.
+    let window = 128_000;
+    let budget = crate::ContextBudget::new(window)
+        .with_trigger_window(0)
+        .reserved(crate::reserve(window, 0))
+        .tail(crate::tail_budget(window, 0))
+        .per_result(4_000)
+        .allow_drop(false)
+        .prune(false);
+    let agent = agent_with_tools(
+        model.clone().erase(),
+        None,
+        vec![into_dynamic("shot", ShotTool)],
+        Some(budget),
+        None,
+        FileChangeHook::new(),
+        None,
+        None,
+    );
+    let spec = crate::TurnSpec {
+        max_turns: Some(usize::MAX),
+        ..crate::TurnSpec::new()
+    };
+    let mut stream = agent
+        .prompt(Message::user("look at shot.png"))
+        .spec(spec)
+        .stream();
+    while let Some(item) = stream.next().await {
+        if let Err(error) = item {
+            panic!("the turn failed: {error}");
+        }
+    }
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2, "one tool-call turn and the final answer");
+    let image = requests[1]
+        .chat_history
+        .iter()
+        .find_map(|message| match &**message {
+            Message::User { content } => content.iter().find_map(|item| match item {
+                UserContent::ToolResult(result) => {
+                    result.content.iter().find_map(|block| match block {
+                        ToolResultContent::Image(image) => Some(image),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the tool-result image rides in the next request");
+    assert_eq!(image.media_type, Some(ImageMediaType::PNG));
+    assert_eq!(
+        image.data,
+        riglite::message::DocumentSourceKind::base64("a".repeat(200_000))
+    );
+}

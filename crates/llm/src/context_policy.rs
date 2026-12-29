@@ -38,7 +38,7 @@ use riglite::completion::Usage;
 use riglite::context::Budget;
 use riglite::error::ErrorKind;
 use riglite::memory::ClearToolOutputs;
-use riglite::message::Message;
+use riglite::message::{Message, Text, ToolResultContent};
 use riglite::tool::ToolOutput;
 
 /// The stop reason for the measured overflow path, kept beside the typed kind
@@ -285,7 +285,7 @@ impl AgentHook for CompactionHook {
             return OutcomeAction::Proceed;
         };
         match cap_output(result.output(), self.cap) {
-            Some(text) => OutcomeAction::rewrite_tool_result(&event, text),
+            Some(output) => OutcomeAction::rewrite_tool_output(&event, output),
             None => OutcomeAction::Proceed,
         }
     }
@@ -297,14 +297,96 @@ impl AgentHook for CompactionHook {
 /// A single text block — what nearly every tool reports — is measured where it
 /// already lives, so an output under the cap is never rendered into a copy
 /// only to be found short.
-fn cap_output(output: &ToolOutput, cap: usize) -> Option<String> {
+///
+/// A result carrying an image keeps the image: `render()` would serialize its
+/// base64 into the character count (dropping the image for any real
+/// screenshot), so a multimodal result caps only its text blocks, and the
+/// image is bounded where the tool produced it instead.
+fn cap_output(output: &ToolOutput, cap: usize) -> Option<ToolOutput> {
     if cap == 0 {
         return None;
     }
-    if let Some(text) = output.as_text() {
-        return truncate(text, cap);
+    if output
+        .as_content()
+        .iter()
+        .any(|block| matches!(block, ToolResultContent::Image(_)))
+    {
+        return cap_text_blocks(output, cap);
     }
-    truncate(&output.render(), cap)
+    if let Some(text) = output.as_text() {
+        return truncate(text, cap).map(ToolOutput::text);
+    }
+    truncate(&output.render(), cap).map(ToolOutput::text)
+}
+
+/// The text blocks of a multimodal output cut to `cap` characters, the image
+/// blocks kept as they are. `None` when the text fits.
+fn cap_text_blocks(output: &ToolOutput, cap: usize) -> Option<ToolOutput> {
+    let total: usize = output
+        .as_content()
+        .iter()
+        .map(|block| match block {
+            ToolResultContent::Text(text) => text.text.chars().count(),
+            ToolResultContent::Json { value } => value.to_string().chars().count(),
+            ToolResultContent::Image(_) => 0,
+        })
+        .sum();
+    if total <= cap {
+        return None;
+    }
+    let mut remaining = cap;
+    let mut omitted = 0;
+    let mut blocks: Vec<ToolResultContent> = Vec::with_capacity(output.as_content().len());
+    for block in output.as_content() {
+        match block {
+            ToolResultContent::Image(_) => blocks.push(block.clone()),
+            ToolResultContent::Text(text) => {
+                let text = &text.text;
+                let chars = text.chars().count();
+                if chars <= remaining {
+                    blocks.push(block.clone());
+                    remaining -= chars;
+                } else {
+                    let kept = shuvarie_types::text::char_prefix(text, remaining);
+                    omitted += chars - kept.chars().count();
+                    remaining = 0;
+                    if !kept.is_empty() {
+                        blocks.push(ToolResultContent::Text(Text::new(kept)));
+                    }
+                }
+            }
+            ToolResultContent::Json { value } => {
+                let text = value.to_string();
+                let chars = text.chars().count();
+                if chars <= remaining {
+                    blocks.push(block.clone());
+                    remaining -= chars;
+                } else {
+                    let kept = shuvarie_types::text::char_prefix(&text, remaining);
+                    omitted += chars - kept.chars().count();
+                    remaining = 0;
+                    if !kept.is_empty() {
+                        blocks.push(ToolResultContent::Text(Text::new(kept)));
+                    }
+                }
+            }
+        }
+    }
+    let note =
+        format!("… (tool output truncated: {omitted} chars omitted to fit the context budget)");
+    match blocks.iter_mut().rev().find_map(|block| match block {
+        ToolResultContent::Text(text) => Some(text),
+        _ => None,
+    }) {
+        Some(text) => {
+            if !text.text.is_empty() {
+                text.text.push('\n');
+            }
+            text.text.push_str(&note);
+        }
+        None => blocks.push(ToolResultContent::Text(Text::new(note))),
+    }
+    ToolOutput::content(blocks).ok()
 }
 
 /// `text` cut to `cap` characters with a note naming what was left out, or

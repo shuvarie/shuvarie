@@ -257,3 +257,51 @@ fn an_answer_and_a_todo_list_are_never_pruned() {
     assert!(text_at(&history, 2).starts_with(ClearToolOutputs::MARKER));
     assert!(!text_at(&history, 4).starts_with(ClearToolOutputs::MARKER));
 }
+
+// --- The output cap keeps tool-result images ---
+
+fn image_block() -> ToolResultContent {
+    ToolResultContent::image_base64(
+        "a".repeat(200_000),
+        Some(riglite::message::ImageMediaType::PNG),
+        None,
+    )
+}
+
+/// A short note beside an image is not "over the cap" because the image's
+/// base64 serialization is long: `render()` counted the payload and dropped
+/// the image block on the way out.
+#[test]
+fn a_tool_result_image_is_not_counted_as_text() {
+    let output = ToolOutput::content(vec![
+        ToolResultContent::text("Returned image shot.png: image/png, 150 KB"),
+        image_block(),
+    ])
+    .expect("content");
+    assert_eq!(cap_output(&output, 16_000), None);
+}
+
+/// When the text around an image does exceed the cap, the text is cut and the
+/// image block survives.
+#[test]
+fn oversized_text_around_an_image_is_cut_and_the_image_kept() {
+    let output = ToolOutput::content(vec![
+        ToolResultContent::text("x".repeat(20_000)),
+        image_block(),
+    ])
+    .expect("content");
+    let capped = cap_output(&output, 16_000).expect("text over the cap is cut");
+    let content = capped.as_content();
+    assert!(
+        content
+            .iter()
+            .any(|block| matches!(block, ToolResultContent::Image(_))),
+        "the image block is kept"
+    );
+    let text = content
+        .iter()
+        .find_map(ToolResultContent::as_text)
+        .expect("capped text");
+    assert!(text.starts_with(&"x".repeat(16_000)));
+    assert!(text.contains("4000 chars omitted"), "{text}");
+}
