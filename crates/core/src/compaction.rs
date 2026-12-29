@@ -1633,7 +1633,7 @@ mod tests {
         rec.message_id = 70;
         rec.output = "x".repeat(400_000); // 100k tokens of tool output
 
-        let plan = select_plan(&msgs, &[rec.clone()], 100_000, 0).unwrap();
+        let plan = select_plan(&msgs, &[rec], 100_000, 0).unwrap();
         assert_eq!(
             plan.cut, 7,
             "the tool-heavy reply's cut snaps to the next user message"

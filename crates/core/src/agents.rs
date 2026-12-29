@@ -182,7 +182,7 @@ pub fn build_subagent(
                         let finish: shuvarie_llm::SpawnFinish = Box::new(move |ok: bool| {
                             let checkout = finish_checkout;
                             let caller_root = caller_root.clone();
-                            let lsp = fork_lsp.clone();
+                            let lsp = fork_lsp;
                             Box::pin(async move {
                                 {
                                     let mut manager = lsp.lock().await;

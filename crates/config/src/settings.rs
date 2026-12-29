@@ -110,44 +110,44 @@ pub enum SettingValue {
 }
 
 impl SettingValue {
-    fn bool(self) -> Option<bool> {
+    fn bool(&self) -> Option<bool> {
         match self {
-            Self::Bool(value) => Some(value),
+            Self::Bool(value) => Some(*value),
             _ => None,
         }
     }
 
-    fn choice(self) -> Option<Option<String>> {
+    fn choice(&self) -> Option<Option<&str>> {
         match self {
-            Self::Choice(value) => Some(value),
+            Self::Choice(value) => Some(value.as_deref()),
             _ => None,
         }
     }
 
-    fn number(self) -> Option<u64> {
+    fn number(&self) -> Option<u64> {
         match self {
-            Self::Number(value) => Some(value),
+            Self::Number(value) => Some(*value),
             _ => None,
         }
     }
 
-    fn optional_number(self) -> Option<Option<u64>> {
+    fn optional_number(&self) -> Option<Option<u64>> {
         match self {
-            Self::OptionalNumber(value) => Some(value),
+            Self::OptionalNumber(value) => Some(*value),
             _ => None,
         }
     }
 
-    fn text(self) -> Option<Option<String>> {
+    fn text(&self) -> Option<Option<&str>> {
         match self {
-            Self::OptionalText(value) => Some(value),
+            Self::OptionalText(value) => Some(value.as_deref()),
             _ => None,
         }
     }
 
-    fn cell_size(self) -> Option<Option<(u16, u16)>> {
+    fn cell_size(&self) -> Option<Option<(u16, u16)>> {
         match self {
-            Self::CellSize(value) => Some(value),
+            Self::CellSize(value) => Some(*value),
             _ => None,
         }
     }
@@ -255,7 +255,7 @@ settings_catalogue! {
         },
         get: |config: &Config| SettingValue::Number(u64::from(config.ui.frame_rate)),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.frame_rate = to_u32(value.clone().number().unwrap_or_default())?;
+            config.ui.frame_rate = to_u32(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -277,11 +277,10 @@ settings_catalogue! {
         )),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             let choice = value
-            .clone()
             .choice()
             .flatten()
-            .unwrap_or_else(|| "auto".to_string());
-            config.ui.sidebar = match choice.as_str() {
+            .unwrap_or("auto");
+            config.ui.sidebar = match choice {
                 "auto" => SidebarPref::Auto,
                 "expanded" => SidebarPref::Expanded,
                 "collapsed" => SidebarPref::Collapsed,
@@ -297,7 +296,7 @@ settings_catalogue! {
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.ui.copy_on_select),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.copy_on_select = value.clone().bool().unwrap_or_default();
+            config.ui.copy_on_select = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -308,7 +307,7 @@ settings_catalogue! {
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.ui.notify.toast),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.notify.toast = value.clone().bool().unwrap_or_default();
+            config.ui.notify.toast = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -319,7 +318,7 @@ settings_catalogue! {
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.ui.notify.sound),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.notify.sound = value.clone().bool().unwrap_or_default();
+            config.ui.notify.sound = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -337,7 +336,7 @@ settings_catalogue! {
             .map(|path| path.display().to_string()),
         ),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.notify.sound_file = optional_path(value.clone().text().unwrap_or(None))?;
+            config.ui.notify.sound_file = optional_path(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -356,7 +355,7 @@ settings_catalogue! {
         ),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.ui.notify.error_sound_file =
-            optional_path(value.clone().text().unwrap_or(None))?;
+            optional_path(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -370,7 +369,7 @@ settings_catalogue! {
         },
         get: |config: &Config| SettingValue::Number(config.ui.title.max_chars as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.title.max_chars = to_usize(value.clone().number().unwrap_or_default())?;
+            config.ui.title.max_chars = to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -381,7 +380,7 @@ settings_catalogue! {
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.ui.title.auto_gen),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.title.auto_gen = value.clone().bool().unwrap_or_default();
+            config.ui.title.auto_gen = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -392,7 +391,7 @@ settings_catalogue! {
         kind: SettingKind::OptionalText,
         get: |config: &Config| SettingValue::OptionalText(config.ui.title.provider.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.title.provider = optional_string(value.clone().text().unwrap_or(None))?;
+            config.ui.title.provider = optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -403,7 +402,7 @@ settings_catalogue! {
         kind: SettingKind::OptionalText,
         get: |config: &Config| SettingValue::OptionalText(config.ui.title.model.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.title.model = optional_string(value.clone().text().unwrap_or(None))?;
+            config.ui.title.model = optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -415,7 +414,7 @@ settings_catalogue! {
         get: |config: &Config| SettingValue::OptionalText(config.ui.title.system_prompt.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.ui.title.system_prompt =
-            optional_prompt(value.clone().text().unwrap_or(None))?;
+            optional_prompt(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -426,7 +425,7 @@ settings_catalogue! {
         kind: SettingKind::OptionalText,
         get: |config: &Config| SettingValue::OptionalText(config.assisted_by.format.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            let format = optional_string(value.clone().text().unwrap_or(None))?;
+            let format = optional_string(value.text().unwrap_or(None))?;
             if let Some(template) = &format {
                 crate::assisted_by::validate_format(template).map_err(setting_error)?;
             }
@@ -450,10 +449,10 @@ settings_catalogue! {
             .map(|protocol| protocol.as_str().to_string()),
         ),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            let choice = value.clone().choice().unwrap_or(None);
+            let choice = value.choice().unwrap_or(None);
             config.ui.image.protocol = match choice {
                 None => None,
-                Some(name) => Some(ImageProtocol::parse(&name).ok_or_else(|| {
+                Some(name) => Some(ImageProtocol::parse(name).ok_or_else(|| {
                             setting_error(format!("unknown image protocol `{name}`"))
                     })?),
     };
@@ -467,7 +466,7 @@ Ok(())
         kind: SettingKind::CellSize,
         get: |config: &Config| SettingValue::CellSize(config.ui.image.cell_size),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.ui.image.cell_size = value.clone().cell_size().unwrap_or(None);
+            config.ui.image.cell_size = value.cell_size().unwrap_or(None);
             Ok(())
         },
     },
@@ -479,7 +478,7 @@ Ok(())
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.db.global_store),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.db.global_store = value.clone().bool().unwrap_or_default();
+            config.db.global_store = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -491,7 +490,7 @@ Ok(())
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.embedding.disabled),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.embedding.disabled = value.clone().bool().unwrap_or_default();
+            config.embedding.disabled = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -503,7 +502,7 @@ Ok(())
         kind: SettingKind::OptionalText,
         get: |config: &Config| SettingValue::OptionalText(config.embedding.provider.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.embedding.provider = optional_string(value.clone().text().unwrap_or(None))?;
+            config.embedding.provider = optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -515,7 +514,7 @@ Ok(())
         kind: SettingKind::OptionalText,
         get: |config: &Config| SettingValue::OptionalText(config.embedding.model.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.embedding.model = optional_string(value.clone().text().unwrap_or(None))?;
+            config.embedding.model = optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -530,7 +529,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::OptionalNumber(config.embedding.dimensions.map(u64::from)),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.embedding.dimensions = match value.clone().optional_number().unwrap_or(None)
+            config.embedding.dimensions = match value.optional_number().unwrap_or(None)
             {
                 None => None,
                 Some(n) => Some(to_u32(n)?),
@@ -548,7 +547,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::Number(config.agent.max_turns as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.agent.max_turns = to_usize(value.clone().number().unwrap_or_default())?;
+            config.agent.max_turns = to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -563,7 +562,7 @@ Ok(())
         get: |config: &Config| SettingValue::Number(config.agent.worker_max_turns as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.agent.worker_max_turns =
-            to_usize(value.clone().number().unwrap_or_default())?;
+            to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -575,7 +574,7 @@ Ok(())
         get: |config: &Config| SettingValue::Number(config.attachments.max_images as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.attachments.max_images =
-            to_usize(value.clone().number().unwrap_or_default())?;
+            to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -587,7 +586,7 @@ Ok(())
         get: |config: &Config| SettingValue::Number(config.attachments.image_budget as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.attachments.image_budget =
-            to_usize(value.clone().number().unwrap_or_default())?;
+            to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -598,7 +597,7 @@ Ok(())
         kind: SettingKind::Number { min: 32, max: 8000 },
         get: |config: &Config| SettingValue::Number(u64::from(config.attachments.image_edge)),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.attachments.image_edge = to_u32(value.clone().number().unwrap_or_default())?;
+            config.attachments.image_edge = to_u32(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -610,7 +609,7 @@ Ok(())
         get: |config: &Config| SettingValue::OptionalText(config.attachments.office_converter.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.attachments.office_converter =
-            optional_string(value.clone().text().unwrap_or(None))?;
+            optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -622,7 +621,7 @@ Ok(())
         get: |config: &Config| SettingValue::OptionalText(config.attachments.clipboard_command.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.attachments.clipboard_command =
-            optional_string(value.clone().text().unwrap_or(None))?;
+            optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -633,7 +632,7 @@ Ok(())
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.context.disabled),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.context.disabled = value.clone().bool().unwrap_or_default();
+            config.context.disabled = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -647,7 +646,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::Number(config.context.reserved),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.context.reserved = value.clone().number().unwrap_or_default();
+            config.context.reserved = value.number().unwrap_or_default();
             Ok(())
         },
     },
@@ -661,7 +660,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::Number(config.context.keep_recent_tokens),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.context.keep_recent_tokens = value.clone().number().unwrap_or_default();
+            config.context.keep_recent_tokens = value.number().unwrap_or_default();
             Ok(())
         },
     },
@@ -676,7 +675,7 @@ Ok(())
         get: |config: &Config| SettingValue::Number(config.context.tool_output_max_chars as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.context.tool_output_max_chars =
-            to_usize(value.clone().number().unwrap_or_default())?;
+            to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -691,7 +690,7 @@ Ok(())
         get: |config: &Config| SettingValue::Number(config.context.tool_output_max_bytes as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.context.tool_output_max_bytes =
-            to_usize(value.clone().number().unwrap_or_default())?;
+            to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -702,7 +701,7 @@ Ok(())
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.context.prune_tool_results),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.context.prune_tool_results = value.clone().bool().unwrap_or_default();
+            config.context.prune_tool_results = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -714,7 +713,7 @@ Ok(())
         get: |config: &Config| SettingValue::OptionalText(config.context.transcript_dir.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.context.transcript_dir =
-            optional_string(value.clone().text().unwrap_or(None))?;
+            optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -728,7 +727,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::Number(config.context.fallback_context_length),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.context.fallback_context_length = value.clone().number().unwrap_or_default();
+            config.context.fallback_context_length = value.number().unwrap_or_default();
             Ok(())
         },
     },
@@ -740,7 +739,7 @@ Ok(())
         kind: SettingKind::OptionalText,
         get: |config: &Config| SettingValue::OptionalText(config.shell.path.clone()),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.shell.path = optional_string(value.clone().text().unwrap_or(None))?;
+            config.shell.path = optional_string(value.text().unwrap_or(None))?;
             Ok(())
         },
     },
@@ -754,7 +753,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::Number(config.retry.max_retries as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.retry.max_retries = to_usize(value.clone().number().unwrap_or_default())?;
+            config.retry.max_retries = to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -766,7 +765,7 @@ Ok(())
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.skills.disabled),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.skills.disabled = value.clone().bool().unwrap_or_default();
+            config.skills.disabled = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -788,11 +787,10 @@ Ok(())
         )),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             let choice = value
-            .clone()
             .choice()
             .flatten()
-            .unwrap_or_else(|| "on".to_string());
-            config.codemode.enabled = match choice.as_str() {
+            .unwrap_or("on");
+            config.codemode.enabled = match choice {
                 "on" => CodemodeEnabled::On,
                 "auto" => CodemodeEnabled::Auto,
                 "off" => CodemodeEnabled::Off,
@@ -814,11 +812,10 @@ Ok(())
         get: |config: &Config| SettingValue::Choice(Some(config.codemode.mode.as_str().to_string())),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             let choice = value
-            .clone()
             .choice()
             .flatten()
-            .unwrap_or_else(|| "declare-builtin".to_string());
-            config.codemode.mode = match choice.as_str() {
+            .unwrap_or("declare-builtin");
+            config.codemode.mode = match choice {
                 "declared" => CodemodeMode::Declared,
                 "declare-builtin" => CodemodeMode::DeclareBuiltin,
                 "only" => CodemodeMode::Only,
@@ -838,7 +835,7 @@ Ok(())
         get: |config: &Config| SettingValue::Number(config.codemode.inline_budget as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.codemode.inline_budget =
-            to_usize(value.clone().number().unwrap_or_default())?;
+            to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -852,7 +849,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::Number(config.codemode.timeout_ms),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.codemode.timeout_ms = value.clone().number().unwrap_or_default();
+            config.codemode.timeout_ms = value.number().unwrap_or_default();
             Ok(())
         },
     },
@@ -866,7 +863,7 @@ Ok(())
         },
         get: |config: &Config| SettingValue::Number(config.codemode.max_operations),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.codemode.max_operations = value.clone().number().unwrap_or_default();
+            config.codemode.max_operations = value.number().unwrap_or_default();
             Ok(())
         },
     },
@@ -881,7 +878,7 @@ Ok(())
         get: |config: &Config| SettingValue::Number(config.codemode.max_tool_calls as u64),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
             config.codemode.max_tool_calls =
-            to_usize(value.clone().number().unwrap_or_default())?;
+            to_usize(value.number().unwrap_or_default())?;
             Ok(())
         },
     },
@@ -892,7 +889,7 @@ Ok(())
         kind: SettingKind::Bool,
         get: |config: &Config| SettingValue::Bool(config.codemode.store),
         set: |config: &mut Config, value: &SettingValue| -> Result<()> {
-            config.codemode.store = value.clone().bool().unwrap_or_default();
+            config.codemode.store = value.bool().unwrap_or_default();
             Ok(())
         },
     },
@@ -928,7 +925,7 @@ impl SettingId {
         let name = self.label();
         match self.kind() {
             SettingKind::Bool => {
-                if value.clone().bool().is_none() {
+                if value.bool().is_none() {
                     return Err(setting_error(format!("`{name}` expects on or off")));
                 }
             }
@@ -936,13 +933,13 @@ impl SettingId {
                 choices,
                 allow_unset,
             } => {
-                let Some(choice) = value.clone().choice() else {
+                let Some(choice) = value.choice() else {
                     return Err(setting_error(format!("`{name}` expects a choice")));
                 };
                 match choice {
                     None if allow_unset => {}
                     None => return Err(setting_error(format!("`{name}` needs a value"))),
-                    Some(choice) if choices.contains(&choice.as_str()) => {}
+                    Some(choice) if choices.contains(&choice) => {}
                     Some(choice) => {
                         return Err(setting_error(format!(
                             "`{name}` does not accept `{choice}` (expected {})",
@@ -952,13 +949,13 @@ impl SettingId {
                 }
             }
             SettingKind::Number { min, max } => {
-                let Some(number) = value.clone().number() else {
+                let Some(number) = value.number() else {
                     return Err(setting_error(format!("`{name}` expects a number")));
                 };
                 check_range(name, number, min, max)?;
             }
             SettingKind::OptionalNumber { min, max } => {
-                let Some(number) = value.clone().optional_number() else {
+                let Some(number) = value.optional_number() else {
                     return Err(setting_error(format!("`{name}` expects a number")));
                 };
                 if let Some(number) = number {
@@ -966,11 +963,11 @@ impl SettingId {
                 }
             }
             SettingKind::OptionalText => {
-                if value.clone().text().is_none() {
+                if value.text().is_none() {
                     return Err(setting_error(format!("`{name}` expects text")));
                 }
             }
-            SettingKind::CellSize => match value.clone().cell_size() {
+            SettingKind::CellSize => match value.cell_size() {
                 Some(None) => {}
                 Some(Some((width, height))) if width > 0 && height > 0 => {}
                 Some(Some(_)) => {
@@ -1010,7 +1007,7 @@ fn to_usize(value: u64) -> Result<usize> {
 }
 
 /// An optional text field: blank clears it, surrounding whitespace is trimmed.
-fn optional_string(value: Option<String>) -> Result<Option<String>> {
+fn optional_string(value: Option<&str>) -> Result<Option<String>> {
     match value {
         None => Ok(None),
         Some(text) => {
@@ -1025,17 +1022,17 @@ fn optional_string(value: Option<String>) -> Result<Option<String>> {
 }
 
 /// The prompt fields reject blank values at parse time, so blank clears them.
-fn optional_prompt(value: Option<String>) -> Result<Option<String>> {
+fn optional_prompt(value: Option<&str>) -> Result<Option<String>> {
     match value {
         None => Ok(None),
         Some(text) if text.trim().is_empty() => Ok(None),
-        Some(text) => Ok(Some(text)),
+        Some(text) => Ok(Some(text.to_string())),
     }
 }
 
 /// The notification sound files reject blank paths at parse time, so blank
 /// clears them.
-fn optional_path(value: Option<String>) -> Result<Option<PathBuf>> {
+fn optional_path(value: Option<&str>) -> Result<Option<PathBuf>> {
     match value {
         None => Ok(None),
         Some(path) if path.trim().is_empty() => Ok(None),

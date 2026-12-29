@@ -890,7 +890,7 @@ fn score_mock_entries(server: &MockServer, scores: Vec<(String, f64)>) -> httpmo
             .header("content-type", "application/json")
             .json_body(serde_json::json!({
                 "model": "clef",
-                "answers": answers.clone(),
+                "answers": answers,
             }));
     })
 }
@@ -1569,8 +1569,8 @@ fn choice_mock_for<'a>(
                 "model": "clef",
                 "answers": { "tool-risk": {
                     "type": "choice",
-                    "choice": choice.clone(),
-                    "probabilities": probabilities.clone(),
+                    "choice": choice,
+                    "probabilities": probabilities,
                     "confidence": 0.8,
                 } },
             }));

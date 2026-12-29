@@ -38,7 +38,7 @@ pub(crate) fn resolve_write_in_at(
     if joined.exists() {
         return joined.canonicalize().map_err(|e| format!("{path}: {e}"));
     }
-    let mut existing = joined.clone();
+    let mut existing = joined;
     let mut missing: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
         let name = existing

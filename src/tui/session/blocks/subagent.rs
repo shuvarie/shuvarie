@@ -826,7 +826,7 @@ mod tests {
         assert!(header.contains("7.0s"), "{header}");
 
         // A cut-off spawn reloads killed.
-        let mut killed_record = record.clone();
+        let mut killed_record = record;
         killed_record.killed = true;
         let killed = SubagentBlock::from_record(&killed_record);
         assert_eq!(killed.status(), SubagentStatus::Killed);

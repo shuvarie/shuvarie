@@ -74,5 +74,10 @@ mod tests {
         assert_eq!(memo.get_or_insert_with(1, || 10), 10);
         let copy = memo.clone();
         assert_eq!(copy.get_or_insert_with(1, || 99), 10, "cloned cache hits");
+        assert_eq!(
+            memo.get_or_insert_with(1, || 99),
+            10,
+            "original keeps its own"
+        );
     }
 }

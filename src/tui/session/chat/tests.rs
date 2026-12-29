@@ -274,7 +274,7 @@ fn turn_with_attachments_requests_then_paints_media() {
     let attachment = image_attachment("sha_media");
     let mut turn = TurnData::new(Role::User);
     let mut blocks = vec![Block::User(UserPrompt::new("see this"))];
-    if let Some(media_block) = MediaBlock::new(vec![attachment.clone()]) {
+    if let Some(media_block) = MediaBlock::new(vec![attachment]) {
         blocks.push(Block::Media(Box::new(media_block)));
     }
     turn.set_blocks(blocks, false);

@@ -908,8 +908,8 @@ mod tests {
         ];
         let prior = vec![
             ChatMsg::user("u1"),
-            ChatMsg::assistant_with("looking", calls.clone()),
-            ChatMsg::tool_results(results.clone()),
+            ChatMsg::assistant_with("looking", calls),
+            ChatMsg::tool_results(results),
             ChatMsg::assistant_with("done", Vec::new()),
             ChatMsg::user("u2"),
         ];

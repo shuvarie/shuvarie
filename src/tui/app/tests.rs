@@ -3637,7 +3637,7 @@ fn worktree_apply_command_applies_the_worktrees_changes_to_main() {
     std::fs::write(checkout.agent_root.join("a.txt"), "edited\n").unwrap();
 
     let (mut app, _receivers) = app_with_tabs(1);
-    app.tabs[0].root = checkout.agent_root.clone();
+    app.tabs[0].root = checkout.agent_root;
     app.tabs[0].project_root = project.clone();
     app.tabs[0].worktree = Some("topic".into());
     let effect = app.run_command(CommandAction::Worktree, Some("apply".into()));
@@ -3983,9 +3983,7 @@ fn goal_command_starts_the_goal_and_bare_goal_opens_the_dialog() {
         continuations: 2,
         started_ms: 0,
     }];
-    app.session.update(SessionMessage::SetGoals {
-        goals: goals.clone(),
-    });
+    app.session.update(SessionMessage::SetGoals { goals });
     app.run_command(CommandAction::Goal, None);
     assert!(app.goal_popup.open);
 

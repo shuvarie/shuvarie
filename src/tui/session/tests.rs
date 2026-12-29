@@ -1700,7 +1700,7 @@ fn custom_command_fixture(
         name: name.to_string(),
         title: name.to_string(),
         model: Some("openai/gpt-test".to_string()),
-        path: path.clone(),
+        path,
     };
     (dir, command)
 }

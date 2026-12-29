@@ -176,17 +176,17 @@ pub async fn collect_blobs(
     history: &[ChatMsg],
     prompt_attachments: &[Attachment],
 ) -> shuvarie_llm::Blobs {
-    let mut shas: Vec<String> = history
+    let mut shas: Vec<&str> = history
         .iter()
-        .flat_map(|msg| msg.attachments.iter().map(|a| a.sha256.clone()))
-        .chain(prompt_attachments.iter().map(|a| a.sha256.clone()))
+        .flat_map(|msg| msg.attachments.iter().map(|a| a.sha256.as_str()))
+        .chain(prompt_attachments.iter().map(|a| a.sha256.as_str()))
         .collect();
     shas.sort();
     shas.dedup();
     let mut blobs = shuvarie_llm::Blobs::new();
     for sha in shas {
-        if let Ok(Some(content)) = store.attachment_blob(&sha).await {
-            blobs.insert(sha, content);
+        if let Ok(Some(content)) = store.attachment_blob(sha).await {
+            blobs.insert(sha.to_string(), content);
         }
     }
     blobs

@@ -123,18 +123,18 @@ pub(super) async fn stream_side_question_to_events(
                         ok,
                         output,
                         duration_ms,
-                        call_id: call_id.clone(),
+                        call_id,
                     }
                 } else {
                     SideQuestionEvent::ToolFinished {
-                        name: name.clone(),
+                        name,
                         ok,
                         output,
                         parent,
                         file_change,
                         streams,
                         duration_ms,
-                        call_id: call_id.clone(),
+                        call_id,
                     }
                 };
                 let _ = event_tx.send(Event::SideQuestion { id, event }).await;

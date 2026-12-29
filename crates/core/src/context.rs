@@ -276,7 +276,7 @@ mod tests {
         write(&outer.join("AGENTS.md"), "outer rules");
         write(&inner.join("AGENTS.md"), "inner rules");
 
-        let ctx = load_from_dirs(&[outer.clone(), inner.clone()], base.path());
+        let ctx = load_from_dirs(&[outer, inner], base.path());
         assert_eq!(ctx.files, vec!["outer/AGENTS.md", "outer/inner/AGENTS.md"]);
         assert!(
             ctx.content.find("outer rules").unwrap() < ctx.content.find("inner rules").unwrap()
@@ -292,7 +292,7 @@ mod tests {
 
         let dirs = context_dirs(&root, Some(&global));
         assert_eq!(dirs.first(), Some(&global));
-        assert!(dirs.ends_with(&[base.clone(), base.join("a"), root.clone()]));
+        assert!(dirs.ends_with(&[base.clone(), base.join("a"), root]));
     }
 
     #[test]

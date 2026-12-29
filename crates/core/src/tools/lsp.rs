@@ -259,7 +259,7 @@ mod tests {
             std::fs::write(format!("f{i:03}.txt", i = i), "").unwrap();
         }
         let root = std::env::current_dir().unwrap().canonicalize().unwrap();
-        let targets = analyze_targets(root.clone());
+        let targets = analyze_targets(root);
         assert_eq!(targets.len(), ANALYZE_MAX_FILES);
         let names: Vec<String> = targets
             .iter()

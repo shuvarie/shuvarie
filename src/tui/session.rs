@@ -2032,7 +2032,7 @@ impl SessionScreen {
                 }
                 let turn_message = ChatMessage::BeginUserTurn {
                     content,
-                    attachments: attachments.clone(),
+                    attachments,
                 };
                 self.observe_chat(&turn_message);
                 let chat_effects = self.chat.update(turn_message);

@@ -88,28 +88,27 @@ where
     let ask_reason = (!gated)
         .then(|| access.scene_ask_reason().map(str::to_string))
         .flatten();
-    let tool = build(access.clone());
-    if let Some(reason) = ask_reason {
-        let tool = Arc::new(tool);
-        Some(DynamicTool::new_with_context(
-            shuvarie_llm::tool_name(name),
-            tool.description(),
-            tool.parameters(),
-            move |ctx, args| {
-                let tool = Arc::clone(&tool);
-                let access = access.clone();
-                let reason = reason.to_string();
-                Box::pin(async move {
-                    if let Err(err) = access.confirm_scene(&reason).await {
-                        return Err(ToolExecutionError::other(err));
-                    }
-                    tool.call(ctx, args).await
-                })
-            },
-        ))
-    } else {
-        Some(shuvarie_llm::into_dynamic(name, tool))
-    }
+    let Some(reason) = ask_reason else {
+        return Some(shuvarie_llm::into_dynamic(name, build(access)));
+    };
+    let reason: Arc<str> = reason.into();
+    let tool = Arc::new(build(access.clone()));
+    Some(DynamicTool::new_with_context(
+        shuvarie_llm::tool_name(name),
+        tool.description(),
+        tool.parameters(),
+        move |ctx, args| {
+            let tool = Arc::clone(&tool);
+            let access = access.clone();
+            let reason = Arc::clone(&reason);
+            Box::pin(async move {
+                if let Err(err) = access.confirm_scene(&reason).await {
+                    return Err(ToolExecutionError::other(err));
+                }
+                tool.call(ctx, args).await
+            })
+        },
+    ))
 }
 
 /// Per-turn dedupe cache for `read_file` tracks namespaced

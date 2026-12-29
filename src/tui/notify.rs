@@ -216,7 +216,7 @@ mod tests {
         );
         std::fs::write(&ocean, b"not really audio").unwrap();
         assert_eq!(
-            resolve_sound(&[ocean.clone(), freedesktop.clone()]),
+            resolve_sound(&[ocean.clone(), freedesktop]),
             Some(ocean),
             "with both installed the preferred one plays"
         );

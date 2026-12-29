@@ -572,7 +572,7 @@ mod tests {
 
         assert_eq!(
             resolve_record_path_in("~/source/my-project/", Some(home.path())),
-            Some(cwd.clone())
+            Some(cwd)
         );
         assert_eq!(
             resolve_record_path_in("~", Some(home.path())),

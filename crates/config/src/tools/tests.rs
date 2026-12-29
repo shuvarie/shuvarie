@@ -643,7 +643,7 @@ fn web_search_params_defaults_per_kind() {
         "#,
     )
     .unwrap();
-    let web = parsed.tools.web_search.clone().unwrap();
+    let web = parsed.tools.web_search.unwrap();
     assert_eq!(
         web.params,
         WebSearchParams::default_for(WebSearchKind::Ollama)

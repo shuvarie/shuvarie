@@ -2619,14 +2619,10 @@ impl App {
                             base_url,
                         } => {
                             let id = uuid::Uuid::now_v7().to_string();
-                            let pc = shuvarie_core::ProviderConfig::new(
-                                name.clone(),
-                                kind,
-                                api_key,
-                                base_url,
-                            )
-                            .with_catalog(catalog)
-                            .with_api_key_env(api_key_env);
+                            let pc =
+                                shuvarie_core::ProviderConfig::new(name, kind, api_key, base_url)
+                                    .with_catalog(catalog)
+                                    .with_api_key_env(api_key_env);
                             // OAuth2 device-flow providers sign in right
                             // away, so the verification URL + user code
                             // surface immediately.
@@ -2854,10 +2850,7 @@ impl App {
             AppMessage::RegistryError { registry, error } => match self.registry_route() {
                 Overlay::AddProvider => {
                     if let Some(form) = &mut self.add_provider_form {
-                        form.update(AddProviderMessage::RegistryError {
-                            registry,
-                            error: error.clone(),
-                        });
+                        form.update(AddProviderMessage::RegistryError { registry, error });
                     }
                 }
                 Overlay::ModelPicker => {
@@ -2890,7 +2883,7 @@ impl App {
                             });
                         }
                     } else {
-                        self.models.insert(provider_name.clone(), models.clone());
+                        self.models.insert(provider_name, models);
                         self.open_model_picker();
                     }
                     return Vec::new();

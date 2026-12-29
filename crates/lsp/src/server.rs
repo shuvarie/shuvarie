@@ -254,9 +254,9 @@ fn client_router(
                 .iter()
                 .map(DiagnosticInfo::from_lsp_types)
                 .collect();
-            let _ =
-                this.on_diagnostics
-                    .send((this.server.clone(), params.uri.clone(), diagnostics));
+            let _ = this
+                .on_diagnostics
+                .send((this.server.clone(), params.uri, diagnostics));
             std::ops::ControlFlow::Continue(())
         })
         .notification::<Progress>(|_this, _params| std::ops::ControlFlow::Continue(()))

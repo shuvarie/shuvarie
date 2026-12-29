@@ -1007,18 +1007,20 @@ impl Chat {
                     self.clear_selection_from(self.turns.len());
                 }
                 let mut blocks = vec![Block::User(UserPrompt::new(content))];
-                if let Some(media_block) = MediaBlock::new(attachments.clone()) {
-                    blocks.push(Block::Media(Box::new(media_block)));
-                }
-                let mut turn = TurnData::new(Role::User);
-                turn.set_blocks(blocks, false);
-                self.turns.push(turn);
+                // Ask for the missing bytes before the media block takes
+                // ownership of the attachments.
                 self.request_media(
                     attachments
                         .iter()
                         .filter(|a| a.kind == AttachmentKind::Image)
                         .map(|a| a.sha256.as_str()),
                 );
+                if let Some(media_block) = MediaBlock::new(attachments) {
+                    blocks.push(Block::Media(Box::new(media_block)));
+                }
+                let mut turn = TurnData::new(Role::User);
+                turn.set_blocks(blocks, false);
+                self.turns.push(turn);
             }
             ChatMessage::MediaArrived { items } => {
                 let mut arrived: Vec<String> = Vec::new();
@@ -1075,9 +1077,9 @@ impl Chat {
                     // inner chat, never in the main one.
                     self.with_subagent(&parent, |subagent| {
                         subagent.update(SubagentMessage::ToolStarted {
-                            name: name.clone(),
+                            name,
                             args: args.to_string(),
-                            call_id: call_id.clone(),
+                            call_id,
                             waiting,
                         })
                     });
@@ -1100,10 +1102,7 @@ impl Chat {
             } => {
                 if let Some(parent) = parent {
                     let applied = self.with_subagent(&parent, |subagent| {
-                        subagent.update(SubagentMessage::ToolRunning {
-                            name: name.clone(),
-                            call_id: call_id.clone(),
-                        })
+                        subagent.update(SubagentMessage::ToolRunning { name, call_id })
                     });
                     if applied {
                         self.touch_in_flight();
@@ -1145,13 +1144,13 @@ impl Chat {
                 if let Some(parent) = parent {
                     let applied = self.with_subagent(&parent, |subagent| {
                         subagent.update(SubagentMessage::ToolFinished {
-                            name: name.clone(),
+                            name,
                             ok,
-                            output: display_output.clone(),
-                            stderr: display_stderr.clone(),
-                            file_change: file_change.clone(),
+                            output: display_output,
+                            stderr: display_stderr,
+                            file_change,
                             duration_ms,
-                            call_id: call_id.clone(),
+                            call_id,
                         })
                     });
                     if applied {
@@ -1180,10 +1179,10 @@ impl Chat {
                 if let Some(parent) = parent {
                     let applied = self.with_subagent(&parent, |subagent| {
                         subagent.update(SubagentMessage::ToolOutput {
-                            tool: tool.clone(),
-                            call_id: call_id.clone(),
-                            stdout: stdout.clone(),
-                            stderr: stderr.clone(),
+                            tool,
+                            call_id,
+                            stdout,
+                            stderr,
                         })
                     });
                     if applied {
@@ -1207,9 +1206,9 @@ impl Chat {
                 if let Some(parent) = parent {
                     let applied = self.with_subagent(&parent, |subagent| {
                         subagent.update(SubagentMessage::ToolFileChange {
-                            tool: tool.clone(),
-                            call_id: call_id.clone(),
-                            file_change: file_change.clone(),
+                            tool,
+                            call_id,
+                            file_change,
                         })
                     });
                     if applied {
@@ -1233,9 +1232,9 @@ impl Chat {
                 if let Some(parent) = parent {
                     let applied = self.with_subagent(&parent, |subagent| {
                         subagent.update(SubagentMessage::ToolWaiting {
-                            tool: tool.clone(),
-                            call_id: call_id.clone(),
-                            waiting_for: waiting_for.clone(),
+                            tool,
+                            call_id,
+                            waiting_for,
                         })
                     });
                     if applied {

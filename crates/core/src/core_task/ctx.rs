@@ -247,11 +247,11 @@ impl CoreCtx {
             catalog_provider.as_ref(),
             budget,
             model,
-            &subagent_model,
+            subagent_model,
         );
         let crate::agents::SubagentSet { subagent, usage: _ } = crate::agents::build_subagent(
             client.clone(),
-            &subagent_model,
+            subagent_model,
             self.lsp.clone(),
             file_locks,
             progress,
@@ -961,9 +961,9 @@ impl CoreCtx {
         let session_shared = s.clone();
         let client_shared = client.clone();
         let store_shared = self.store.clone();
-        let model_shared = model.clone();
         let worker_usage = worker_set.usage;
         let limits = compaction_settings(&self.config, catalog_provider.as_ref(), &model);
+        let model_shared = model;
         let embedding_shared = self.embedding_setup.clone();
         let turn_state_shared = Arc::new(Mutex::new(TurnState {
             attribution: attribution.clone(),

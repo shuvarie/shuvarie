@@ -231,11 +231,13 @@ pub(super) async fn run_worker_agent(
                     .await;
             }
             Ok(riglite::agent::RunEvent::ToolCall { tool_call }) => {
-                tool_names.insert(tool_call.id.clone(), tool_call.function.name.to_string());
+                let args = tool_call.function.arguments_value();
+                let name: String = tool_call.function.name.into();
+                tool_names.insert(tool_call.id.clone(), name.clone());
                 let _ = activity_tx
                     .send(StreamItem::ToolStart {
-                        name: tool_call.function.name.to_string(),
-                        args: tool_call.function.arguments_value(),
+                        name,
+                        args,
                         parent: parent.clone(),
                         call_id: tool_call.id.to_string(),
                     })
@@ -244,7 +246,7 @@ pub(super) async fn run_worker_agent(
             Ok(riglite::agent::RunEvent::ToolResult { tool_result })
                 if !file_hook.surfaced_early(&tool_result.call) =>
             {
-                let call_id = tool_result.call.clone();
+                let call_id = tool_result.call;
                 let tool_name = tool_names.remove(&call_id).unwrap_or_default();
                 let captured = file_hook.take(&call_id);
                 let mut output = String::new();
@@ -331,11 +333,11 @@ pub(super) fn map_agent_stream(
         Ok(riglite::agent::RunEvent::ToolCall { tool_call }) => {
             tool_called = true;
             turn_text.tool_called();
-            let name = tool_call.function.name.to_string();
-            let call_id = tool_call.id.clone();
+            let args = tool_call.function.arguments_value();
+            let name: String = tool_call.function.name.into();
+            let call_id = tool_call.id;
             tool_names.insert(call_id.clone(), name.clone());
             if has_subagent && name == crate::agent::SUBAGENT_TOOL_NAME {
-                let args = tool_call.function.arguments_value();
                 let text_arg = |key: &str| {
                     args.get(key)
                         .and_then(serde_json::Value::as_str)
@@ -351,7 +353,7 @@ pub(super) fn map_agent_stream(
             } else {
                 Some(StreamItem::ToolStart {
                     name,
-                    args: tool_call.function.arguments_value(),
+                    args,
                     parent: None,
                     call_id: call_id.to_string(),
                 })
@@ -363,7 +365,7 @@ pub(super) fn map_agent_stream(
             None
         }
         Ok(riglite::agent::RunEvent::ToolResult { tool_result }) => {
-            let call_id = tool_result.call.clone();
+            let call_id = tool_result.call;
             let mut output = String::new();
             for content in tool_result.content.iter() {
                 if let Some(text) = content.as_text() {

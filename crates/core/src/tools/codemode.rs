@@ -97,10 +97,10 @@ pub fn install(
     let scriptable: Vec<DynamicTool> = tools
         .iter()
         .filter(|tool| {
-            let name = tool.definition().name.to_string();
+            let name = tool.name().as_str();
             // A script never orchestrates codemode, so the tool is never part
             // of its own roster.
-            name != NAME && wiring.tool_scene.allows(&name)
+            name != NAME && wiring.tool_scene.allows(name)
         })
         .cloned()
         .collect();
@@ -108,8 +108,8 @@ pub fn install(
     let catalog = catalog_for(&scriptable, &mcp_servers(mcp));
     let roster: Arc<BTreeMap<String, DynamicTool>> = Arc::new(
         scriptable
-            .iter()
-            .map(|tool| (tool.definition().name.to_string(), tool.clone()))
+            .into_iter()
+            .map(|tool| (tool.name().to_string(), tool))
             .collect(),
     );
 
@@ -153,7 +153,7 @@ pub fn install(
         Mode::Declared => tools,
         Mode::DeclareBuiltin | Mode::Only => tools
             .into_iter()
-            .filter(|tool| !hidden.contains(&tool.definition().name.to_string()))
+            .filter(|tool| !hidden.contains(tool.name().as_str()))
             .collect(),
     };
     kept.push(codemode);
@@ -179,20 +179,16 @@ fn script_only(
 fn catalog_for(tools: &[DynamicTool], servers: &BTreeMap<String, (String, String)>) -> Catalog {
     Catalog::new(tools.iter().map(|tool| {
         let definition = tool.definition();
-        let name = definition.name.to_string();
+        let name: String = definition.name.into();
         match servers.get(&name) {
             Some((server, tool_name)) => ToolEntry::mcp(
                 server.clone(),
                 name,
                 tool_name.clone(),
-                definition.description.clone(),
-                definition.parameters.clone(),
+                definition.description,
+                definition.parameters,
             ),
-            None => ToolEntry::roster(
-                name,
-                definition.description.clone(),
-                definition.parameters.clone(),
-            ),
+            None => ToolEntry::roster(name, definition.description, definition.parameters),
         }
     }))
 }
@@ -367,10 +363,7 @@ mod tests {
     }
 
     fn names(tools: &[DynamicTool]) -> Vec<String> {
-        tools
-            .iter()
-            .map(|tool| tool.definition().name.to_string())
-            .collect()
+        tools.iter().map(|tool| tool.name().to_string()).collect()
     }
 
     fn only(disabled: &str) -> Wiring {
@@ -562,7 +555,7 @@ mod tests {
         assert_eq!(names(&tools), ["run_shell", NAME]);
         // `read_file` is hidden, so the catalog has to say a script is the way
         // in; `run_shell` is not (no script may run it), so it stays unmarked.
-        let description = tools.last().unwrap().definition().description.clone();
+        let description = tools.last().unwrap().definition().description;
         assert!(
             description.contains(
                 "tools::read_file(path?: String) -> Dynamic\n    Read a file. (script only)"
@@ -601,7 +594,7 @@ mod tests {
         // ... and the hidden ones are still callable from a script, under the
         // names the catalog prints, marked as script-only so the model does not
         // have to infer which tools it cannot call itself.
-        let description = tools.last().unwrap().definition().description.clone();
+        let description = tools.last().unwrap().definition().description;
         assert!(description.contains("tools::read_file"), "{description}");
         assert!(
             description.contains(
@@ -695,7 +688,7 @@ mod tests {
             100,
             &access(),
         );
-        let description = tools.last().unwrap().definition().description.clone();
+        let description = tools.last().unwrap().definition().description;
         assert!(!description.contains("tools::codemode"), "{description}");
     }
 }

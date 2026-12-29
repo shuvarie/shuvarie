@@ -526,15 +526,15 @@ impl Tool for ApplyPatch {
             let mut planned: Vec<Planned> = Vec::new();
             let mut changes: Vec<PatchFileChange> = Vec::new();
 
-            for hunk in &hunks {
+            for hunk in hunks {
                 match hunk {
                     Hunk::Add { path, contents } => {
                         let content = if contents.is_empty() || contents.ends_with('\n') {
-                            contents.clone()
+                            contents
                         } else {
                             format!("{contents}\n")
                         };
-                        let abs = access.resolve_write(path)?;
+                        let abs = access.resolve_write(&path)?;
                         if abs.exists() {
                             return Err(format!("cannot add {path}: file already exists"));
                         }
@@ -547,19 +547,16 @@ impl Tool for ApplyPatch {
                             new: Some(content.clone()),
                             diff,
                         });
-                        planned.push(Planned::Add {
-                            path: path.clone(),
-                            content,
-                        });
+                        planned.push(Planned::Add { path, content });
                     }
                     Hunk::Delete { path } => {
-                        let abs = access.resolve_write(path)?;
+                        let abs = access.resolve_write(&path)?;
                         let original = tokio::fs::read_to_string(&abs)
                             .await
                             .map_err(|e| format!("read {path}: {e}"))?;
                         let diff = compute_diff(&original, "");
                         changes.push(PatchFileChange {
-                            path: path.clone(),
+                            path,
                             kind: PatchFileKind::Delete,
                             moved_to: None,
                             original: Some(original),
@@ -575,8 +572,8 @@ impl Tool for ApplyPatch {
                         move_path,
                         chunks,
                     } => {
-                        let abs = access.resolve_write(path)?;
-                        if let Some(target) = move_path {
+                        let abs = access.resolve_write(&path)?;
+                        if let Some(target) = &move_path {
                             let target_abs = access.resolve_write(target)?;
                             if target_abs == abs {
                                 return Err(format!("move target {target} matches source {path}"));
@@ -585,10 +582,10 @@ impl Tool for ApplyPatch {
                         let original = tokio::fs::read_to_string(&abs)
                             .await
                             .map_err(|e| format!("read {path}: {e}"))?;
-                        let new = derive_new_contents(path, chunks, &original)?;
+                        let new = derive_new_contents(&path, &chunks, &original)?;
                         let diff = compute_diff(&original, &new);
                         changes.push(PatchFileChange {
-                            path: path.clone(),
+                            path,
                             kind: PatchFileKind::Update,
                             moved_to: move_path.clone(),
                             original: Some(original),
@@ -598,7 +595,7 @@ impl Tool for ApplyPatch {
                         if let Some(target) = move_path {
                             planned.push(Planned::Move {
                                 from: abs.to_string_lossy().into_owned(),
-                                to: target.clone(),
+                                to: target,
                                 content: new,
                             });
                         } else {
@@ -669,24 +666,21 @@ impl Tool for ApplyPatch {
             // servers have to be told to close them too, or their diagnostics
             // would linger.
             let mut removed: Vec<std::path::PathBuf> = Vec::new();
-            for planned in &planned {
+            for planned in planned {
                 let (notify_path, notify_content) = match planned {
                     Planned::Add { path, content } | Planned::Update { path, content } => {
-                        (path.clone(), Some(content.clone()))
+                        (path, content)
                     }
                     Planned::Move { from, to, content } => {
                         removed.push(std::path::PathBuf::from(from));
-                        (to.clone(), Some(content.clone()))
+                        (to, content)
                     }
                     Planned::Delete { path } => {
                         removed.push(std::path::PathBuf::from(path));
                         continue;
                     }
                 };
-                changed.push((
-                    std::path::PathBuf::from(&notify_path),
-                    notify_content.unwrap_or_default(),
-                ));
+                changed.push((std::path::PathBuf::from(&notify_path), notify_content));
             }
 
             let mut output = format!(

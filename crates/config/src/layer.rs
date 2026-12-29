@@ -40,55 +40,78 @@ pub(crate) fn read_layer(path: &std::path::Path) -> Result<Option<ConfigLayer>> 
 /// `decisions` are stacked separately by [`stack_permissions`] /
 /// [`stack_scenes`] / [`stack_themes`] / [`stack_decisions`] once the whole
 /// chain has been read.
-pub(crate) fn merge_layer(config: &mut Config, layer: &ConfigLayer) {
-    for section in &layer.sections {
-        match section.as_str() {
-            "ui" => config.ui = layer.config.ui.clone(),
-            "db" => config.db = layer.config.db.clone(),
-            "embedding" => config.embedding = layer.config.embedding.clone(),
-            "agent" => config.agent = layer.config.agent.clone(),
-            "assisted-by" => config.assisted_by = layer.config.assisted_by.clone(),
-            "attachments" => config.attachments = layer.config.attachments.clone(),
-            "skills" => config.skills = layer.config.skills.clone(),
-            "default-providers" => {
-                config.default_providers = layer.config.default_providers.clone();
+pub(crate) fn merge_layer(config: &mut Config, layer: ConfigLayer) {
+    let ConfigLayer {
+        config: src,
+        sections,
+    } = layer;
+    if sections.contains("ui") {
+        config.ui = src.ui;
+    }
+    if sections.contains("db") {
+        config.db = src.db;
+    }
+    if sections.contains("embedding") {
+        config.embedding = src.embedding;
+    }
+    if sections.contains("agent") {
+        config.agent = src.agent;
+    }
+    if sections.contains("assisted-by") {
+        config.assisted_by = src.assisted_by;
+    }
+    if sections.contains("attachments") {
+        config.attachments = src.attachments;
+    }
+    if sections.contains("skills") {
+        config.skills = src.skills;
+    }
+    if sections.contains("default-providers") {
+        config.default_providers = src.default_providers;
+    }
+    if sections.contains("context") {
+        config.context = src.context;
+    }
+    if sections.contains("shell") {
+        config.shell = src.shell;
+    }
+    if sections.contains("retry") {
+        config.retry = src.retry;
+    }
+    // `keys` merges per action so a local layer can rebind one chord
+    // without dropping the global layer's other overrides.
+    if sections.contains("keys") {
+        for (action, chords) in src.keys.bindings {
+            config.keys.bindings.insert(action, chords);
+        }
+    }
+    if sections.contains("registries") {
+        for (name, entry) in src.registries.entries {
+            config.registries.entries.insert(name, entry);
+        }
+        for registry in src.registries.custom {
+            if let Some(existing) = config
+                .registries
+                .custom
+                .iter_mut()
+                .find(|existing| existing.name == registry.name)
+            {
+                *existing = registry;
+            } else {
+                config.registries.custom.push(registry);
             }
-            "context" => config.context = layer.config.context.clone(),
-            "shell" => config.shell = layer.config.shell.clone(),
-            "retry" => config.retry = layer.config.retry.clone(),
-            // `keys` merges per action so a local layer can rebind one chord
-            // without dropping the global layer's other overrides.
-            "keys" => {
-                for (action, chords) in &layer.config.keys.bindings {
-                    config.keys.bindings.insert(*action, chords.clone());
-                }
-            }
-            "registries" => {
-                for (name, entry) in &layer.config.registries.entries {
-                    config.registries.entries.insert(name.clone(), *entry);
-                }
-                for registry in &layer.config.registries.custom {
-                    if let Some(existing) = config
-                        .registries
-                        .custom
-                        .iter_mut()
-                        .find(|existing| existing.name == registry.name)
-                    {
-                        *existing = registry.clone();
-                    } else {
-                        config.registries.custom.push(registry.clone());
-                    }
-                }
-            }
-            "tools" => config.tools = layer.config.tools.clone(),
-            "codemode" => config.codemode = layer.config.codemode.clone(),
-            "lsp" => {
-                config.lsp.disabled = layer.config.lsp.disabled;
-                for (lang, spec) in &layer.config.lsp.servers {
-                    config.lsp.servers.insert(lang.clone(), spec.clone());
-                }
-            }
-            _ => {}
+        }
+    }
+    if sections.contains("tools") {
+        config.tools = src.tools;
+    }
+    if sections.contains("codemode") {
+        config.codemode = src.codemode;
+    }
+    if sections.contains("lsp") {
+        config.lsp.disabled = src.lsp.disabled;
+        for (lang, spec) in src.lsp.servers {
+            config.lsp.servers.insert(lang, spec);
         }
     }
 }
@@ -99,7 +122,7 @@ pub(crate) fn merge_layer(config: &mut Config, layer: &ConfigLayer) {
 /// layer's rules in chain order so the highest-priority layer's rules match
 /// first, the tool check comes from the highest-priority layer that configures
 /// one, and the built-in rules sit at the deepest end.
-pub(crate) fn stack_permissions(layers: &[PermissionsConfig]) -> PermissionsConfig {
+pub(crate) fn stack_permissions(layers: Vec<PermissionsConfig>) -> PermissionsConfig {
     let mut merged = PermissionsConfig {
         default: None,
         paths: RuleSet::default(),
@@ -111,11 +134,11 @@ pub(crate) fn stack_permissions(layers: &[PermissionsConfig]) -> PermissionsConf
         merged.default = merged.default.or(layer.default);
         merged.paths.default = merged.paths.default.or(layer.paths.default);
         merged.shell.default = merged.shell.default.or(layer.shell.default);
-        merged.paths.rules.extend(layer.paths.rules.iter().cloned());
-        merged.shell.rules.extend(layer.shell.rules.iter().cloned());
-        merged.checks.extend(layer.checks.iter().cloned());
+        merged.paths.rules.extend(layer.paths.rules);
+        merged.shell.rules.extend(layer.shell.rules);
+        merged.checks.extend(layer.checks);
         if merged.tool_check.is_none() {
-            merged.tool_check = layer.tool_check.clone();
+            merged.tool_check = layer.tool_check;
         }
     }
     let builtin = PermissionsConfig::builtin();
@@ -157,15 +180,15 @@ impl StackLayer for ThemesConfig {
 /// Stacks a chain's sections into one config: each layer merges into the one
 /// before it (highest-priority layer first, or from the lowest-priority end
 /// when `low_first` is set).
-fn stack_all<T: Default + StackLayer + Clone>(layers: &[T], low_first: bool) -> T {
+fn stack_all<T: Default + StackLayer>(layers: Vec<T>, low_first: bool) -> T {
     let mut merged = T::default();
     if low_first {
-        for layer in layers.iter().rev() {
-            merged.stack_layer(layer.clone());
+        for layer in layers.into_iter().rev() {
+            merged.stack_layer(layer);
         }
     } else {
         for layer in layers {
-            merged.stack_layer(layer.clone());
+            merged.stack_layer(layer);
         }
     }
     merged
@@ -174,17 +197,17 @@ fn stack_all<T: Default + StackLayer + Clone>(layers: &[T], low_first: bool) -> 
 /// Stacks the chain's `decisions` sections into one config, highest-priority
 /// layer first: a decision name defined by several layers comes from the
 /// highest-priority one, and a name only a lower layer defines is kept.
-pub(crate) fn stack_decisions(layers: &[DecisionsConfig]) -> DecisionsConfig {
+pub(crate) fn stack_decisions(layers: Vec<DecisionsConfig>) -> DecisionsConfig {
     stack_all(layers, false)
 }
 
 /// Stacks the chain's `ranking` sections into one config, highest-priority
 /// layer first: the decision name comes from the highest-priority layer that
 /// names one, and any layer that turns ranking off disables it.
-pub(crate) fn stack_ranking(layers: &[RankingConfig]) -> RankingConfig {
+pub(crate) fn stack_ranking(layers: Vec<RankingConfig>) -> RankingConfig {
     let mut merged = RankingConfig::default();
     for layer in layers {
-        merged.stack(layer.clone());
+        merged.stack(layer);
     }
     merged
 }
@@ -196,10 +219,10 @@ pub(crate) fn stack_ranking(layers: &[RankingConfig]) -> RankingConfig {
 /// [`Config::scenes`]; the runtime scene set ([`Config::load_scenes`])
 /// instead resolves the chain's layers through `scene_sources`, where
 /// same-level duplicates conflict.
-pub(crate) fn stack_scenes(layers: &[ScenesConfig]) -> ScenesConfig {
+pub(crate) fn stack_scenes(layers: Vec<ScenesConfig>) -> ScenesConfig {
     let mut merged = ScenesConfig::default();
-    for layer in layers.iter().rev() {
-        merged.stack(layer.clone());
+    for layer in layers.into_iter().rev() {
+        merged.stack(layer);
     }
     merged
 }
@@ -211,10 +234,10 @@ pub(crate) fn stack_scenes(layers: &[ScenesConfig]) -> ScenesConfig {
 /// This is the save-faithful merge for [`Config::themes`]; the runtime theme
 /// set ([`Config::load_themes`]) instead resolves the chain's layers through
 /// `theme_sources`, where same-level duplicates conflict.
-pub(crate) fn stack_themes(layers: &[ThemesConfig]) -> ThemesConfig {
+pub(crate) fn stack_themes(layers: Vec<ThemesConfig>) -> ThemesConfig {
     let mut merged = ThemesConfig::default();
-    for layer in layers.iter().rev() {
-        merged.stack(layer.clone());
+    for layer in layers.into_iter().rev() {
+        merged.stack(layer);
     }
     merged
 }

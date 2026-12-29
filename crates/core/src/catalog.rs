@@ -1828,7 +1828,7 @@ mod tests {
         let custom = custom_registry("acme", Some("https://example.test/x.json"), None);
         init(&config_with(std::slice::from_ref(&custom)));
         store_remote("acme", vec![test_provider("acme-entry", [])]);
-        let mut changed = custom.clone();
+        let mut changed = custom;
         changed.remote_first = true;
         init(&config_with(&[changed]));
         assert_eq!(

@@ -59,7 +59,7 @@ fn default_providers_section_overrides_wholesale() {
         "#;
     let mut config = config_kdl::from_kdl(global).unwrap();
     let layer = parse_layer(local).unwrap();
-    merge_layer(&mut config, &layer);
+    merge_layer(&mut config, layer);
     assert_eq!(
         config.default_providers.use_ids,
         vec!["local-1".to_string()]
@@ -465,7 +465,7 @@ fn assisted_by_section_overrides_wholesale() {
     let mut config = config_kdl::from_kdl(global).unwrap();
     assert!(config.assisted_by.format.is_some());
     let layer = parse_layer(local).unwrap();
-    merge_layer(&mut config, &layer);
+    merge_layer(&mut config, layer);
     assert_eq!(config.assisted_by, AssistedByConfig::default());
 }
 

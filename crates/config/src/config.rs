@@ -347,25 +347,30 @@ impl Config {
         let mut scene_sources = Vec::new();
         let mut theme_sources = Vec::new();
         for (path, local) in paths {
-            if let Some(layer) = read_layer(path)? {
+            if let Some(mut layer) = read_layer(path)? {
+                let label = source_label(path);
+                let has_permissions = layer.sections.contains("permissions");
+                let has_decisions = layer.sections.contains("decisions");
+                let has_ranking = layer.sections.contains("ranking");
+                let config = &mut layer.config;
                 scene_sources.push(SceneSource {
-                    label: source_label(path),
-                    scenes: layer.config.scenes.clone(),
+                    label: label.clone(),
+                    scenes: std::mem::take(&mut config.scenes),
                     local: *local,
                 });
                 theme_sources.push(ThemeSource {
-                    label: source_label(path),
-                    themes: layer.config.themes.clone(),
+                    label,
+                    themes: std::mem::take(&mut config.themes),
                     local: *local,
                 });
-                if layer.sections.contains("permissions") {
-                    permissions.push(layer.config.permissions.clone());
+                if has_permissions {
+                    permissions.push(std::mem::take(&mut config.permissions));
                 }
-                if layer.sections.contains("decisions") {
-                    decisions.push(layer.config.decisions.clone());
+                if has_decisions {
+                    decisions.push(std::mem::take(&mut config.decisions));
                 }
-                if layer.sections.contains("ranking") {
-                    ranking.push(layer.config.ranking.clone());
+                if has_ranking {
+                    ranking.push(std::mem::take(&mut config.ranking));
                 }
                 layers.push(layer);
             }
@@ -373,17 +378,17 @@ impl Config {
         // `paths` runs highest priority first, while `merge_layer` overwrites a
         // section wholesale: apply the lowest layer first so the highest one
         // ends up owning the sections it defines.
-        for layer in layers.iter().rev() {
+        for layer in layers.into_iter().rev() {
             merge_layer(&mut config, layer);
         }
-        config.permissions = stack_permissions(&permissions);
-        config.decisions = stack_decisions(&decisions);
-        config.ranking = stack_ranking(&ranking);
+        config.permissions = stack_permissions(permissions);
+        config.decisions = stack_decisions(decisions);
+        config.ranking = stack_ranking(ranking);
         let layers: Vec<ScenesConfig> = scene_sources.iter().map(|s| s.scenes.clone()).collect();
-        config.scenes = stack_scenes(&layers);
+        config.scenes = stack_scenes(layers);
         config.scene_sources = scene_sources;
         let layers: Vec<ThemesConfig> = theme_sources.iter().map(|s| s.themes.clone()).collect();
-        config.themes = stack_themes(&layers);
+        config.themes = stack_themes(layers);
         config.theme_sources = theme_sources;
         Ok(config)
     }
