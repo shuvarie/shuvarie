@@ -1,10 +1,40 @@
 # Changelog
 
-## [unreleased]
+## [0.7.3] - 2026-12-29
+
+### 🐛 Bug Fixes
+
+- Image reading corrupt for large images
+## [0.7.2] - 2026-12-29
+
+### 🚀 Features
+
+- *(config)* Configurable subagent model
+
+### 🐛 Bug Fixes
+
+- Check invalid command leading with `/`
+
+### ⚡ Performance
+
+- Remove unnecessary cloning
+## [0.7.1] - 2026-12-28
+
+### 🚀 Features
+
+- Configurable assisted-by
+- Minijinja-based prompt commands
+- Upgrade rhai to 1.28
 
 ### 🐛 Bug Fixes
 
 - *(tool)* Remove read guardrail for `write_file`
+- *(tui)* Tool block output leakage
+
+### 🎨 Styling
+
+- Move waiting message in chat block to top
+- Rename "Codemode" to "Code Mode"
 ## [0.7.0] - 2026-12-25
 
 ### 🚀 Features
