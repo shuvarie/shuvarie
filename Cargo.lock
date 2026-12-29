@@ -7043,9 +7043,9 @@ checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "selune"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f83d19c12dcbac4c65e236d2b400093bac8946e14648d2cfb500fba77d3f717"
+checksum = "e81423b8051ea8037c519f1e7f95c3a5503b8f37fdee33f70dcbb6e6e7102c72"
 dependencies = [
  "chrono",
  "chrono-tz",
