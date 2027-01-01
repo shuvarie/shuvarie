@@ -53,24 +53,6 @@ fn peak_wake_deadline_is_anchored_while_a_schedule_is_installed() {
 }
 
 #[test]
-fn notify_escape_carries_the_body_and_drops_control_characters() {
-    assert_eq!(
-        escape::notify("Shuvarie — Fix the login bug"),
-        "\x1b]9;Shuvarie — Fix the login bug\x1b\\"
-    );
-    // A BEL or ESC would end the sequence early (or smuggle another one
-    // in) and a line break would split the single-line toast, so control
-    // characters go and line breaks become spaces.
-    assert_eq!(
-        escape::notify("a\x07b\x1bc\nde\rfg\thi"),
-        "\x1b]9;abc de fg hi\x1b\\"
-    );
-    // ConEmu's `9;4`/`9;9` share OSC 9, so a payload that starts with a
-    // digit is made unambiguous rather than parsed as progress or cwd.
-    assert_eq!(escape::notify("4;50%"), "\x1b]9; 4;50%\x1b\\");
-}
-
-#[test]
 fn keyboard_protocol_probe_sequences() {
     assert_eq!(escape::QUERY_KITTY_FLAGS.to_string(), "\x1b[?u");
     // The modifyOtherKeys request is built from termina's typed

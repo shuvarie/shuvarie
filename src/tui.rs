@@ -783,8 +783,7 @@ fn apply_msg(
                 }
                 AppEffect::Notify { body, sounds } => {
                     if let Some(body) = body {
-                        let _ = write!(terminal, "{}", escape::notify(&body));
-                        let _ = terminal.flush();
+                        notify::send(&body);
                     }
                     // An empty list is a notice with no sound to play; the
                     // first candidate that exists is the one heard.

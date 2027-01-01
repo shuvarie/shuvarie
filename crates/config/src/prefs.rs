@@ -147,10 +147,11 @@ pub const DEFAULT_NOTIFY_SOUNDS: &[&str] = &[];
 #[cfg(not(any(unix, windows)))]
 pub const DEFAULT_NOTIFY_ERROR_SOUNDS: &[&str] = &[];
 
-/// Desktop notifications (`ui.notify`). The TUI shows a notification through
-/// the terminal (OSC 9) and may play an audio file when an agent turn ends, and
-/// also when it blocks waiting on the user — a permission ask or a question
-/// prompt — so stepping away from the terminal does not stall the turn.
+/// Desktop notifications (`ui.notify`). The TUI shows a desktop notification
+/// through the host's notification server and may play an audio file when an
+/// agent turn ends, and also when it blocks waiting on the user — a permission
+/// ask or a question prompt — so stepping away from the terminal does not stall
+/// the turn.
 ///
 /// The toast is on by default and turned off with `disabled #true`. The sound
 /// is on by default too and turned off with `sound #false`; `sound-file` and

@@ -1,5 +1,10 @@
-//! Notification sound playback: the audio half of the desktop notice a
-//! finished, failed, or user-blocked turn raises.
+//! Desktop notifications: the toast and sound a finished, failed, or
+//! user-blocked turn raises.
+//!
+//! The toast is sent through the host's notification server via `notify-rust`
+//! (D-Bus on Linux, the system notification center on macOS and Windows), on a
+//! detached thread so the render loop never waits on it. Sending is strictly
+//! best-effort: a host with no notification server at all is simply silent.
 //!
 //! The sound is played by handing the file to whichever audio player the host
 //! has, so no audio decoding happens in-process and no audio crate is dragged
@@ -11,6 +16,47 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use notify_rust::Notification;
+
+/// The app name that groups these notifications in the desktop's notification
+/// center and titles each one.
+const APP_NAME: &str = "Shuvarie";
+
+/// The prefix every turn-end notice carries; the text after it is what the
+/// notification's body shows, with the app name as its title.
+const APP_PREFIX: &str = "Shuvarie — ";
+
+/// Show `text` as a desktop notification, detached so the render loop never
+/// waits on the notification server.
+///
+/// The notice the app builds is one line, beginning with the app name; the
+/// name becomes the notification's title and the rest its body. A failure
+/// (no D-Bus session, no notification daemon) is silent, like a missing sound
+/// file.
+pub fn send(text: &str) {
+    let notification = build_notification(text);
+    std::thread::spawn(move || {
+        let _ = notification.show();
+    });
+}
+
+/// The notification `notify-rust` sends for a one-line notice: the app name is
+/// the summary (title) and what follows its em-dash separator is the body.
+fn build_notification(text: &str) -> Notification {
+    let (summary, body) = match text.strip_prefix(APP_PREFIX) {
+        Some(rest) => (APP_NAME, rest),
+        None => (text, ""),
+    };
+    let mut notification = Notification::new();
+    notification.appname(APP_NAME).summary(summary).body(body);
+    // The sound is `play_sound`'s job and follows the `sound` pref, so the
+    // notification server must not add one of its own (which would also sound
+    // when `sound #false` turned it off).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    notification.hint(notify_rust::Hint::SuppressSound(true));
+    notification
+}
 
 /// One candidate audio player, in the order they are tried.
 struct Player {
@@ -153,6 +199,20 @@ fn resolve_sound(files: &[PathBuf]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app name titles the notification and the rest of the notice is its
+    /// body; a notice that is only the app name has no body at all.
+    #[test]
+    fn the_notice_is_split_into_an_app_title_and_a_body() {
+        let notice = build_notification("Shuvarie — agent completed: Fix the login bug");
+        assert_eq!(notice.appname, "Shuvarie");
+        assert_eq!(notice.summary, "Shuvarie");
+        assert_eq!(notice.body, "agent completed: Fix the login bug");
+
+        let bare = build_notification("Shuvarie");
+        assert_eq!(bare.summary, "Shuvarie");
+        assert_eq!(bare.body, "");
+    }
 
     /// A configured file is played on its own; with none configured, the
     /// platform's list is played in the order it declares.

@@ -306,13 +306,12 @@ pub enum AppEffect {
     },
     /// Launch the OAuth verification URL in the platform browser.
     OpenBrowser(String),
-    /// Tell the user something through the terminal's desktop notification
-    /// (`body`) and/or by playing an audio file (`sounds`: the candidates to
-    /// try, in order, of which the first that exists is played; empty plays
-    /// nothing). A turn finishing, failing, or blocking on the user all notify.
-    /// Either half may be absent when its prefs are off. The render loop, which
-    /// owns the terminal, emits it: it is returned from `update` with the
-    /// rest.
+    /// Tell the user something through a desktop notification (`body`) and/or
+    /// by playing an audio file (`sounds`: the candidates to try, in order, of
+    /// which the first that exists is played; empty plays nothing). A turn
+    /// finishing, failing, or blocking on the user all notify. Either half may
+    /// be absent when its prefs are off. The render loop carries it out with
+    /// the rest of the effects `update` returns.
     Notify {
         body: Option<String>,
         sounds: Vec<PathBuf>,

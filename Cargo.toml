@@ -37,6 +37,10 @@ gix.workspace = true
 # The fuzzy matcher behind every popup's query row (`tui/search.rs`).
 frizbee.workspace = true
 notify = "9.0"
+# Desktop notifications (`tui/notify.rs`): talks to the host's notification
+# server (D-Bus on Linux, the system notification center on macOS and Windows).
+# Not to be confused with `notify` above, the filesystem watcher.
+notify-rust = "4.18"
 image.workspace = true
 # The global allocator (`main.rs`). `optional` here so that nothing but the
 # `mimalloc` feature pulls it into a non-musl build; musl gets it through the
